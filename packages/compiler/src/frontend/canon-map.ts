@@ -20,6 +20,7 @@ import {
   STRING,
   UNDEFINED_T,
   isSupportedArrayElem,
+  iterableArmsElem,
   sortArms,
   typeKey,
   type IrType,
@@ -156,6 +157,15 @@ function mapCanonicalAt(
         if (notes !== undefined) notes.collapsedToDynamic = true;
         return DYN;
       }
+      // A generator has no union home beside another value unless the
+      // union is the iterable union (its array, set or string arm names the
+      // same element). A structural union that reached one through an
+      // unmappable member has no representation: the checked-dynamic value
+      // is its degraded form.
+      if (arms.some((a) => a.kind === "generator") && iterableArmsElem(arms) === null) {
+        if (notes !== undefined) notes.collapsedToDynamic = true;
+        return DYN;
+      }
       sortArms(arms);
       return { kind: "union", unionId: ctx.unions.intern(arms) };
     }
@@ -170,6 +180,18 @@ function mapCanonicalAt(
       if (props.some((p) => p.accessor)) return viaChecker();
       // `{}` holds any non-nullish value: the checked dynamic, as mapType.
       if (props.length === 0) return DYN;
+      // A standard-library object (an interface of scriptc's ambient
+      // declarations or @types/node; lib.*.d.ts interfaces are nominal above)
+      // can have a recognition of its own that a structural record would
+      // misrepresent: the checked-dynamic value for a view supertype, a
+      // handle kind, bytes for Buffer. Take that answer when the strict
+      // mapping recognizes the type; the structural walk stays the answer for
+      // every type it does not, including a recognition that itself maps to a
+      // record.
+      if (c.nominal === undefined && c.src !== undefined && stdlibObject(c.src, ctx)) {
+        const recognized = viaChecker();
+        if (recognized !== null && recognized.kind !== "record") return recognized;
+      }
       let atDepth = walk.get(c);
       if (atDepth === undefined) walk.set(c, (atDepth = []));
       const finished = atDepth[depth];
@@ -182,6 +204,14 @@ function mapCanonicalAt(
       return mapped;
     }
   }
+}
+
+/** Whether the standard library's own declarations declare `type`: the
+ * types whose mapping has a per-type recognition rather than a structural
+ * record. */
+function stdlibObject(type: ts.Type, ctx: Pick<TypeMapperCtx, "isStdlibFile">): boolean {
+  const declaration = type.getSymbol()?.declarations?.[0];
+  return declaration !== undefined && ctx.isStdlibFile(ts.getSourceFileOfNode(declaration));
 }
 
 /** A plain record from an object's canonical members, or null when a

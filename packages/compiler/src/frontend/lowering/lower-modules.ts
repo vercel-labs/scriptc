@@ -2,6 +2,7 @@ import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.j
 import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
+import { programCreatesWrappers, wrapperConstructorInstalls } from "./primitive-wrappers.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
 import { THREADS_MODULE } from "../threads-import.js";
 import { collectIslandImport, collectIslandRequires } from "./lower-node-island.js";
@@ -10,6 +11,7 @@ import { staticString } from "./builtins/module-resolution.js";
 import { NODE_API_MODULE } from "../node-api-import.js";
 import { positionTag } from "./structural-positions.js";
 import { EXPERIMENTAL_MODULE } from "../experimental-import.js";
+import { FS_DIR_MODULE } from "../fs-dir-import.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../ir/build.js";
 import { everyStmtList, everyTypeChild } from "../../ir/traverse.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -23,7 +25,7 @@ import {
   withoutParenthesesAsSatisfiesNonNull,
   withoutParenthesesTypeWrappers,
 } from "../outer-expressions.js";
-import { isVoidLiteralCast } from "../js-void-initializers.js";
+import { isVoidLiteralCast, isVoidOfLiteral } from "../js-void-initializers.js";
 import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-functions.js";
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
 import { bindingSource } from "../binding-source.js";
@@ -54,6 +56,7 @@ import {
   entryPackageFilePredicate,
   isCjsJsFile,
   isJsSourceFile,
+  isNodeEsmFile,
   isRequireStatement,
   locOf,
   makeCycleAdmission,
@@ -160,6 +163,7 @@ import {
 } from "./binding-analysis.js";
 import { funcTypeFromParamShapes, registerOverloadedCallableAlias } from "./call-signatures.js";
 import {
+  foldUsingMarkers,
   jsBindingHasOpenWrites,
   hasJsTypeAnnotation,
   hasShapeOverlayType,
@@ -169,7 +173,9 @@ import {
   provenanceElidedConstDecl,
   rawCallAnswer,
   stdlibBufferVarAlias,
+  type UsingMarker,
 } from "./lower-stmts.js";
+import { lenientDynCastBinding } from "./dyn-cast-bindings.js";
 import { objectFactoryGlobalType } from "./object-factory-new.js";
 import { streamClassAliasDecl } from "./lower-stream.js";
 import { isAssertClassNew } from "./assert-instances.js";
@@ -207,8 +213,10 @@ import { cjsModuleRef, cjsModuleRegistryPrelude } from "./lower-node-module.js";
 import { forkTargetPaths } from "../fork-target.js";
 import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
+import { proxyTaintedAssignmentSymbols } from "./expressions/proxy-sources.js";
 import { handleEventReaderPrelude } from "./lower-event-target.js";
 import { dateClassOperationPrelude } from "./builtins/date-classes.js";
+import { wasmSuspendingReaderPrelude } from "./builtins/webassembly.js";
 import {
   cjsAccessorSnapshotStores,
   jsHoldsDynObject,
@@ -854,6 +862,7 @@ export function collectNpmImports(lowerer: Lowerer, parts: FileParts[]): void {
       if (
         npm?.packageName === THREADS_MODULE ||
         npm?.packageName === EXPERIMENTAL_MODULE ||
+        npm?.packageName === FS_DIR_MODULE ||
         npm?.packageName === NODE_API_MODULE
       )
         continue;
@@ -908,7 +917,7 @@ function dynamicImportRejectionOf(
       ? null
       : {
           message: refusal.message,
-          className: "%Error",
+          className: refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
           code: refusal.code,
           ...(refusal.url === undefined ? {} : { url: refusal.url }),
           loc: locOf(call),
@@ -1176,6 +1185,17 @@ function jsonBindingName(name: ts.Identifier | ts.StringLiteral): string {
 }
 
 export function collectJsonImports(lowerer: Lowerer, parts: FileParts[]): void {
+  // Each import or export statement's specifier is asked for its symbol
+  // below; one batch answers them before the walk.
+  const specifiers: ts.Node[] = [];
+  for (const fp of parts) {
+    for (const stmt of fp.sf.statements.nodes) {
+      if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier !== undefined && ts.isStringLiteral(specifier)) specifiers.push(specifier);
+    }
+  }
+  lowerer.checker.prefetchSymbolsAtExact(specifiers);
   for (const fp of parts) {
     for (const stmt of fp.sf.statements.nodes) {
       let defaultName: ts.Identifier | undefined;
@@ -1377,8 +1397,14 @@ export function moduleArtifacts(
           visitUnion(node.fromId);
           visitUnion(node.unionId);
           break;
+        case "arrayRetype":
+          visitUnion(node.unionId);
+          break;
         case "yieldExpr":
           if (node.captureCompletion !== undefined) visitType(node.captureCompletion.returnType);
+          break;
+        case "genResume":
+          if (node.rawResult !== undefined) visitType(node.rawResult.record);
           break;
         case "instanceOfValue":
           for (const type of [node.value.type, node.classValue.type]) {
@@ -1590,6 +1616,15 @@ function cjsScalarLiteral(e: ts.Expression): boolean {
   );
 }
 
+/** `void <literal>`: the unit spelling a conditional or logical arm uses.
+ * The file-system shadow only casts a DECLARATOR's own `void <literal>`
+ * initializer to the open type (js-void-initializers), so an arm spelled
+ * this way reaches the checked arm test as a void expression; `null` and
+ * `undefined` arms already pass it. */
+function isVoidUnit(expression: ts.Expression): boolean {
+  return isVoidOfLiteral(withoutParenthesesTypeWrappers(expression));
+}
+
 /** True when a JS file-scope declaration's initializer provably LOWERS to
  * a checked-dynamic (or unit) value, so a DYN module global can hold it:
  * no initializer, a unit literal, or a checker-`any` call/member/
@@ -1599,6 +1634,21 @@ function cjsScalarLiteral(e: ts.Expression): boolean {
  * does everything else (object/array literals have their own rules;
  * typed-but-unmappable initializers keep the %init-local adoption). */
 function checkedGlobalReference(lowerer: Lowerer, expression: ts.Expression): boolean {
+  // A JavaScript read of the standard library's Buffer constructor AS A
+  // VALUE — `Buffer`, `globalThis.Buffer`, and the alias spellings
+  // stdlibGlobalNameOf resolves — lowers to the checked-dynamic
+  // `buffer.constructor` (property-access.ts's builtinGlobalValue): the
+  // runtime's "Buffer as a value", whose statics apply Node's argument
+  // handling. A shared module binding holds it like any other checked
+  // value, so an exported alias (`export let BufferRuntime =
+  // globalThis.Buffer ?? portableBuffer`) keeps a DYN module global;
+  // the %init-local adoption it used to get left every importing module
+  // with no binding for the name at all (#5704).
+  if (
+    isJsSourceFile(ts.getSourceFileOfNode(expression)) &&
+    lowerer.isStdlibGlobal(expression, "Buffer")
+  )
+    return true;
   if (ts.isIdentifier(expression)) return lowerer.globalOf(expression)?.type.kind === "dyn";
   if (
     !ts.isPropertyAccessExpression(expression) ||
@@ -1675,14 +1725,16 @@ function bindingSymbolAt(lowerer: Lowerer, node: ts.Identifier): ts.Symbol | und
  * an untyped conditional or logical initializer (`globalThis[KEY] ?? {
  * marks: [] }`): beside a checked arm the literal is built as a checked
  * object, so the binding holds a checked value whichever arm runs. Every
- * property is a non-computed assignment and every value is itself such a
- * literal or has a type the checked-dynamic tree can hold. */
+ * property is a non-computed assignment or a shorthand method (a
+ * function-valued field, which the object lowering spells as a closure),
+ * and every value is itself such a literal or has a type the
+ * checked-dynamic tree can hold. */
 function jsDynDataLiteral(lowerer: Lowerer, init: ts.Expression): boolean {
   let e: ts.Expression = init;
   while (ts.isParenthesizedExpression(e)) e = e.expression;
-  const held = (value: ts.Expression): boolean => {
-    if (jsDynDataLiteral(lowerer, value)) return true;
-    const type = lowerer.mapTypeOf(lowerer.typeOf(value));
+  /** Whether the checked-dynamic tree holds a value of the node's type. */
+  const heldType = (node: ts.Node): boolean => {
+    const type = lowerer.mapTypeOf(lowerer.typeOf(node));
     return (
       type === null ||
       type.kind === "dyn" ||
@@ -1693,10 +1745,23 @@ function jsDynDataLiteral(lowerer: Lowerer, init: ts.Expression): boolean {
       )
     );
   };
+  const held = (value: ts.Expression | ts.MethodDeclaration): boolean => {
+    // `{ from(input) { ... } }` in a JavaScript file is a method, not a
+    // property assignment: the object lowering gives it the closure
+    // `lowerLambda` builds, so it rides the function-valued rule.
+    if (ts.isMethodDeclaration(value))
+      return (
+        !ts.isComputedPropertyName(value.name) &&
+        !value.typeParameters?.nodes.length &&
+        heldType(value)
+      );
+    return jsDynDataLiteral(lowerer, value) || heldType(value);
+  };
   if (ts.isObjectLiteralExpression(e))
     return e.properties.nodes.every(
       (p) =>
-        ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && held(p.initializer),
+        (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && held(p.initializer)) ||
+        (ts.isMethodDeclaration(p) && held(p)),
     );
   if (ts.isArrayLiteralExpression(e))
     return e.elements.nodes.every(
@@ -1757,9 +1822,13 @@ function jsDynHoldableInitializer(
   if (ts.isIdentifier(e) && e.text === "undefined") return true;
   // The arms of a conditional or logical expression: checked values, or
   // strings, numbers and booleans, which box into the checked-dynamic
-  // result (`const APP_NAME = config.name || "pi"`).
+  // result (`const APP_NAME = config.name || "pi"`), or the unit values a
+  // checked slot holds as unit arms (`const hostBuffer = hasBuffer ?
+  // globalThis.Buffer : void 0` — the portable-fallback spelling #5704
+  // reports).
   const arm = (x: ts.Expression): boolean => {
     if (jsDynHoldableInitializer(lowerer, x, shared)) return true;
+    if (isVoidUnit(x)) return true;
     const kind = lowerer.mapTypeOf(lowerer.typeOf(x))?.kind;
     return kind === "string" || kind === "f64" || kind === "bool";
   };
@@ -3357,7 +3426,6 @@ export function collectGlobals(
     )
       continue;
     const list = stmt.declarationList;
-    if ((list.flags & ts.NodeFlags.Using) !== 0) continue; // fenced at the statement lowering
     // An EXPORTED member of a function+namespace merge has no module global:
     // its storage is the merged function's own-property table, written at
     // the statement's position (lower-fundule.ts).
@@ -4194,6 +4262,9 @@ export function collectGlobals(
           // assertion left.
           const assertedDictionaryType = assertedDictionaryBindingType(lowerer, decl);
           if (assertedDictionaryType !== null) type = assertedDictionaryType;
+          // `const x = dynValue as T` whose uses only read declared members:
+          // the assertion erases, so the binding holds the dynamic value.
+          if (lenientDynCastBinding(lowerer, decl)) type = DYN;
           // `const made = new V()` where V is a mixin RESULT binding: the
           // checker types the value by the class expression the mixin body
           // returns, but the binding holds the call site's INSTANTIATION
@@ -4487,6 +4558,16 @@ export function collectGlobals(
             );
           }
           const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+          // A global written a Proxy-tainted value keeps checked-dynamic
+          // storage from its declaration: destructuring assignments lower
+          // before the declarations they write to, so the decision cannot
+          // wait for lowerVarDecl.
+          if (
+            symbol !== undefined &&
+            (lowerer.proxyTaintedSymbols.has(symbol) ||
+              proxyTaintedAssignmentSymbols(lowerer, sf).has(symbol))
+          )
+            type = DYN;
           // Merged `var` redeclarations (`var y = 1; ...; var y = 2;` —
           // one symbol) register exactly one global; later declarations
           // are plain assignments.
@@ -5041,6 +5122,13 @@ export function lowerFileInit(
     // stores the global object as a value, installs the program's lookup
     // before its body runs.
     if (installsGlobalValues(lowerer, sf)) header.push(...globalValuesInstall(lowerer, loc0, sf));
+    if (
+      (sf === lowerer.entry ||
+        lowerer.workerTargets.includes(sf) ||
+        lowerer.forkTargets.includes(sf)) &&
+      (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
+    )
+      header.push(...wrapperConstructorInstalls(lowerer, loc0));
     // Top-level `this` of a CommonJS module: its object exists before the
     // module's first statement (lowerCjsTopLevelThis).
     const exportsThis = lowerer.cjsExportsThis.get(sf);
@@ -5440,6 +5528,7 @@ export function lowerFileInit(
     const body = [...header, ...islandUnplaced, ...prelude];
     let at = 0;
     let funduleAt = 0;
+    const usingMarkers: UsingMarker[] = [];
     // Mixin instantiations the statics list above already carries. One the
     // program discovers LATER — a class expression's heritage lowers with
     // its statement, after the list was built — is placed by the statement
@@ -5477,10 +5566,12 @@ export function lowerFileInit(
       const deferred = lowerer.cycleInitDeclarations.has(stmt)
         ? null
         : lowerer.deferredModuleInitializers?.defer(lowerer, stmt);
+      const stmtUsingMarkers: UsingMarker[] = [];
       const stmtIr = withCycleInitFlags(
         lowerer,
         stmt,
-        deferred ? [deferred] : lowerer.lowerStmts([stmt]),
+        deferred ? [deferred] : lowerer.lowerStmts([stmt], stmtUsingMarkers),
+        stmtUsingMarkers,
       );
       // Mixin instantiations created while THIS statement lowered (a class
       // expression's heritage is such a call) evaluate at this statement,
@@ -5498,6 +5589,9 @@ export function lowerFileInit(
       // Class EXPRESSIONS inside this statement queued their static
       // inits while it lowered: they land immediately before it — JS's
       // order for the supported whole-initializer positions.
+      const stmtStart = body.length + lateStatics.length + lowerer.pendingClassExprInits.length;
+      for (const marker of stmtUsingMarkers)
+        usingMarkers.push({ ...marker, start: stmtStart + marker.start });
       body.push(...lateStatics, ...lowerer.pendingClassExprInits.splice(0), ...stmtIr);
     }
     while (at < statics.length) {
@@ -5508,6 +5602,7 @@ export function lowerFileInit(
       body.push(...funduleFnStoreAt(funduleFns[funduleAt]!));
       funduleAt++;
     }
+    foldUsingMarkers(body, usingMarkers);
     // The value an ESM default import of this module binds: module.exports
     // after every statement of the module ran (a top-level return records it
     // at its own position, lower-stmts.ts).
@@ -5582,13 +5677,19 @@ export function lowerFileInit(
         loc: loc0,
       });
     }
-    if (
-      moduleRef === null &&
-      guardId !== undefined &&
-      !isAsync &&
-      importRetryModules(lowerer).has(sf)
-    ) {
-      rememberEvaluationError(lowerer, guardId, body, loc0);
+    if (moduleRef === null && guardId !== undefined && !isAsync) {
+      if (importRetryModules(lowerer).has(sf)) {
+        rememberEvaluationError(lowerer, guardId, body, loc0);
+      } else if (cjsInitRetriesAfterFailure(lowerer, sf)) {
+        retryInitializerOnThrow(
+          lowerer,
+          guardId,
+          evaluatingId,
+          body,
+          (evaluatingId !== undefined ? 1 : 0) + 2,
+          loc0,
+        );
+      }
     }
     const loc: SrcLoc = { file: sf.fileName, start: 0, end: 0 };
     return {
@@ -5632,6 +5733,59 @@ function importRetryModules(lowerer: Lowerer): ReadonlySet<ts.SourceFile> {
   }
   lowerer.importRetryModules = out;
   return out;
+}
+
+/** Whether a guarded CommonJS initializer can run a second time, so a
+ * failed evaluation must leave the run-once guard clear: Node removes a
+ * module from its cache when its evaluation throws, and the next require()
+ * evaluates the module again. The entry's %init call runs once from %main
+ * (a throw there ends the process), unless a program module requires the
+ * entry itself. A library's init entry runs once per instance. */
+function cjsInitRetriesAfterFailure(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (lowerer.libraryBuild || sf.fileName.endsWith(".json")) return false;
+  if (isNodeEsmFile(sf, lowerer.program)) return false;
+  return sf !== lowerer.entry || lowerer.entryReachedByProgram;
+}
+
+/** Wraps a guarded CommonJS initializer so a thrown evaluation clears its
+ * run-once guard before the error propagates: Node drops the module from
+ * the cache on failure, and a later require() has to evaluate it again. The
+ * first `preamble` statements (the guard check and flag store, plus the
+ * evaluation window flag) stay outside the handler. */
+function retryInitializerOnThrow(
+  lowerer: Lowerer,
+  guardId: string,
+  evaluatingId: string | undefined,
+  body: IrStmt[],
+  preamble: number,
+  loc: SrcLoc,
+): void {
+  const guarded = body.splice(preamble);
+  const caught = lowerer.declareHiddenLocal("%moduleError", CAUGHT);
+  const reset: IrStmt[] = [
+    {
+      kind: "assign",
+      localId: guardId,
+      value: { kind: "boolLit", value: false, type: BOOL, loc },
+      loc,
+    },
+  ];
+  if (evaluatingId !== undefined) {
+    reset.push({
+      kind: "assign",
+      localId: evaluatingId,
+      value: { kind: "boolLit", value: false, type: BOOL, loc },
+      loc,
+    });
+  }
+  body.push({
+    kind: "tryCatch",
+    tryBody: guarded,
+    catchBody: [...reset, { kind: "rethrow", localId: caught.id, loc }],
+    catchLocalId: caught.id,
+    finallyBody: null,
+    loc,
+  });
 }
 
 /** Wraps a guarded module body so a thrown evaluation error is kept and
@@ -5705,6 +5859,7 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...cjsModuleRegistryPrelude(lowerer, loc),
     ...handleEventReaderPrelude(lowerer, loc),
     ...dateClassOperationPrelude(lowerer, loc),
+    ...wasmSuspendingReaderPrelude(lowerer, loc),
   ];
   const roots = [lowerer.entry, ...lowerer.forkTargets, ...lowerer.workerTargets];
   const isAsync = roots.some((root) => lowerer.asyncInitFiles.has(root));
@@ -5862,7 +6017,15 @@ export function buildMain(lowerer: Lowerer): IrFunction {
       kind: "if",
       cond: { kind: "libCall", fn: "worker.isMainThread", args: [], type: BOOL, loc },
       then: mainBody,
-      else_: [...cjsModuleRegistryPrelude(lowerer, loc), ...(workerBody ?? [])],
+      // A worker thread starts here, and its startup work is its own: the
+      // module registry, and the startup registrations the runtime keeps
+      // per thread rather than per process, which a thread that skipped them
+      // would answer from another thread's (empty) slot.
+      else_: [
+        ...cjsModuleRegistryPrelude(lowerer, loc),
+        ...wasmSuspendingReaderPrelude(lowerer, loc),
+        ...(workerBody ?? []),
+      ],
       loc,
     });
   }

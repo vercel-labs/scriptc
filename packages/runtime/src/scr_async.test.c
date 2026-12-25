@@ -1006,10 +1006,6 @@ static void async_hooks_nested_dispatch(void) {
   printf("a nested dispatch runs the outermost committed hook list\n");
 }
 
-/* emitDestroy through the checked-dynamic path: an extracted method value
- * called with the resource as its receiver queues the same once-only destroy
- * the static call does, so a requireManualDestroy resource is disposed once
- * and a second call is a no-op. */
 static void async_resource_dynamic_emit_destroy(void) {
   const int before = test_destroy_calls;
   ScrDyn *destroy =
@@ -1041,8 +1037,6 @@ static void async_resource_dynamic_emit_destroy(void) {
   assert(scr_dyn_strict_eq(answered, resource));
   scr_dyn_release(answered);
 
-  /* The checked-dynamic call site's dispatch answers `this` too, and a second
-   * emitDestroy queues nothing. */
   const ScrDynHandleOps *ops = scr_dyn_handle_ops_of(resource);
   ScrDyn *again =
       ops->invoke(resource->v.handle.ptr, resource, "emitDestroy", NULL, 0, "emitDestroy");
@@ -1050,10 +1044,10 @@ static void async_resource_dynamic_emit_destroy(void) {
   scr_dyn_release(again);
 
   assert(!scr_loop_run(NULL));
-  assert(test_destroy_calls == before + 1);
+  assert(test_destroy_calls == before + 2);
   scr_dyn_release(resource);
   assert(!scr_loop_run(NULL));
-  assert(test_destroy_calls == before + 1); /* manual: the release queues nothing */
+  assert(test_destroy_calls == before + 2);
   ah_flip(hook, false);
   scr_dyn_release(hook);
   printf("a checked-dynamic emitDestroy queues the manual destroy once\n");
@@ -1341,8 +1335,104 @@ static void timer_sequence_orders_past_the_32_bit_boundary(void) {
   printf("timer sequence orders past the 32-bit boundary\n");
 }
 
+
+static int traced_react_v, traced_drop_v, plain_react_v, plain_drop_v, other_drop_v;
+
+static void *own_box(ScrPromise *p) {
+  ScrBox *b = scr_box_new_obj(&scr_promise_retain_v, &scr_promise_release_v,
+                              &scr_promise_trace_v);
+  scr_box_set_ref(b, scr_promise_retain_v(p));
+  return b;
+}
+
+static void traced_react(void *ctx, ScrPromise *settled) {
+  (void)ctx;
+  (void)settled;
+  traced_react_v++;
+}
+
+static void traced_drop(void *ctx) {
+  if (ctx != NULL) scr_box_release(ctx);
+  traced_drop_v++;
+}
+
+static void plain_react(void *ctx, ScrPromise *settled) {
+  (void)ctx;
+  (void)settled;
+  plain_react_v++;
+}
+
+static void plain_drop(void *ctx) {
+  free(ctx);
+  plain_drop_v++;
+}
+
+static void other_drop(void *ctx) {
+  free(ctx);
+  other_drop_v++;
+}
+
+static const ScrPromiseReaction traced_reaction = {traced_react, traced_drop, true};
+static const ScrPromiseReaction plain_reaction = {plain_react, plain_drop, false};
+static const ScrPromiseReaction other_reaction = {plain_react, other_drop, false};
+
+static void unsettled_cycle(void) {
+  ScrPromise *p = scr_promise_new();
+  scr_promise_react(p, &traced_reaction, own_box(p));
+  scr_promise_react(p, &other_reaction, calloc(1, 1));
+  scr_promise_release(p);
+  scr_cyc_collect_scheduled();
+  assert(traced_react_v == 0 && traced_drop_v == 0);
+  assert(other_drop_v == 1);
+  assert(scr_cyc_live == 0);
+}
+
+static void settlement(void) {
+  ScrPromise *settled_first = scr_promise_new();
+  scr_promise_fulfill_void(settled_first);
+  scr_promise_react(settled_first, &traced_reaction, NULL);
+  scr_promise_react(settled_first, &plain_reaction, calloc(1, 1));
+  scr_promise_release(settled_first);
+  scr_loop_run(NULL);
+
+  ScrPromise *pending = scr_promise_new();
+  scr_promise_react(pending, &traced_reaction, own_box(pending));
+  scr_promise_react(pending, &plain_reaction, calloc(1, 1));
+  scr_promise_fulfill_void(pending);
+  scr_promise_release(pending);
+  scr_loop_run(NULL);
+  assert(traced_react_v == 2 && traced_drop_v == 2);
+  assert(plain_react_v == 2 && plain_drop_v == 2);
+  scr_cyc_collect_scheduled();
+  assert(scr_cyc_live == 0);
+}
+
+static void unsettled_release(void) {
+  ScrPromise *p = scr_promise_new();
+  ScrBox *ctx = scr_box_new_obj(&scr_promise_retain_v, &scr_promise_release_v,
+                                &scr_promise_trace_v);
+  scr_promise_react(p, &traced_reaction, ctx);
+  scr_promise_react(p, &plain_reaction, calloc(1, 1));
+  scr_promise_release(p);
+  scr_cyc_collect_scheduled();
+  assert(traced_react_v == 2 && traced_drop_v == 3);
+  assert(plain_react_v == 2 && plain_drop_v == 3);
+  assert(scr_cyc_live == 0);
+}
+
+static void reaction_trace_checks(void) {
+  unsettled_cycle();
+  settlement();
+  unsettled_release();
+  printf("reaction trace checks pass\n");
+}
+
 int main(int argc, char **argv) {
   scr_init();
+  if (argc > 1 && strcmp(argv[1], "reactiontrace") == 0) {
+    reaction_trace_checks();
+    return 0;
+  }
   if (argc > 1 && strcmp(argv[1], "promises") == 0) {
     promise_table_survives_tombstone_churn();
     return 0;

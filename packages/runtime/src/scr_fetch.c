@@ -79,6 +79,7 @@ enum {
   SF_COLLECT_BYTES,
   SF_COLLECT_ARRAY_BUFFER,
   SF_COLLECT_BLOB,
+  SF_COLLECT_WASM,
 };
 
 enum {
@@ -98,6 +99,9 @@ struct SfCollector {
    * none). The type is read from it when the read settles, as the body
    * readers do: a Content-Type set after the call applies. */
   SfHeaders *blob_headers;
+  size_t limit;
+  bool has_limit;
+  bool overflow;
 };
 
 static SfHeaders *sf_headers_retain(SfHeaders *h);
@@ -192,16 +196,44 @@ struct SfStream {
   void *error_watch_ctx;
 };
 
+/* Header tables are small: a proxy request holds tens of entries, not
+ * hundreds. Keeping the first SF_HEADERS_INLINE entries in the handle
+ * itself removes the ScrArr allocation and its push bookkeeping from every
+ * `new Headers()`, and the 32-bit name hash turns each lookup into one
+ * unsigned compare before the byte compare. */
+#define SF_HEADERS_INLINE 16
+
+typedef struct SfHeaderEntry {
+  ScrStr *name;
+  ScrStr *value;
+  /* FNV-1a over the stored name bytes. Names in a canonical table are
+   * lowercase already; append/delete lookups fold the query the same way,
+   * so a hash difference rules a pair out without a memcmp. */
+  uint32_t hash;
+} SfHeaderEntry;
+
 struct SfHeaders {
   size_t rc;
-  ScrArr *pairs;
-  /* Fetch's "sort and combine" list of `pairs` as flat name/value pairs,
-   * built on the first iteration step and dropped by every mutation. */
-  ScrArr *sorted;
+  size_t len;
+  size_t cap;
+  SfHeaderEntry *entries; /* inline_entries until cap exceeds the inline size */
+  SfHeaderEntry inline_entries[SF_HEADERS_INLINE];
+  /* One bit per hash byte, set on insertion. A clear bit proves the name is
+   * absent; a set bit needs the hash and byte compares. Deletions leave the
+   * bit set, so it can only produce a false positive. */
+  uint64_t bloom;
+  /* Fetch's "sort and combine" list, built on the first iteration step and
+   * dropped by every mutation. */
+  SfHeaderEntry *sorted;
+  size_t sorted_len;
+  size_t sorted_cap;
+  SfHeaderEntry inline_sorted[SF_HEADERS_INLINE];
+  bool sorted_valid;
   bool immutable;
-  /* `pairs` is in the form sf_add_converted_headers builds: lowercase valid
-   * names, trimmed valid UTF-8 values, one combined pair per name except
-   * set-cookie. Headers built from wire lines are not (duplicates stay). */
+  /* The entries are in the form sf_add_converted_headers builds: lowercase
+   * valid names, trimmed valid UTF-8 values, one combined pair per name
+   * except set-cookie. Headers built from wire lines are not (duplicates
+   * stay). */
   bool canonical;
   /* The own-property table (+1), adopted from scr_dyn_handle_props.c and
    * traced with the native object, so a property that refers back to this
@@ -312,6 +344,7 @@ extern bool scr_blob_body_info(const ScrDyn *value, ScrBytes **bytes,
 
 static ScrStr *sf_trim_header_value(const ScrStr *value);
 static bool sf_header_value_ok(const ScrStr *value);
+static bool sf_http_whitespace(char c);
 /* A Blob or File body is not BodyInit's USVString fallback: extractBody sends
  * the blob's bytes, and a non-empty type becomes Content-Type when the
  * headers do not set one. Both outputs are +1 (NULL `type` when the blob
@@ -517,8 +550,16 @@ static SfSignal *sf_signal_retain(SfSignal *s) {
   return s;
 }
 
-static void sf_signal_release(SfSignal *s);
+typedef struct SfSignalDependency SfSignalDependency;
+struct SfSignalDependency {
+  SfSignal *source;    /* kept alive by the dependent's direct inputs */
+  SfSignal *dependent; /* weak; unlinks the edge before releasing inputs */
+  SfSignalDependency *next_source;
+  SfSignalDependency *prev_dependent;
+  SfSignalDependency *next_dependent;
+};
 
+#ifndef SCR_FETCH_SIGNAL_ONLY
 static void sf_watch_free(SfSignalWatch *w) {
   if (!w) return;
   if (w->source) {
@@ -531,14 +572,20 @@ static void sf_watch_free(SfSignalWatch *w) {
   }
   free(w);
 }
+#endif
 
 static void sf_signal_release(SfSignal *s) {
   if (!s || --s->rc > 0) return;
-  for (size_t i = 0; i < s->source_count; i++) {
-    sf_watch_free(s->source_watches[i]);
-    sf_signal_release(s->sources[i]);
+  while (s->dependencies) {
+    SfSignalDependency *d = s->dependencies;
+    s->dependencies = d->next_source;
+    if (d->prev_dependent) d->prev_dependent->next_dependent = d->next_dependent;
+    else d->source->dependents = d->next_dependent;
+    if (d->next_dependent) d->next_dependent->prev_dependent = d->prev_dependent;
+    else d->source->dependents_tail = d->prev_dependent;
+    free(d);
   }
-  free(s->source_watches);
+  for (size_t i = 0; i < s->source_count; i++) sf_signal_release(s->sources[i]);
   free(s->sources);
   scr_et_core_drop(&s->core);
   sf_signal_drop_reason(s);
@@ -552,6 +599,7 @@ static void sf_signal_release_v(void *p) {
   sf_signal_release((SfSignal *)p);
 }
 
+#ifndef SCR_FETCH_SIGNAL_ONLY
 static SfSignalWatch *sf_signal_watch(SfSignal *source, void *owner,
                                      void (*fire)(SfSignalWatch *,
                                                   SfSignal *)) {
@@ -564,6 +612,7 @@ static SfSignalWatch *sf_signal_watch(SfSignal *source, void *owner,
   source->watchers = w;
   return w;
 }
+#endif
 
 /* runAbort: a trusted 'abort' Event through the signal's EventTarget. */
 static void sf_signal_dispatch_abort(SfSignal *s) {
@@ -574,9 +623,8 @@ static void sf_signal_dispatch_abort(SfSignal *s) {
   scr_dyn_release(event);
 }
 
-static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
-                                 ScrError *error_reason) {
-  if (s->aborted) return;
+static void sf_signal_mark_aborted(SfSignal *s, ScrDyn *reason,
+                                   ScrError *error_reason) {
   s->aborted = true;
   if (reason && reason->kind == SCR_DYN_HANDLE &&
       reason->v.handle.ptr == s &&
@@ -589,6 +637,9 @@ static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
     sf_signal_track_reason(s);
   }
   s->error_reason = error_reason ? scr_error_retain(error_reason) : NULL;
+}
+
+static void sf_signal_run_abort(SfSignal *s) {
   while (s->watchers) {
     SfSignalWatch *w = s->watchers;
     s->watchers = w->next;
@@ -596,6 +647,32 @@ static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
     w->fire(w, s); /* the owner may free w */
   }
   sf_signal_dispatch_abort(s);
+}
+
+static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
+                                 ScrError *error_reason) {
+  if (s->aborted) return;
+  sf_signal_mark_aborted(s, reason, error_reason);
+  sf_signal_retain(s);
+
+  /* The flattened dependent set is already in registration order. Mark and
+   * retain every pending signal before any abort algorithm or event runs:
+   * callbacks may release a dependent or abort another source reentrantly. */
+  SfSignal **tail = &s->abort_next;
+  for (SfSignalDependency *d = s->dependents; d; d = d->next_dependent) {
+    SfSignal *out = d->dependent;
+    if (out->aborted) continue;
+    sf_signal_mark_aborted(out, reason, error_reason);
+    *tail = sf_signal_retain(out);
+    tail = &out->abort_next;
+  }
+  while (s) {
+    SfSignal *next = s->abort_next;
+    s->abort_next = NULL;
+    sf_signal_run_abort(s);
+    sf_signal_release(s);
+    s = next;
+  }
 }
 
 static void sf_signal_abort_default(SfSignal *s, bool timeout) {
@@ -707,11 +784,20 @@ ScrDyn *scr_fetch_abort_now(ScrDyn *reason) {
   return out;
 }
 
-static void sf_any_source_abort(SfSignalWatch *w, SfSignal *source) {
-  SfSignal *out = (SfSignal *)w->owner;
-  ScrDyn *reason = sf_signal_reason_ref(source);
-  sf_signal_abort_full(out, reason, source->error_reason);
-  scr_dyn_release(reason);
+static void sf_any_add_source(SfSignal *out, SfSignal *source) {
+  SfSignalDependency *tail = source->dependents_tail;
+  /* Construction is synchronous, so a duplicate root is still at the tail. */
+  if (tail && tail->dependent == out) return;
+  SfSignalDependency *d = calloc(1, sizeof *d);
+  if (!d) sf_oom();
+  d->source = source;
+  d->dependent = out;
+  d->next_source = out->dependencies;
+  out->dependencies = d;
+  d->prev_dependent = tail;
+  if (tail) tail->next_dependent = d;
+  else source->dependents = d;
+  source->dependents_tail = d;
 }
 
 /* AbortSignal.any's `signals` sequence: an array (or a materialized
@@ -780,13 +866,13 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
   ScrDyn *list = sf_any_signal_list(signals);
   if (!list) return NULL;
   SfSignal *out = sf_signal_new();
+  out->is_composite = true;
   out->source_count = list->v.arr.len;
   if (out->source_count) {
     out->sources = calloc(out->source_count, sizeof *out->sources);
-    out->source_watches =
-        calloc(out->source_count, sizeof *out->source_watches);
-    if (!out->sources || !out->source_watches) sf_oom();
+    if (!out->sources) sf_oom();
   }
+  SfSignal *first_aborted = NULL;
   for (size_t i = 0; i < out->source_count; i++) {
     const ScrDyn *item =
         scr_dyn_arr_has_index(list, i) ? list->v.arr.items[i] : scr_dyn_undefined();
@@ -797,13 +883,23 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
       return NULL;
     }
     out->sources[i] = sf_signal_retain(source);
-    if (source->aborted) {
-      ScrDyn *reason = sf_signal_reason_ref(source);
-      sf_signal_abort_full(out, reason, source->error_reason);
-      scr_dyn_release(reason);
-    } else {
-      out->source_watches[i] =
-          sf_signal_watch(source, out, &sf_any_source_abort);
+    if (source->aborted && !first_aborted) first_aborted = source;
+  }
+  if (first_aborted) {
+    ScrDyn *reason = sf_signal_reason_ref(first_aborted);
+    sf_signal_mark_aborted(out, reason, first_aborted->error_reason);
+    scr_dyn_release(reason);
+  } else {
+    /* Depend directly on the non-composite roots. This registers nested
+     * composites in the same FIFO as their siblings, not in tree order. */
+    for (size_t i = 0; i < out->source_count; i++) {
+      SfSignal *source = out->sources[i];
+      if (!source->is_composite) {
+        sf_any_add_source(out, source);
+      } else {
+        for (SfSignalDependency *d = source->dependencies; d; d = d->next_source)
+          sf_any_add_source(out, d->source);
+      }
     }
   }
   scr_dyn_release(list);
@@ -1359,6 +1455,57 @@ static ScrBytes *sf_chunk_bytes(const ScrDyn *chunk) {
   return NULL;
 }
 
+/* Whether `bytes` more would pass the collection's byte budget. */
+static bool sf_collector_over_limit(const SfCollector *c, size_t bytes) {
+  if (!c->has_limit) return false;
+  return c->len > c->limit || bytes > c->limit - c->len;
+}
+
+/* The BufferSource one streaming WebAssembly chunk holds, borrowed (a typed
+ * reference is materialized into `held`, +1, for the caller to release), or
+ * NULL with V8's chunk TypeError pending. Unlike the body readers, which take
+ * Uint8Array chunks only as Node's body mixin does, the streaming compiler
+ * accepts any view or ArrayBuffer. */
+static const ScrBytes *sf_chunk_buffer_source(const ScrDyn *chunk, ScrDyn **held) {
+  *held = NULL;
+  const ScrDyn *value = chunk;
+  if (value && value->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *materialized = scr_dyn_typed_ref_materialize(chunk);
+    if (!materialized) return NULL;
+    *held = materialized;
+    value = materialized;
+  }
+  if (value && value->kind == SCR_DYN_BYTES) return value->v.bytes;
+  if (value && value->kind == SCR_DYN_HANDLE && scr_array_buffer_is(value))
+    return value->v.handle.ptr;
+  static const char message[] = "chunk must be an ArrayBufferView or an ArrayBuffer";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_TYPE");
+  return NULL;
+}
+
+/* One streaming WebAssembly chunk's bytes: its BufferSource is resolved and
+ * validated first, so a value that is no BufferSource rejects with V8's
+ * TypeError even when the collection's budget is exhausted, then the bytes are
+ * copied only when they fit the budget (`*overflow` set otherwise). */
+static ScrBytes *sf_wasm_chunk_bytes(SfCollector *c, const ScrDyn *chunk, bool *overflow) {
+  ScrDyn *held = NULL;
+  const ScrBytes *source = sf_chunk_buffer_source(chunk, &held);
+  if (!source) {
+    scr_dyn_release(held);
+    return NULL;
+  }
+  size_t size = scr_bytes_byte_len((ScrBytes *)source);
+  if (!sf_collector_over_limit(c, size)) {
+    ScrBytes *bytes = scr_bytes_new(SCR_BYTES_U8, (double)size);
+    if (size != 0) memcpy(bytes->data, source->data, size);
+    scr_dyn_release(held);
+    return bytes;
+  }
+  scr_dyn_release(held);
+  *overflow = true;
+  return NULL;
+}
+
 static ScrDyn *sf_read_result(bool done, ScrDyn *value, bool done_first) {
   ScrDyn *result = scr_dyn_new_obj();
   if (done_first) scr_dyn_obj_set(result, "done", 4, scr_dyn_new_bool(done));
@@ -1402,6 +1549,10 @@ static void sf_reader_reject_all(SfReader *r, ScrDyn *reason) {
 
 static void sf_collector_append(SfCollector *c, const ScrBytes *bytes) {
   if (bytes->len == 0) return;
+  if (sf_collector_over_limit(c, bytes->len)) {
+    c->overflow = true;
+    return;
+  }
   if (c->len > SIZE_MAX - bytes->len) sf_oom();
   size_t need = c->len + bytes->len;
   if (need > c->cap) {
@@ -1966,6 +2117,11 @@ static void sf_collector_settle_react(void *ctx, ScrPromise *settled) {
   (void)settled;
   SfCollector *c = ctx;
   ScrDyn *value = NULL;
+  if (c->overflow) {
+    scr_promise_fulfill_ref(c->promise, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+    return;
+  }
   ScrBytes *bytes = scr_bytes_new(SCR_BYTES_U8, (double)c->len);
   if (c->len) memcpy(bytes->data, c->data, c->len);
   if (c->mode == SF_COLLECT_JSON) {
@@ -2006,6 +2162,28 @@ static void sf_collector_settle_drop(void *ctx) {
 static const ScrPromiseReaction sf_collector_settle = {
     sf_collector_settle_react, sf_collector_settle_drop};
 
+/* Gives a streaming read's reader back, so its body ends unlocked. */
+static void sf_collector_release_reader(SfStream *s) {
+  s->internal_lock = false;
+#ifdef SCR_HANDLE_CLASSES
+  if (s->web_reader) {
+    ScrDyn *released =
+        scr_dyn_invoke(s->web_reader, "releaseLock", NULL, 0, "ReadableStreamDefaultReader.releaseLock");
+    scr_dyn_release(released);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+#endif
+}
+
+/* A streaming WebAssembly read takes the body's reader and gives it back when
+ * it settles, as the reader loop Node's wasm_web_api runs leaves it; every
+ * other collection keeps its lock, as Node's body mixin does. */
+static void sf_collector_unlock(SfStream *s) {
+  SfCollector *c = s->collector;
+  if (!c || c->mode != SF_COLLECT_WASM) return;
+  sf_collector_release_reader(s);
+}
+
 /* A body reader awaits the body's stream before it builds its value, so a
  * read settles one microtask after the body's last chunk, and a blob()
  * reads the Content-Type at that settle. The completion job runs there;
@@ -2013,6 +2191,7 @@ static const ScrPromiseReaction sf_collector_settle = {
 static void sf_collector_finish(SfStream *s) {
   SfCollector *c = s->collector;
   if (!c) return;
+  sf_collector_unlock(s);
   s->collector = NULL;
   ScrPromise *hop = scr_promise_new();
   scr_promise_fulfill_void(hop);
@@ -2022,6 +2201,7 @@ static void sf_collector_finish(SfStream *s) {
 
 static void sf_collector_reject(SfStream *s, ScrDyn *reason) {
   if (!s->collector) return;
+  sf_collector_unlock(s);
   sf_reject_promise_reason(s->collector->promise, reason);
   sf_collector_drop(s);
 }
@@ -2034,6 +2214,80 @@ static void sf_release(SfTransfer *t);
 static void sf_inflate_resume(SfTransfer *t);
 static void sf_stream_pull(SfStream *s);
 static void sf_stream_schedule_initial_pull(SfStream *s);
+static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason, bool through_reader);
+
+/* An abandoned body whose cancellation is still running: the read settles
+ * once the cancellation does, as the iterator Node's wasm_web_api runs awaits
+ * it, and keeps the error the read failed with whatever `cancel` answers. */
+typedef struct SfAbandonWait {
+  SfStream *stream;
+  ScrPromise *result;
+  ScrDyn *reason;
+  bool overflow;
+} SfAbandonWait;
+
+static void sf_abandon_settle(void *ctx, ScrPromise *settled) {
+  (void)settled;
+  SfAbandonWait *w = ctx;
+  sf_stream_drop_chunks(w->stream);
+  if (w->overflow) {
+    scr_promise_fulfill_ref(w->result, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+  } else if (w->reason) {
+    sf_reject_promise_reason(w->result, w->reason);
+  } else {
+    scr_promise_reject_pending(w->result);
+  }
+}
+
+static void sf_abandon_release(void *ctx) {
+  SfAbandonWait *w = ctx;
+  sf_stream_release(w->stream);
+  scr_promise_release(w->result);
+  scr_dyn_release(w->reason);
+  free(w);
+}
+
+static const ScrPromiseReaction sf_abandon_settle_reaction = {
+    sf_abandon_settle, sf_abandon_release};
+
+/* Ends a streaming read that gives up on an open body: the source is
+ * cancelled while its reader is still attached, the reader is given back at
+ * once, and the read settles once the cancellation ends, so a producer the
+ * program holds is told nothing more is read and the body ends used and
+ * unlocked, as the iterator Node's wasm_web_api cancels and releases it.
+ * `overflow` fulfills the read with null (a body past the byte budget);
+ * otherwise it rejects with `reason`, NULL taking the pending exception. */
+static void sf_collector_abandon(SfStream *s, bool overflow, ScrDyn *reason) {
+  SfCollector *c = s->collector;
+  if (!c) return;
+  bool wasm = c->mode == SF_COLLECT_WASM;
+  ScrPromise *promise = scr_promise_retain(c->promise);
+  sf_collector_drop(s);
+  if (wasm) {
+    ScrPromise *canceled = sf_stream_cancel(s, NULL, true);
+    SfAbandonWait *w = calloc(1, sizeof *w);
+    if (!w) sf_oom();
+    w->stream = sf_stream_retain(s);
+    w->result = promise;
+    w->reason = reason ? scr_dyn_retain(reason) : NULL;
+    w->overflow = overflow;
+    scr_promise_react(canceled, &sf_abandon_settle_reaction, w);
+    scr_promise_release(canceled);
+    sf_collector_release_reader(s);
+    return;
+  }
+  sf_stream_drop_chunks(s);
+  if (overflow) {
+    scr_promise_fulfill_ref(promise, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+  } else if (reason) {
+    sf_reject_promise_reason(promise, reason);
+  } else {
+    scr_promise_reject_pending(promise);
+  }
+  scr_promise_release(promise);
+}
 
 /*
  * A default ReadableStream has a one-chunk high-water mark. Apply that
@@ -2099,29 +2353,38 @@ static void sf_stream_drain(SfStream *s) {
       if (!s->head) s->tail = NULL;
       s->queued--;
 #ifdef SCR_HANDLE_CLASSES
-      ScrBytes *bytes;
-      /* A body read from a JavaScript ReadableStream, or from a clone or
-       * tee branch of one, takes Uint8Array chunks only, as Node's body
-       * mixin does. */
-      if (s->u8_chunks && !scr_dyn_bytes_is(c->value, SCR_BYTES_U8)) {
+      ScrBytes *bytes = NULL;
+      if (s->collector->mode == SF_COLLECT_WASM) {
+        bytes = sf_wasm_chunk_bytes(s->collector, c->value, &s->collector->overflow);
+      } else if (s->u8_chunks && !scr_dyn_bytes_is(c->value, SCR_BYTES_U8)) {
+        /* A body read from a JavaScript ReadableStream, or from a clone or
+         * tee branch of one, takes Uint8Array chunks only, as Node's body
+         * mixin does. */
         sf_type_error("Received non-Uint8Array chunk");
-        bytes = NULL;
       } else {
         bytes = sf_chunk_bytes(c->value);
       }
 #else
-      ScrBytes *bytes = sf_chunk_bytes(c->value);
+      ScrBytes *bytes = s->collector->mode == SF_COLLECT_WASM
+                            ? sf_wasm_chunk_bytes(s->collector, c->value, &s->collector->overflow)
+                            : sf_chunk_bytes(c->value);
 #endif
-      if (!bytes) {
+      if (!bytes && !s->collector->overflow) {
+        ScrCaught *caught = scr_exc_pending() ? scr_exc_take() : NULL;
+        ScrDyn *reason = caught ? scr_caught_to_dyn(caught) : NULL;
         sf_chunk_release(c);
-        scr_promise_reject_pending(s->collector->promise);
-        sf_collector_drop(s);
-        sf_stream_drop_chunks(s);
+        sf_collector_abandon(s, false, reason);
+        scr_dyn_release(reason);
+        scr_caught_release(caught);
+        return;
+      }
+      sf_chunk_release(c);
+      if (s->collector->overflow) {
+        sf_collector_abandon(s, true, NULL);
         return;
       }
       sf_collector_append(s->collector, bytes);
       scr_bytes_release(bytes);
-      sf_chunk_release(c);
     }
     sf_stream_finish_close(s);
     sf_response_resume_if_ready(s);
@@ -2562,7 +2825,6 @@ static bool sf_is_web_body(const ScrDyn *body) {
 
 static SfReader *sf_stream_get_reader(SfStream *s);
 static bool sf_reader_read_request(SfReader *r, ScrPromise *p, const ScrFetchReadSink *sink, void *sink_ctx);
-static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason, bool through_reader);
 
 /* The web view's source (scr_webstream_readable_over): it reads the stream
  * through a reader of its own, taken at the first pull. */
@@ -2648,8 +2910,15 @@ static SfStream *sf_stream_body_source(SfStream *s) {
 static bool sf_view_unusable(const SfStream *s) {
   return s->web_view && scr_web_stream_bridge->unusable(s->web_view);
 }
+
+/* Whether a reader holds the body's web view: streaming a Response reads the
+ * body through the view, which reports a taken reader as a locked stream. */
+static bool sf_view_locked(const SfStream *s) {
+  return s->web_view && scr_web_stream_bridge->locked(s->web_view);
+}
 #else
 #define sf_view_unusable(s) false
+#define sf_view_locked(s) false
 #endif
 
 static void sf_stream_pull_from_source(SfStream *s) {
@@ -3032,7 +3301,7 @@ static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason,
   return p;
 }
 
-static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_headers) {
+static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_headers, size_t limit) {
 #ifdef SCR_HANDLE_CLASSES
   if (s->web_view && !(s->disturbed || s->reader || s->internal_lock || sf_view_unusable(s))) {
     SfStream *source = sf_stream_body_source(s);
@@ -3041,7 +3310,7 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
       scr_promise_reject_pending(p);
       return p;
     }
-    ScrPromise *p = sf_stream_collect(source, mode, blob_headers);
+    ScrPromise *p = sf_stream_collect(source, mode, blob_headers, limit);
     sf_stream_release(source);
     return p;
   }
@@ -3060,6 +3329,8 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
   c->held_stream = sf_stream_retain(s);
   c->mode = mode;
   c->blob_headers = blob_headers ? sf_headers_retain(blob_headers) : NULL;
+  c->limit = limit;
+  c->has_limit = mode == SF_COLLECT_WASM;
   s->collector = c;
   sf_stream_drain(s);
   /* The collector reads to the end: a queue it emptied asks the source
@@ -3746,11 +4017,29 @@ static void sf_headers_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
   if (h->props) visit(h->props, ctx);
 }
 
+/* Drop the cached sort-and-combine list. Every mutation calls this before
+ * it changes an entry: iteration is live, so the next step must read the
+ * entries the callback left behind. */
+static void sf_headers_invalidate_sorted(SfHeaders *h) {
+  if (!h->sorted_valid) return;
+  for (size_t i = 0; i < h->sorted_len; i++) {
+    scr_str_release(h->sorted[i].name);
+    scr_str_release(h->sorted[i].value);
+  }
+  h->sorted_len = 0;
+  h->sorted_valid = false;
+}
+
 static void sf_headers_gcfree(void *ptr) {
   SfHeaders *h = ptr;
   sf_notify_released(h);
-  scr_arr_release(h->pairs);
-  if (h->sorted) scr_arr_release(h->sorted);
+  sf_headers_invalidate_sorted(h);
+  for (size_t i = 0; i < h->len; i++) {
+    scr_str_release(h->entries[i].name);
+    scr_str_release(h->entries[i].value);
+  }
+  if (h->entries != h->inline_entries) free(h->entries);
+  if (h->sorted != h->inline_sorted) free(h->sorted);
   scr_cyc_free(h);
 }
 
@@ -3769,23 +4058,122 @@ static void sf_headers_adopt_props(void *h, ScrDyn *props) {
   ((SfHeaders *)h)->props = props;
 }
 
-static SfHeaders *sf_headers_new(ScrArr *pairs, bool immutable) {
+static SfHeaders *sf_headers_alloc(void) {
   SfHeaders *h = scr_cyc_alloc(sizeof *h, &sf_headers_cyc_type);
+  if (!h) sf_oom();
   h->rc = 1;
-  h->pairs = pairs;
+  h->cap = SF_HEADERS_INLINE;
+  h->entries = h->inline_entries;
+  h->sorted = h->inline_sorted;
+  h->sorted_cap = SF_HEADERS_INLINE;
+  return h;
+}
+
+static void sf_headers_reserve(SfHeaders *h, size_t need) {
+  if (need <= h->cap) return;
+  size_t cap = h->cap;
+  while (cap < need) {
+    if (cap > SIZE_MAX / 2) sf_oom();
+    cap *= 2;
+  }
+  SfHeaderEntry *entries = malloc(cap * sizeof *entries);
+  if (!entries) sf_oom();
+  memcpy(entries, h->entries, h->len * sizeof *entries);
+  if (h->entries != h->inline_entries) free(h->entries);
+  h->entries = entries;
+  h->cap = cap;
+}
+
+static void sf_headers_reserve_sorted(SfHeaders *h, size_t need) {
+  if (need <= h->sorted_cap) return;
+  size_t cap = h->sorted_cap;
+  while (cap < need) {
+    if (cap > SIZE_MAX / 2) sf_oom();
+    cap *= 2;
+  }
+  SfHeaderEntry *sorted = malloc(cap * sizeof *sorted);
+  if (!sorted) sf_oom();
+  if (h->sorted != h->inline_sorted) free(h->sorted);
+  h->sorted = sorted;
+  h->sorted_cap = cap;
+}
+
+/* FNV-1a over the name bytes. Every name the table stores or looks up has
+ * already been lowercased by sf_headers_name_from_str, so no folding is
+ * needed and a different hash proves the names differ. */
+static uint32_t sf_headers_bytes_hash(const char *data, size_t len) {
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < len; i++) {
+    hash ^= (unsigned char)data[i];
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+static uint32_t sf_headers_name_hash(const ScrStr *name) {
+  return sf_headers_bytes_hash(name->data, name->len);
+}
+
+static bool sf_headers_key_eq(const ScrStr *left, const ScrStr *right) {
+  return left->len == right->len &&
+         memcmp(left->data, right->data, left->len) == 0;
+}
+
+/* Appends a pair whose two references the table takes over (+1 each). */
+static void sf_headers_push_owned(SfHeaders *h, ScrStr *name, ScrStr *value) {
+  sf_headers_invalidate_sorted(h);
+  sf_headers_reserve(h, h->len + 1);
+  SfHeaderEntry *entry = &h->entries[h->len++];
+  entry->name = name;
+  entry->value = value;
+  entry->hash = sf_headers_name_hash(name);
+  h->bloom |= (uint64_t)1 << (entry->hash & 63);
+}
+
+static SfHeaders *sf_headers_new(ScrArr *pairs, bool immutable) {
+  SfHeaders *h = sf_headers_alloc();
   h->immutable = immutable;
+  size_t n = (size_t)scr_arr_len(pairs);
+  if (n / 2) {
+    sf_headers_reserve(h, n / 2);
+    for (size_t i = 0; i + 1 < n; i += 2) {
+      sf_headers_push_owned(h, scr_str_retain(sf_pair_at(pairs, i)),
+                            scr_str_retain(sf_pair_at(pairs, i + 1)));
+    }
+  }
+  scr_arr_release(pairs);
   return h;
 }
 
 static SfHeaders *sf_headers_new_response(ScrArr *raw_pairs) {
   size_t n = (size_t)scr_arr_len(raw_pairs);
-  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, n);
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    scr_arr_push_ref(pairs, sf_header_name_lower_str(sf_pair_at(raw_pairs, i)));
-    scr_arr_push_ref(pairs, sf_latin1_to_utf8(sf_pair_at(raw_pairs, i + 1)));
+  SfHeaders *h = sf_headers_alloc();
+  h->immutable = true;
+  if (n / 2) {
+    sf_headers_reserve(h, n / 2);
+    for (size_t i = 0; i + 1 < n; i += 2) {
+      sf_headers_push_owned(h, sf_header_name_lower_str(sf_pair_at(raw_pairs, i)),
+                            sf_latin1_to_utf8(sf_pair_at(raw_pairs, i + 1)));
+    }
   }
   scr_arr_release(raw_pairs);
-  return sf_headers_new(pairs, true);
+  return h;
+}
+
+/* A copy that shares no mutable state: Response.clone and request copies. */
+static SfHeaders *sf_headers_copy(const SfHeaders *source) {
+  SfHeaders *h = sf_headers_alloc();
+  h->immutable = source->immutable;
+  h->canonical = source->canonical;
+  size_t n = source->len;
+  if (n) {
+    sf_headers_reserve(h, n);
+    for (size_t i = 0; i < n; i++) {
+      sf_headers_push_owned(h, scr_str_retain(source->entries[i].name),
+                            scr_str_retain(source->entries[i].value));
+    }
+  }
+  return h;
 }
 
 static SfHeaders *sf_headers_retain(SfHeaders *h) {
@@ -3803,11 +4191,9 @@ static void sf_headers_release(SfHeaders *h) {
   }
 }
 
-/* Every change to h->pairs goes through here first. */
+/* Every mutation of the entries calls this first. */
 static void sf_headers_changed(SfHeaders *h) {
-  if (!h->sorted) return;
-  scr_arr_release(h->sorted);
-  h->sorted = NULL;
+  sf_headers_invalidate_sorted(h);
 }
 
 static void *sf_headers_retain_v(void *p) {
@@ -3838,37 +4224,93 @@ static void sf_headers_invalid(
   free(message);
 }
 
+/* One table answers both halves of a header-name check: whether the byte
+ * is a token character and whether it is an uppercase letter. Built once
+ * per process; the values are constant, so racing writers cannot disagree. */
+static uint8_t sf_header_name_lut[256];
+static bool sf_header_name_lut_ready;
+
+static void sf_header_name_lut_init(void) {
+  if (sf_header_name_lut_ready) return;
+  for (int c = 0; c < 256; c++) {
+    uint8_t flags = 0;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || strchr("!#$%&'*+-.^_`|~", c) != NULL)
+      flags |= 1;
+    if (c >= 'A' && c <= 'Z') flags |= 2;
+    sf_header_name_lut[c] = flags;
+  }
+  sf_header_name_lut_ready = true;
+}
+
+/* Node's trimHTTPWhitespace: SP, HT, CR and LF come off a header value's
+ * ends (an interior CR or LF is rejected afterwards). */
+static bool sf_header_trim_space(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* The name a method stores: Node's token check, then lowercase when the
+ * caller spelled an uppercase byte. Returns +1, or NULL with an exception
+ * pending. The pass is one byte walk in the common already-lowercase case. */
+static ScrStr *sf_headers_name_from_str(ScrStr *raw, const char *method) {
+  sf_header_name_lut_init();
+  if (raw->len == 0) {
+    sf_headers_invalid(method, raw, "name");
+    return NULL;
+  }
+  const unsigned char *data = (const unsigned char *)raw->data;
+  bool upper = false;
+  for (size_t i = 0; i < raw->len; i++) {
+    uint8_t flags = sf_header_name_lut[data[i]];
+    if (!(flags & 1)) {
+      sf_headers_invalid(method, raw, "name");
+      return NULL;
+    }
+    upper |= (flags & 2) != 0;
+  }
+  if (!upper) return scr_str_retain(raw);
+  char *lower = malloc(raw->len ? raw->len : 1);
+  if (!lower) sf_oom();
+  for (size_t i = 0; i < raw->len; i++) {
+    unsigned char c = data[i];
+    lower[i] = (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+  }
+  ScrStr *out = scr_str_new(lower, raw->len);
+  free(lower);
+  return out;
+}
+
 static ScrStr *sf_headers_name(const ScrDyn *value, const char *method) {
   ScrStr *raw =
       scr_dyn_string_coerce_js(value ? value : scr_dyn_undefined());
   if (!raw) return NULL;
-  if (!sf_header_name_ok(raw->data, raw->len)) {
-    sf_headers_invalid(method, raw, "name");
-    scr_str_release(raw);
-    return NULL;
-  }
-  ScrStr *out = sf_header_name_lower_str(raw);
+  ScrStr *out = sf_headers_name_from_str(raw, method);
   scr_str_release(raw);
   return out;
 }
 
-static bool sf_headers_key_eq(const ScrStr *left, const ScrStr *right) {
-  return left->len == right->len &&
-         memcmp(left->data, right->data, left->len) == 0;
+static SfHeaderEntry *sf_headers_find(SfHeaders *h, const ScrStr *name) {
+  uint32_t hash = sf_headers_name_hash(name);
+  if (!(h->bloom & ((uint64_t)1 << (hash & 63)))) return NULL;
+  for (size_t i = 0; i < h->len; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    if (entry->hash == hash && sf_headers_key_eq(entry->name, name)) return entry;
+  }
+  return NULL;
 }
 
 static ScrStr *sf_headers_get_value(SfHeaders *h, const ScrStr *name) {
-  ScrArr *pairs = h->pairs;
-  size_t n = (size_t)scr_arr_len(pairs);
+  uint32_t hash = sf_headers_name_hash(name);
+  if (!(h->bloom & ((uint64_t)1 << (hash & 63)))) return NULL;
   size_t count = 0;
   size_t total = 0;
   ScrStr *first = NULL;
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    if (!sf_headers_key_eq(sf_pair_at(pairs, i), name)) continue;
-    ScrStr *value = sf_pair_at(pairs, i + 1);
+  for (size_t i = 0; i < h->len; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    if (entry->hash != hash || !sf_headers_key_eq(entry->name, name)) continue;
     if (count > 0) total += 2;
-    else first = value;
-    total += value->len;
+    else first = entry->value;
+    total += entry->value->len;
     count++;
   }
   if (count == 0) return NULL;
@@ -3878,15 +4320,15 @@ static ScrStr *sf_headers_get_value(SfHeaders *h, const ScrStr *name) {
   if (!joined) sf_oom();
   size_t at = 0;
   size_t emitted = 0;
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    if (!sf_headers_key_eq(sf_pair_at(pairs, i), name)) continue;
-    ScrStr *value = sf_pair_at(pairs, i + 1);
+  for (size_t i = 0; i < h->len; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    if (entry->hash != hash || !sf_headers_key_eq(entry->name, name)) continue;
     if (emitted > 0) {
       joined[at++] = ',';
       joined[at++] = ' ';
     }
-    memcpy(joined + at, value->data, value->len);
-    at += value->len;
+    memcpy(joined + at, entry->value->data, entry->value->len);
+    at += entry->value->len;
     emitted++;
   }
   ScrStr *out = scr_str_new(joined, total);
@@ -3895,22 +4337,87 @@ static ScrStr *sf_headers_get_value(SfHeaders *h, const ScrStr *name) {
 }
 
 static void sf_headers_delete_name(SfHeaders *h, const ScrStr *name) {
-  ScrArr *old = h->pairs;
-  size_t n = (size_t)scr_arr_len(old);
+  uint32_t hash = sf_headers_name_hash(name);
+  if (!(h->bloom & ((uint64_t)1 << (hash & 63)))) return;
   bool present = false;
-  for (size_t i = 0; i + 1 < n && !present; i += 2)
-    present = sf_headers_key_eq(sf_pair_at(old, i), name);
-  if (!present) return;
-  sf_headers_changed(h);
-  ScrArr *next = scr_arr_new(SCR_ELEM_STR, n);
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    ScrStr *key = sf_pair_at(old, i);
-    if (sf_headers_key_eq(key, name)) continue;
-    scr_arr_push_ref(next, scr_str_retain(key));
-    scr_arr_push_ref(next, scr_str_retain(sf_pair_at(old, i + 1)));
+  for (size_t i = 0; i < h->len && !present; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    present = entry->hash == hash && sf_headers_key_eq(entry->name, name);
   }
-  h->pairs = next;
-  scr_arr_release(old);
+  if (!present) return;
+  sf_headers_invalidate_sorted(h);
+  size_t out = 0;
+  for (size_t i = 0; i < h->len; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    if (entry->hash == hash && sf_headers_key_eq(entry->name, name)) {
+      scr_str_release(entry->name);
+      scr_str_release(entry->value);
+      continue;
+    }
+    if (out != i) h->entries[out] = *entry;
+    out++;
+  }
+  h->len = out;
+}
+
+/* The value half of a mutation: ByteString conversion, HTTP whitespace
+ * trimming and Node's NUL/CR/LF check. `raw` is borrowed; *value_out is +1,
+ * or NULL with an exception pending. */
+static bool sf_headers_value_from_str(
+    ScrStr *raw, const char *method, ScrStr **value_out) {
+  /* Node trims HTTP whitespace at both ends — SP, HT, CR and LF — before
+   * its NUL/CR/LF check, so a value whose newlines are all at the ends is
+   * stored without them while an interior one still throws. */
+  size_t start = 0;
+  size_t end = raw->len;
+  bool ascii = true;
+  for (size_t i = 0; i < raw->len; i++) {
+    if ((unsigned char)raw->data[i] >= 0x80) ascii = false;
+  }
+  while (start < end && sf_header_trim_space(raw->data[start])) start++;
+  while (end > start && sf_header_trim_space(raw->data[end - 1])) end--;
+  bool invalid = false;
+  for (size_t i = start; i < end; i++) {
+    unsigned char c = (unsigned char)raw->data[i];
+    if (c == 0x00 || c == 0x0a || c == 0x0d) invalid = true;
+  }
+  if (ascii) {
+    if (invalid) {
+      ScrStr *display = scr_str_new(raw->data + start, end - start);
+      sf_headers_invalid(method, display, "value");
+      scr_str_release(display);
+      return false;
+    }
+    if (start == 0 && end == raw->len) {
+      *value_out = scr_str_retain(raw);
+    } else {
+      *value_out = scr_str_new(raw->data + start, end - start);
+    }
+    return true;
+  }
+  ScrStr *bytes = sf_header_value_bytestring(raw);
+  if (!bytes) return false;
+  size_t bstart = 0;
+  size_t bend = bytes->len;
+  while (bstart < bend && sf_header_trim_space(bytes->data[bstart])) bstart++;
+  while (bend > bstart && sf_header_trim_space(bytes->data[bend - 1])) bend--;
+  bool binvalid = false;
+  for (size_t i = bstart; i < bend; i++) {
+    unsigned char c = (unsigned char)bytes->data[i];
+    if (c == 0x00 || c == 0x0a || c == 0x0d) binvalid = true;
+  }
+  ScrStr *trimmed = scr_str_new(bytes->data + bstart, bend - bstart);
+  scr_str_release(bytes);
+  if (binvalid) {
+    ScrStr *display = sf_latin1_to_utf8(trimmed);
+    sf_headers_invalid(method, display, "value");
+    scr_str_release(display);
+    scr_str_release(trimmed);
+    return false;
+  }
+  *value_out = sf_latin1_to_utf8(trimmed);
+  scr_str_release(trimmed);
+  return true;
 }
 
 static bool sf_headers_convert_pair(
@@ -3920,26 +4427,13 @@ static bool sf_headers_convert_pair(
   if (!name) return false;
   ScrStr *raw = scr_dyn_string_coerce_js(
       value_value ? value_value : scr_dyn_undefined());
-  ScrStr *bytes = raw ? sf_header_value_bytestring(raw) : NULL;
+  bool ok = raw && sf_headers_value_from_str(raw, method, value_out);
   scr_str_release(raw);
-  if (!bytes) {
+  if (!ok) {
     scr_str_release(name);
     return false;
   }
-  ScrStr *trimmed = sf_trim_header_value(bytes);
-  scr_str_release(bytes);
-  if (!sf_header_value_ok(trimmed)) {
-    ScrStr *display = sf_latin1_to_utf8(trimmed);
-    sf_headers_invalid(method, display, "value");
-    scr_str_release(display);
-    scr_str_release(trimmed);
-    scr_str_release(name);
-    return false;
-  }
-  ScrStr *normalized = sf_latin1_to_utf8(trimmed);
-  scr_str_release(trimmed);
   *name_out = name;
-  *value_out = normalized;
   return true;
 }
 
@@ -3948,13 +4442,10 @@ static bool sf_headers_convert_pair(
  * Fetch-specific semicolon separator for Cookie. */
 static void sf_headers_append_pair(
     SfHeaders *h, ScrStr *name, ScrStr *value) {
-  sf_headers_changed(h);
   if (!(name->len == 10 && memcmp(name->data, "set-cookie", 10) == 0)) {
-    size_t n = (size_t)scr_arr_len(h->pairs);
-    for (size_t i = 0; i + 1 < n; i += 2) {
-      if (!sf_headers_key_eq(sf_pair_at(h->pairs, i), name)) continue;
-
-      ScrStr *previous = sf_pair_at(h->pairs, i + 1);
+    SfHeaderEntry *found = sf_headers_find(h, name);
+    if (found) {
+      ScrStr *previous = found->value;
       const char *separator =
           name->len == 6 && memcmp(name->data, "cookie", 6) == 0
               ? "; "
@@ -3973,88 +4464,173 @@ static void sf_headers_append_pair(
       if (value->len == 0) h->canonical = false;
       scr_str_release(name);
       scr_str_release(value);
-      scr_arr_set_ref(h->pairs, (double)(i + 1), joined);
+      sf_headers_invalidate_sorted(h);
+      scr_str_release(previous);
+      found->value = joined;
       return;
     }
   }
-  scr_arr_push_ref(h->pairs, name);
-  scr_arr_push_ref(h->pairs, value);
+  sf_headers_push_owned(h, name, value);
+}
+
+/* Headers.set replaces every value of one name. Node keeps the entry where
+ * it is for an ordinary field and moves a Set-Cookie replacement to the
+ * end. */
+static void sf_headers_set_pair(
+    SfHeaders *h, ScrStr *name, ScrStr *value) {
+  if (name->len == 10 && memcmp(name->data, "set-cookie", 10) == 0) {
+    sf_headers_delete_name(h, name);
+    sf_headers_push_owned(h, name, value);
+    return;
+  }
+  SfHeaderEntry *found = sf_headers_find(h, name);
+  if (!found) {
+    sf_headers_push_owned(h, name, value);
+    return;
+  }
+  uint32_t hash = found->hash;
+  /* The canonical form has one entry per name: replacing its value is the
+   * whole mutation. Only a wire-built table can hold duplicates, and those
+   * take the compacting path below. */
+  bool unique = h->canonical;
+  for (size_t i = (size_t)(found - h->entries) + 1; !unique && i < h->len; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    if (entry->hash == hash && sf_headers_key_eq(entry->name, name)) unique = false;
+  }
+  if (unique) {
+    sf_headers_invalidate_sorted(h);
+    scr_str_release(found->value);
+    found->value = value;
+    scr_str_release(name);
+    return;
+  }
+  size_t keep = (size_t)(found - h->entries);
+  sf_headers_invalidate_sorted(h);
+  size_t out = 0;
+  for (size_t i = 0; i < h->len; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    if (entry->hash == hash && sf_headers_key_eq(entry->name, name)) {
+      scr_str_release(entry->name);
+      scr_str_release(entry->value);
+      continue;
+    }
+    if (out != i) h->entries[out] = *entry;
+    out++;
+  }
+  h->len = out;
+  if (keep > out) keep = out;
+  sf_headers_reserve(h, out + 1);
+  memmove(&h->entries[keep + 1], &h->entries[keep],
+          (out - keep) * sizeof *h->entries);
+  SfHeaderEntry *slot = &h->entries[keep];
+  slot->name = name;
+  slot->value = value;
+  slot->hash = hash;
+  h->bloom |= (uint64_t)1 << (hash & 63);
+  h->len = out + 1;
 }
 
 static int sf_headers_name_cmp(const void *left, const void *right) {
-  const ScrStr *a = *(ScrStr *const *)left;
-  const ScrStr *b = *(ScrStr *const *)right;
-  size_t shared = a->len < b->len ? a->len : b->len;
-  int cmp = memcmp(a->data, b->data, shared);
+  const SfHeaderEntry *a = left;
+  const SfHeaderEntry *b = right;
+  size_t shared = a->name->len < b->name->len ? a->name->len : b->name->len;
+  int cmp = memcmp(a->name->data, b->name->data, shared);
   if (cmp != 0) return cmp;
-  return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
-}
-
-static ScrStr **sf_headers_sorted_names(SfHeaders *h, size_t *count_out) {
-  size_t n = (size_t)scr_arr_len(h->pairs);
-  size_t capacity = n / 2;
-  ScrStr **names = capacity ? malloc(capacity * sizeof *names) : NULL;
-  if (capacity && !names) sf_oom();
-  size_t count = 0;
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    ScrStr *key = sf_pair_at(h->pairs, i);
-    bool seen = false;
-    for (size_t j = 0; j < count; j++) {
-      if (sf_headers_key_eq(names[j], key)) {
-        seen = true;
-        break;
-      }
-    }
-    if (!seen) names[count++] = key;
-  }
-  if (count > 1) {
-    qsort(names, count, sizeof *names, &sf_headers_name_cmp);
-  }
-  *count_out = count;
-  return names;
+  return a->name->len < b->name->len ? -1 : a->name->len > b->name->len ? 1 : 0;
 }
 
 static bool sf_headers_is_set_cookie(const ScrStr *name) {
   return name->len == 10 && memcmp(name->data, "set-cookie", 10) == 0;
 }
 
-/* Fetch's "sort and combine" list as flat name/value pairs: names in byte
- * order, each with its combined value, except that every set-cookie value
- * is its own entry (in insertion order), as Node's Headers iterator yields
- * them. Cached until the next mutation; borrowed. */
-static ScrArr *sf_headers_sorted(SfHeaders *h) {
-  if (h->sorted) return h->sorted;
-  size_t count = 0;
-  ScrStr **names = sf_headers_sorted_names(h, &count); /* borrowed names */
-  size_t n = (size_t)scr_arr_len(h->pairs);
-  ScrArr *sorted = scr_arr_new(SCR_ELEM_STR, n);
-  for (size_t i = 0; i < count; i++) {
-    if (!sf_headers_is_set_cookie(names[i])) {
-      scr_arr_push_ref(sorted, scr_str_retain(names[i]));
-      scr_arr_push_ref(sorted, sf_headers_get_value(h, names[i]));
-      continue;
-    }
-    for (size_t j = 0; j + 1 < n; j += 2) {
-      if (!sf_headers_is_set_cookie(sf_pair_at(h->pairs, j))) continue;
-      scr_arr_push_ref(sorted, scr_str_retain(names[i]));
-      scr_arr_push_ref(sorted, scr_str_retain(sf_pair_at(h->pairs, j + 1)));
-    }
+/* Fetch's "sort and combine" list: names in byte order, each with its
+ * combined value, except that every set-cookie value is its own entry (in
+ * insertion order), as Node's Headers iterator yields them. Built on the
+ * first iteration step and dropped by every mutation; borrowed. */
+static void sf_headers_sort_build(SfHeaders *h) {
+  size_t n = h->len;
+  sf_headers_reserve_sorted(h, n ? n : SF_HEADERS_INLINE);
+  if (n == 0) {
+    h->sorted_len = 0;
+    h->sorted_valid = true;
+    return;
   }
-  free(names);
-  h->sorted = sorted;
-  return sorted;
+  size_t stack_order[SF_HEADERS_INLINE];
+  size_t *order = stack_order;
+  if (n > SF_HEADERS_INLINE) {
+    order = malloc(n * sizeof *order);
+    if (!order) sf_oom();
+  }
+  for (size_t i = 0; i < n; i++) order[i] = i;
+  /* Stable insertion sort by name: duplicate names stay in insertion
+   * order, which set-cookie iteration and value joining both need. */
+  for (size_t i = 1; i < n; i++) {
+    size_t at = order[i];
+    size_t j = i;
+    while (j > 0 &&
+           sf_headers_name_cmp(&h->entries[order[j - 1]], &h->entries[at]) > 0) {
+      order[j] = order[j - 1];
+      j--;
+    }
+    order[j] = at;
+  }
+  size_t out = 0;
+  for (size_t i = 0; i < n;) {
+    SfHeaderEntry *first = &h->entries[order[i]];
+    size_t j = i + 1;
+    while (j < n &&
+           sf_headers_key_eq(h->entries[order[j]].name, first->name)) j++;
+    if (sf_headers_is_set_cookie(first->name)) {
+      for (size_t k = i; k < j; k++) {
+        SfHeaderEntry *pair = &h->entries[order[k]];
+        SfHeaderEntry *entry = &h->sorted[out++];
+        entry->name = scr_str_retain(pair->name);
+        entry->value = scr_str_retain(pair->value);
+        entry->hash = 0;
+      }
+    } else if (j == i + 1) {
+      SfHeaderEntry *entry = &h->sorted[out++];
+      entry->name = scr_str_retain(first->name);
+      entry->value = scr_str_retain(first->value);
+      entry->hash = 0;
+    } else {
+      size_t total = 0;
+      for (size_t k = i; k < j; k++) total += h->entries[order[k]].value->len;
+      total += (j - i - 1) * 2;
+      char *joined = malloc(total ? total : 1);
+      if (!joined) sf_oom();
+      size_t at_len = 0;
+      for (size_t k = i; k < j; k++) {
+        ScrStr *value = h->entries[order[k]].value;
+        if (k > i) {
+          joined[at_len++] = ',';
+          joined[at_len++] = ' ';
+        }
+        memcpy(joined + at_len, value->data, value->len);
+        at_len += value->len;
+      }
+      SfHeaderEntry *entry = &h->sorted[out++];
+      entry->name = scr_str_retain(first->name);
+      entry->value = scr_str_new(joined, total);
+      entry->hash = 0;
+      free(joined);
+    }
+    i = j;
+  }
+  if (order != stack_order) free(order);
+  h->sorted_len = out;
+  h->sorted_valid = true;
 }
 
-/* The `index`th entry of the sort-and-combine list (sf_headers_sorted).
- * False past the end. Outputs are +1. */
+/* The `index`th entry of the sort-and-combine list. False past the end.
+ * Outputs are +1. */
 static bool sf_headers_sorted_entry(SfHeaders *h, size_t index,
                                     ScrStr **name_out,
                                     ScrStr **value_out) {
-  ScrArr *sorted = sf_headers_sorted(h);
-  size_t entries = (size_t)scr_arr_len(sorted) / 2;
-  if (index >= entries) return false;
-  *name_out = scr_str_retain(sf_pair_at(sorted, 2 * index));
-  *value_out = scr_str_retain(sf_pair_at(sorted, 2 * index + 1));
+  if (!h->sorted_valid) sf_headers_sort_build(h);
+  if (index >= h->sorted_len) return false;
+  *name_out = scr_str_retain(h->sorted[index].name);
+  *value_out = scr_str_retain(h->sorted[index].value);
   return true;
 }
 
@@ -4086,15 +4662,51 @@ static ScrDyn *sf_headers_step(void *ptr, double *index, unsigned selection) {
   return result;
 }
 
+/* The live forEach walk. The callback may mutate the table: every step
+ * re-reads the rebuilt sort list, so deleting a future name skips it,
+ * inserting a later name visits it, and inserting before the current index
+ * can make the current name appear again. */
+static bool sf_headers_for_each_impl(SfHeaders *h, ScrDyn *self,
+                                     ScrDyn *callback,
+                                     const ScrDyn *this_arg) {
+  for (size_t i = 0;; i++) {
+    ScrStr *name = NULL;
+    ScrStr *value = NULL;
+    if (!sf_headers_sorted_entry(h, i, &name, &value)) break;
+    ScrDyn *boxed_value = scr_dyn_new_str(value);
+    ScrDyn *boxed_name = scr_dyn_new_str(name);
+    scr_str_release(name);
+    ScrDyn *call_args[3] = {boxed_value, boxed_name, self};
+    scr_dyn_this_push_dyn(this_arg);
+    ScrDyn *result =
+        scr_dyn_call(callback, call_args, 3, "Headers.forEach callback");
+    scr_dyn_this_pop();
+    scr_dyn_release(boxed_value);
+    scr_dyn_release(boxed_name);
+    scr_str_release(value);
+    if (!result) return false;
+    scr_dyn_release(result);
+  }
+  return true;
+}
+
 static ScrDyn *sf_headers_invoke(void *ptr, ScrDyn *self,
                                  const char *method,
                                  ScrDyn *const *args, size_t argc,
                                  const char *what) {
   SfHeaders *h = ptr;
-  if (strcmp(method, "entries") == 0 || strcmp(method, "keys") == 0 ||
-      strcmp(method, "values") == 0) {
-    return scr_dyn_native_handle_iterator(
-        self, strcmp(method, "entries") == 0 ? 2 : strcmp(method, "keys") == 0 ? 1 : 0);
+  switch (method[0]) {
+    case 'e':
+    case 'k':
+    case 'v':
+      if (strcmp(method, "entries") == 0 || strcmp(method, "keys") == 0 ||
+          strcmp(method, "values") == 0) {
+        return scr_dyn_native_handle_iterator(
+            self, strcmp(method, "entries") == 0 ? 2 : strcmp(method, "keys") == 0 ? 1 : 0);
+      }
+      break;
+    default:
+      break;
   }
   if (strcmp(method, "get") == 0 || strcmp(method, "has") == 0) {
     if (argc < 1) {
@@ -4117,10 +4729,9 @@ static ScrDyn *sf_headers_invoke(void *ptr, ScrDyn *self,
   }
   if (strcmp(method, "getSetCookie") == 0) {
     ScrDyn *out = scr_dyn_new_arr();
-    size_t n = (size_t)scr_arr_len(h->pairs);
-    for (size_t i = 0; i + 1 < n; i += 2) {
-      if (sf_headers_is_set_cookie(sf_pair_at(h->pairs, i)))
-        scr_dyn_arr_push(out, scr_dyn_new_str(sf_pair_at(h->pairs, i + 1)));
+    for (size_t i = 0; i < h->len; i++) {
+      if (sf_headers_is_set_cookie(h->entries[i].name))
+        scr_dyn_arr_push(out, scr_dyn_new_str(h->entries[i].value));
     }
     return out;
   }
@@ -4129,36 +4740,8 @@ static ScrDyn *sf_headers_invoke(void *ptr, ScrDyn *self,
       sf_type_error("Headers.forEach requires a callback function");
       return NULL;
     }
-    ScrDyn *callback = args[0];
-    const ScrDyn *this_arg =
-        argc > 1 ? args[1] : scr_dyn_undefined();
-    /* Headers iteration is live. Re-sort the current list for each numeric
-     * index so callback mutations have the same effects as Node: deleting
-     * a future name skips it, inserting a later name visits it, and
-     * inserting before the current index can make the current name appear
-     * again. The old one-time snapshot was only safe while every native
-     * Headers handle was immutable. Set-Cookie values are visited one by
-     * one (sf_headers_sorted_entry). */
-    for (size_t i = 0;; i++) {
-      ScrStr *name = NULL;
-      ScrStr *value = NULL;
-      if (!sf_headers_sorted_entry(h, i, &name, &value)) break;
-      ScrDyn *boxed_value = scr_dyn_new_str(value);
-      ScrDyn *boxed_name = scr_dyn_new_str(name);
-      scr_str_release(name);
-      ScrDyn *call_args[3] = {boxed_value, boxed_name, self};
-      scr_dyn_this_push_dyn(this_arg);
-      ScrDyn *result =
-          scr_dyn_call(callback, call_args, 3, "Headers.forEach callback");
-      scr_dyn_this_pop();
-      scr_dyn_release(boxed_value);
-      scr_dyn_release(boxed_name);
-      scr_str_release(value);
-      if (!result) {
-        return NULL;
-      }
-      scr_dyn_release(result);
-    }
+    const ScrDyn *this_arg = argc > 1 ? args[1] : scr_dyn_undefined();
+    if (!sf_headers_for_each_impl(h, self, args[0], this_arg)) return NULL;
     return scr_dyn_retain(scr_dyn_undefined());
   }
   if (strcmp(method, "append") == 0 || strcmp(method, "delete") == 0 ||
@@ -4182,8 +4765,7 @@ static ScrDyn *sf_headers_invoke(void *ptr, ScrDyn *self,
     }
     ScrStr *name = NULL;
     ScrStr *value = NULL;
-    if (!sf_headers_convert_pair(
-            args[0], args[1], method, &name, &value)) {
+    if (!sf_headers_convert_pair(args[0], args[1], method, &name, &value)) {
       return NULL;
     }
     if (h->immutable) {
@@ -4192,8 +4774,8 @@ static ScrDyn *sf_headers_invoke(void *ptr, ScrDyn *self,
       sf_type_error("immutable");
       return NULL;
     }
-    if (strcmp(method, "set") == 0) sf_headers_delete_name(h, name);
-    sf_headers_append_pair(h, name, value);
+    if (strcmp(method, "set") == 0) sf_headers_set_pair(h, name, value);
+    else sf_headers_append_pair(h, name, value);
     return scr_dyn_retain(scr_dyn_undefined());
   }
   sf_not_function(what);
@@ -4205,6 +4787,185 @@ static ScrDyn *sf_headers_get(void *ptr, const char *key, size_t len) {
   (void)key;
   (void)len;
   return NULL;
+}
+
+/* ── the typed Headers methods ────────────────────────────────────── */
+
+/* Defined below beside the existing typed entries. */
+static SfHeaders *sf_headers_receiver(ScrDyn *headers);
+static bool sf_headers_member_overridden(SfHeaders *h, const char *key, size_t len);
+
+/* The typed entries take the name and value at their static string type,
+ * so the common `headers.set("name", value)` call never materializes a
+ * checked-dynamic argument. A receiver that is not the native handle, or
+ * that overrode the member, takes the ordinary dispatch with boxed
+ * arguments. */
+ScrDyn *scr_fetch_headers_get_str(ScrDyn *headers, ScrStr *name) {
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return NULL;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  if (!h || sf_headers_member_overridden(h, "get", 3)) {
+    ScrDyn *boxed = scr_dyn_new_str(name);
+    ScrDyn *args[1] = {boxed};
+    ScrDyn *result = scr_dyn_invoke(headers, "get", args, 1, "Headers.get");
+    scr_dyn_release(boxed);
+    return result;
+  }
+  ScrStr *lookup = sf_headers_name_from_str(name, "get");
+  if (!lookup) return NULL;
+  ScrStr *value = sf_headers_get_value(h, lookup);
+  scr_str_release(lookup);
+  if (!value) return scr_dyn_new_null();
+  ScrDyn *out = scr_dyn_new_str(value);
+  scr_str_release(value);
+  return out;
+}
+
+bool scr_fetch_headers_has_str(ScrDyn *headers, ScrStr *name) {
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return false;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  if (!h || sf_headers_member_overridden(h, "has", 3)) {
+    ScrDyn *boxed = scr_dyn_new_str(name);
+    ScrDyn *args[1] = {boxed};
+    ScrDyn *result = scr_dyn_invoke(headers, "has", args, 1, "Headers.has");
+    scr_dyn_release(boxed);
+    if (!result) return false;
+    bool present = scr_dyn_truthy(result);
+    scr_dyn_release(result);
+    return present;
+  }
+  ScrStr *lookup = sf_headers_name_from_str(name, "has");
+  if (!lookup) return false;
+  ScrStr *value = sf_headers_get_value(h, lookup);
+  scr_str_release(lookup);
+  bool present = value != NULL;
+  scr_str_release(value);
+  return present;
+}
+
+/* The mutation entries check the receiver before converting their
+ * arguments: an overridden member (or a Node island) must see the exact
+ * strings the program passed, while the native path converts them in
+ * Node's order (name, value, immutable guard). */
+static bool sf_headers_native_member(SfHeaders *h, const char *key, size_t len) {
+  return h && !sf_headers_member_overridden(h, key, len);
+}
+
+static ScrDyn *sf_headers_invoke_mutation(
+    ScrDyn *headers, ScrStr *name, ScrStr *value, const char *method) {
+  ScrDyn *boxed_name = scr_dyn_new_str(name);
+  ScrDyn *boxed_value = value ? scr_dyn_new_str(value) : NULL;
+  ScrDyn *args[2] = {boxed_name, boxed_value};
+  ScrDyn *result = scr_dyn_invoke(headers, method, args, value ? 2 : 1,
+                                  value ? "Headers.set" : "Headers.delete");
+  scr_dyn_release(boxed_name);
+  scr_dyn_release(boxed_value);
+  return result;
+}
+
+void scr_fetch_headers_set_str(ScrDyn *headers, ScrStr *name, ScrStr *value) {
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  if (!sf_headers_native_member(h, "set", 3)) {
+    ScrDyn *result = sf_headers_invoke_mutation(headers, name, value, "set");
+    scr_dyn_release(result);
+    return;
+  }
+  ScrStr *stored_name = sf_headers_name_from_str(name, "set");
+  if (!stored_name) return;
+  ScrStr *stored_value = NULL;
+  if (!sf_headers_value_from_str(value, "set", &stored_value)) {
+    scr_str_release(stored_name);
+    return;
+  }
+  if (h->immutable) {
+    scr_str_release(stored_name);
+    scr_str_release(stored_value);
+    sf_type_error("immutable");
+    return;
+  }
+  sf_headers_set_pair(h, stored_name, stored_value);
+}
+
+void scr_fetch_headers_append_str(ScrDyn *headers, ScrStr *name, ScrStr *value) {
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  if (!sf_headers_native_member(h, "append", 6)) {
+    ScrDyn *result = sf_headers_invoke_mutation(headers, name, value, "append");
+    scr_dyn_release(result);
+    return;
+  }
+  ScrStr *stored_name = sf_headers_name_from_str(name, "append");
+  if (!stored_name) return;
+  ScrStr *stored_value = NULL;
+  if (!sf_headers_value_from_str(value, "append", &stored_value)) {
+    scr_str_release(stored_name);
+    return;
+  }
+  if (h->immutable) {
+    scr_str_release(stored_name);
+    scr_str_release(stored_value);
+    sf_type_error("immutable");
+    return;
+  }
+  sf_headers_append_pair(h, stored_name, stored_value);
+}
+
+void scr_fetch_headers_delete_str(ScrDyn *headers, ScrStr *name) {
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  if (!h || sf_headers_member_overridden(h, "delete", 6)) {
+    ScrDyn *boxed = scr_dyn_new_str(name);
+    ScrDyn *args[1] = {boxed};
+    ScrDyn *result = scr_dyn_invoke(headers, "delete", args, 1, "Headers.delete");
+    scr_dyn_release(boxed);
+    scr_dyn_release(result);
+    return;
+  }
+  ScrStr *stored_name = sf_headers_name_from_str(name, "delete");
+  if (!stored_name) return;
+  if (h->immutable) {
+    scr_str_release(stored_name);
+    sf_type_error("immutable");
+    return;
+  }
+  sf_headers_delete_name(h, stored_name);
+  scr_str_release(stored_name);
+}
+
+void scr_fetch_headers_for_each_typed(ScrDyn *headers, ScrDyn *callback,
+                                      ScrDyn *this_arg) {
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  if (!h || sf_headers_member_overridden(h, "forEach", 7)) {
+    ScrDyn *args[2] = {callback, this_arg};
+    ScrDyn *result =
+        scr_dyn_invoke(headers, "forEach", args, 2, "Headers.forEach");
+    scr_dyn_release(result);
+    return;
+  }
+  if (callback->kind != SCR_DYN_FUNC) {
+    sf_type_error("Headers.forEach requires a callback function");
+    return;
+  }
+  if (!sf_headers_for_each_impl(h, headers, callback, this_arg)) return;
 }
 
 /* ── TransformStream / WritableStream ────────────────────────────── */
@@ -5230,7 +5991,7 @@ static ScrPromise *sf_response_collect(SfResponse *r, int mode) {
      * travels with the collector. */
     SfHeaders *blob_headers =
         mode == SF_COLLECT_BLOB && r->headers ? sf_headers_retain(r->headers) : NULL;
-    ScrPromise *p = sf_stream_collect(r->body, mode, blob_headers);
+    ScrPromise *p = sf_stream_collect(r->body, mode, blob_headers, 0);
     sf_headers_release(blob_headers);
     return p;
   }
@@ -5326,8 +6087,7 @@ static SfResponse *sf_response_clone(SfResponse *r, const char *unusable) {
     r->body = branches[0];
     c->body = branches[1];
   }
-  c->headers = sf_headers_new(scr_arr_slice(r->headers->pairs, 0, INFINITY),
-                              r->headers->immutable);
+  c->headers = sf_headers_copy(r->headers);
   c->url = scr_str_retain(r->url);
   c->status_text = scr_str_retain(r->status_text);
   c->status = r->status;
@@ -5430,6 +6190,23 @@ static ScrPromise *sf_response_collect_dyn(ScrDyn *response, int mode) {
   SfResponse *r = response->v.handle.ptr;
   sf_response_materialize(r);
   return sf_response_collect(r, mode);
+}
+
+ScrPromise *scr_fetch_response_stream_bytes(ScrDyn *response, size_t limit) {
+  if (!response || response->kind != SCR_DYN_HANDLE ||
+      response->v.handle.tag != SCR_DYNH_FETCH_RESPONSE) {
+    sf_type_error("Illegal invocation");
+    return scr_promise_settled_ref(NULL, &scr_dyn_retain_v,
+                                   &scr_dyn_release_v, NULL);
+  }
+  SfResponse *r = response->v.handle.ptr;
+  sf_response_materialize(r);
+  if (!r->null_body) return sf_stream_collect(r->body, SF_COLLECT_WASM, NULL, limit);
+  ScrPromise *p = scr_promise_new();
+  ScrBytes *empty = scr_bytes_new(SCR_BYTES_U8, 0);
+  scr_promise_fulfill_ref(p, scr_dyn_new_bytes(empty), &scr_dyn_retain_v, &scr_dyn_release_v, NULL);
+  scr_bytes_release(empty);
+  return p;
 }
 
 ScrPromise *scr_fetch_response_json(ScrDyn *response) {
@@ -5995,13 +6772,9 @@ static bool sf_pairs_have(ScrArr *pairs, const char *name) {
 
 static bool sf_header_name_ok(const char *s, size_t len) {
   if (len == 0) return false;
+  if (!sf_header_name_lut_ready) sf_header_name_lut_init();
   for (size_t i = 0; i < len; i++) {
-    unsigned char c = (unsigned char)s[i];
-    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9') ||
-          strchr("!#$%&'*+-.^_`|~", c) != NULL)) {
-      return false;
-    }
+    if (!(sf_header_name_lut[(unsigned char)s[i]] & 1)) return false;
   }
   return true;
 }
@@ -6133,6 +6906,18 @@ static bool sf_header_values_trimmed(ScrArr *pairs) {
   return true;
 }
 
+/* sf_header_values_trimmed over a native table (SfHeaders.canonical). */
+static bool sf_headers_values_trimmed(SfHeaders *h) {
+  for (size_t i = 0; i < h->len; i++) {
+    const ScrStr *value = h->entries[i].value;
+    if (value->len == 0) continue;
+    if (sf_http_whitespace(value->data[0]) ||
+        sf_http_whitespace(value->data[value->len - 1]))
+      return false;
+  }
+  return true;
+}
+
 static ScrStr *sf_trim_header_value(const ScrStr *value) {
   size_t start = 0;
   size_t end = value->len;
@@ -6227,14 +7012,18 @@ static bool sf_push_header(ScrArr *pairs, ScrStr *name_str,
  * Request appends the automatic type through Headers, which trims it, so
  * the payload the body built (a Response keeps the Blob's type as given)
  * carries the trimmed value once the request is constructed. */
+static bool sf_headers_values_trimmed(SfHeaders *h);
+
 static void sf_headers_replace_content_type(SfHeaders *h, ScrStr *value) {
-  size_t n = (size_t)scr_arr_len(h->pairs);
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    ScrStr *key = sf_pair_at(h->pairs, i);
-    if (key->len != 12 || memcmp(key->data, "content-type", 12) != 0) continue;
+  for (size_t i = 0; i < h->len; i++) {
+    SfHeaderEntry *entry = &h->entries[i];
+    if (entry->name->len != 12 ||
+        memcmp(entry->name->data, "content-type", 12) != 0)
+      continue;
     sf_headers_changed(h);
-    scr_arr_set_ref(h->pairs, (double)(i + 1), scr_str_retain(value));
-    h->canonical = sf_header_values_trimmed(h->pairs);
+    scr_str_release(entry->value);
+    entry->value = scr_str_retain(value);
+    h->canonical = sf_headers_values_trimmed(h);
     return;
   }
 }
@@ -6469,9 +7258,10 @@ static ScrArr *sf_headers_convert_init_inner(const ScrDyn *headers, bool *canoni
       headers->v.handle.tag == SCR_DYNH_FETCH_HEADERS) {
     ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
     SfHeaders *source = (SfHeaders *)headers->v.handle.ptr;
-    size_t n = (size_t)scr_arr_len(source->pairs);
-    for (size_t i = 0; i < n - n % 2; i++)
-      scr_arr_push_ref(converted, scr_str_retain(sf_pair_at(source->pairs, i)));
+    for (size_t i = 0; i < source->len; i++) {
+      scr_arr_push_ref(converted, scr_str_retain(source->entries[i].name));
+      scr_arr_push_ref(converted, scr_str_retain(source->entries[i].value));
+    }
     *canonical_out = source->canonical;
     return converted;
   }
@@ -8087,8 +8877,9 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
   SfResponse *response = scr_cyc_alloc(sizeof *response, &sf_response_cyc_type);
   response->rc = 1;
   response->body = stream;
+  bool header_canonical = sf_header_values_trimmed(header_pairs);
   response->headers = sf_headers_new(header_pairs, false);
-  response->headers->canonical = sf_header_values_trimmed(header_pairs);
+  response->headers->canonical = header_canonical;
   response->url = scr_str_new("", 0);
   response->status_text = status_text;
   response->status = status;
@@ -8334,6 +9125,25 @@ bool scr_fetch_response_body_used(ScrDyn *response) {
   return !r->null_body && r->body->disturbed;
 }
 
+ScrDyn *scr_fetch_response_member(ScrDyn *response, const char *key, size_t len) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return NULL;
+  ScrDyn *override = sf_response_override(r, response, key, len);
+  if (override) return override;
+  if (scr_exc_pending()) return NULL;
+  return sf_response_get(r, key, len);
+}
+
+/* Whether a reader holds the response's body (the stream's own, or the web
+ * stream in front of it): streaming a Response reads the body, so a locked one
+ * rejects with the state error Node raises for a locked ReadableStream. */
+bool scr_fetch_response_body_locked(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return false;
+  sf_response_materialize(r);
+  return !r->null_body && (r->body->reader || r->body->internal_lock || sf_view_locked(r->body));
+}
+
 ScrDyn *scr_fetch_response_headers(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_read(response, "headers", 7);
@@ -8572,8 +9382,9 @@ ScrDyn *scr_fetch_response_redirect(ScrDyn *url_value, ScrDyn *status_value) {
   r->rc = 1;
   r->body = sf_stream_new_native();
   sf_stream_close(r->body);
+  bool header_canonical = sf_header_values_trimmed(pairs);
   r->headers = sf_headers_new(pairs, true);
-  r->headers->canonical = sf_header_values_trimmed(pairs);
+  r->headers->canonical = header_canonical;
   r->url = scr_str_new("", 0);
   r->status_text = scr_str_new("", 0);
   r->status = (int)converted;
@@ -8720,6 +9531,22 @@ static ScrDyn *sf_request_invoke(void *ptr, ScrDyn *self, const char *method, Sc
 }
 
 ScrDyn *scr_fetch_headers_new(ScrDyn *init) {
+  /* `new Headers(nativeHeaders)` copies the handle's current entries; a
+   * canonical source needs no per-pair conversion (the old path copied its
+   * pairs unchanged), so copy the table directly instead of materializing
+   * a pair array and walking it twice. The copy is mutable, as Node's is.
+   * A wire-built table goes through the conversion path, which combines
+   * duplicates the way a HeadersInit sequence does. */
+  if (init && init->kind == SCR_DYN_HANDLE &&
+      init->v.handle.tag == SCR_DYNH_FETCH_HEADERS &&
+      ((SfHeaders *)init->v.handle.ptr)->canonical) {
+    SfHeaders *source = init->v.handle.ptr;
+    SfHeaders *headers = sf_headers_copy(source);
+    headers->immutable = false;
+    ScrDyn *result = scr_dyn_new_handle(headers, SCR_DYNH_FETCH_HEADERS);
+    sf_headers_release(headers);
+    return result;
+  }
   bool canonical = false;
   ScrArr *converted = sf_headers_convert_init(init, &canonical);
   if (!converted) return NULL;
@@ -8727,8 +9554,9 @@ ScrDyn *scr_fetch_headers_new(ScrDyn *init) {
   bool ok = sf_add_converted_headers(pairs, converted, false, canonical);
   scr_arr_release(converted);
   if (!ok) { scr_arr_release(pairs); return NULL; }
+  bool headers_canonical = sf_header_values_trimmed(pairs);
   SfHeaders *headers = sf_headers_new(pairs, false);
-  headers->canonical = sf_header_values_trimmed(pairs);
+  headers->canonical = headers_canonical;
   ScrDyn *result = scr_dyn_new_handle(headers, SCR_DYNH_FETCH_HEADERS);
   sf_headers_release(headers);
   return result;

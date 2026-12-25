@@ -13,7 +13,7 @@ The envelope is a JSON object with these fields:
   "format": "scriptc-ir",
   "formatVersion": 1,
   "irVersion": 17,
-  "runtimeAbi": { "min": 54, "max": 54 },
+  "runtimeAbi": { "min": 55, "max": 55 },
   "capabilities": ["core-static"],
   "producer": { "name": "example", "version": "1.0.0" },
   "sources": [{ "file": "program.src", "text": "" }],
@@ -65,6 +65,36 @@ A construct the compiler reserves for its own lowering is refused with `SC3014` 
 
 A capped fuzzer keeps this rule honest. Its seeds are the compiler's own IR for a handful of corpus programs, one per feature group. It mutates them and requires every module the validator accepts to reach LLVM emission without an error; a validator crash, or a validator-accepted module that emission rejects, fails the CI job. The run is seeded and capped by both iterations and wall-clock time.
 
+## Building from IR
+
+The stable entry is `buildFromIr` in `@scriptc/experimental/ir`. It takes the envelope as UTF-8 text or as a `Uint8Array` (either encoding) and returns a native binary by default, or an object with `outputKind: "obj"`.
+
+```ts
+import { buildFromIr } from "@scriptc/experimental/ir";
+
+const result = await buildFromIr(envelopeText, { outPath: "out/program" });
+if (!result.ok) {
+  for (const diagnostic of result.diagnostics)
+    console.error(
+      `${diagnostic.code}: ${diagnostic.message}` +
+        (diagnostic.irPath ? ` (at ${diagnostic.irPath})` : ""),
+    );
+}
+```
+
+`buildFromIr` returns `{ ok: false, diagnostics }` for every refusal, including a malformed envelope, a schema or semantic violation, an incompatible runtime ABI, and a later pipeline failure. Each diagnostic has a `code`, a `message`, an optional `irPath`, and the optional `file`/`start`/`end` of the IR node. It does not throw for invalid input and it writes no artifact for a refused build. `parseIrEnvelope` and `validateExternalEnvelope` expose the two stages on their own, and `moduleCapabilities` reports the capability groups a module uses so the envelope can declare them.
+
+The command line takes the same envelope:
+
+```console
+$ scriptc build-ir envelope.json -o out/program
+$ scriptc build-ir envelope.json --emit=obj -o out/program.o
+```
+
+Options are a subset of `scriptc build`: `--optimization`, `--strip`, `--static`, `--windows-subsystem`, `--target-cpu`, `--sanitize`, and `--ffi` for a module that declares the `ffi` capability.
+
+A worked producer for a toy language (arithmetic, a loop, strings, and a struct) is in `examples/external-ir`. It emits modules with the exported IR types, states their capabilities, and builds them through the same entry. It is type-checked in CI.
+
 ## Versioning
 
 Every version and extension field fails closed.
@@ -103,12 +133,12 @@ A capability floor raises the minimum for a module that declares that capability
 Before code generation and again before linking, a build checks three things:
 
 1. The declared range intersects the effective supported range for the IR version.
-2. This compiler's runtime ABI, which is `54` with the marker `scr_runtime_abi_v54`, lies inside both the declared range and the effective supported range.
+2. This compiler's runtime ABI, which is `55` with the marker `scr_runtime_abi_v55`, lies inside both the declared range and the effective supported range.
 3. When an executable will link a runtime pack, the pack's manifest declares the compiler's runtime ABI and marker, and that version lies inside the declared range.
 
 A failure in checks 1 or 2 is `SC3013`. Its message states the declared range, the IR version, the active capability floors when there are any, and the compiler's runtime ABI and marker. A runtime pack that does not match the compiler is `SC3003`, because the installed runtime is the problem rather than the input.
 
-The IR input format adds no runtime functions or exported symbols. The runtime ABI stays at `54` until a capability needs a change to the runtime's symbols or data layout.
+The IR input format adds no runtime functions or exported symbols to a default build. A capability that needs an optional runtime unit links it only for modules that use the capability; the runtime ABI stays at `54` until a capability needs a change to an existing symbol or data layout.
 
 ## Capabilities
 
@@ -125,6 +155,7 @@ Each capability is a feature group. A module declares the groups it uses, and th
 | `async` | Async functions and promises. |
 | `generators` | Generator functions and iteration. |
 | `dynamic-tier` | Checked dynamic values for operations the static tier cannot type. |
+| `ints` | Native 64-bit signed and unsigned integers (`i64`, `u64`) and the `int.*` conversions. |
 | `key-order-variants` | Objects that keep several key orders. |
 | `workers` | Worker threads. |
 | `ffi` | Calls to native functions declared in an FFI manifest. Also requires the build's explicit FFI option. |
@@ -132,6 +163,57 @@ Each capability is a feature group. A module declares the groups it uses, and th
 | `library-mode` | Library output instead of an executable. |
 
 The format declares `workers` and `library-mode`, but the first external format version refuses both with `SC3014` until their surfaces are audited for input that did not come from the compiler's own frontend.
+
+## Native integers
+
+A module that declares `ints` may use the scalar types `{ "kind": "i64" }` and `{ "kind": "u64" }`. Both lower to LLVM `i64`; the kind decides signedness. TypeScript source never produces them.
+
+A native integer literal states its exact value:
+
+```json
+{ "kind": "numLit", "type": { "kind": "i64" }, "spelling": "-9223372036854775808", "value": -9223372036854775808, "loc": { "file": "a.py", "start": 0, "end": 0 } }
+```
+
+`spelling` is required and is the value: `value` is informational only. `i64` accepts `-?(0|[1-9][0-9]*)` in `[-2^63, 2^63-1]`; `u64` accepts `(0|[1-9][0-9]*)` in `[0, 2^64-1]`. `-0` and out-of-range spellings are `SC3012`; a missing spelling is `SC3010`.
+
+Both operands of a binary operation have the same kind; mixed kinds are `SC3012`. These operations are defined for every input, so a backend never relies on undefined behavior:
+
+| Operator | `i64` | `u64` |
+| --- | --- | --- |
+| `+`, `-`, `*` | wrapping modulo 2^64 | wrapping modulo 2^64 |
+| `/`, `%` | trap on a zero divisor; `INT64_MIN / -1` is `INT64_MIN`, `INT64_MIN % -1` is `0`; otherwise truncating `sdiv`/`srem` | trap on a zero divisor; otherwise `udiv`/`urem` |
+| `&`, `\|`, `^` | 64-bit bitwise | 64-bit bitwise |
+| `<<` | 0 when the count is 64 or more; otherwise `shl` | same |
+| `>>` | sign fill when the count is 64 or more; otherwise arithmetic | 0 when the count is 64 or more; otherwise logical |
+| `<`, `<=`, `>`, `>=` | signed compare | unsigned compare |
+| `===`, `!==` | `eq`/`ne` | `eq`/`ne` |
+| unary `-`, `~` | wrapping negation, 64-bit complement | same |
+| `>>>`, `**`, unary `!` | refused (`SC3012`) | refused (`SC3012`) |
+
+`int.*` `libCall`s convert between the integer kinds, `f64`, `bigint` and decimal text. Float-to-integer conversion truncates toward zero and saturates (`NaN` answers 0), never producing an undefined value. Integer-to-string takes a radix from 2 to 36 and answers lowercase digits.
+
+Native integers are allowed in locals, parameters, returns, globals, record and class fields, array elements, non-dynamic union arms, and closure captures. They are refused (`SC3012`) in checked-dynamic values, JSON, `toString`, console formatting, and the numeric array methods that reinterpret slots as doubles. Maps and sets are part of the `value-keys` capability (ABI 55).
+
+The runtime unit is optional: a module that uses no integer kind links none of `scr_ints.c`.
+
+## Tracebacks
+
+`traceback.capture()` returns the running source frames as a flat `array<string>` of four strings per frame, innermost first: `[fn0, file0, line0, col0, fn1, ...]`. `fn` and `file` are `""` when absent; `line` and `col` are decimal strings, `"0"` when unknown. It requires the `exceptions` capability. A module that calls it gets the compiler's frame-push instrumentation; a module that does not pays no frame overhead and links no traceback runtime.
+
+The producer's entry wrapper formats its language's traceback from the array (Python iterates outermost first and prints `Traceback (most recent call last):`; Go prints `panic:` and frames innermost first) and chooses the exit status.
+
+## Float digit helpers
+
+Four additive `libCall`s format floating-point values the way Go's `fmt` and Python's `format` do. They are part of `core-static`, and a compiler that lacks them refuses them with `SC3012`:
+
+| `libCall` | Result |
+| --- | --- |
+| `num.f64ShortestDigits(f64)` | The shortest decimal digits that round-trip, as `"[-]<digits>e<exp>"` (`"1e-1"`, `"1234e1"`, `"0"`, `"-0"`, `"Inf"`, `"NaN"`). |
+| `num.f32ShortestDigits(f64)` | The same form after rounding to IEEE-754 binary32 first. |
+| `num.f64FixedEven(f64, digits)` | `digits` (0..325) fraction digits, rounded half-to-even on the exact binary value. |
+| `num.f64ExpEven(f64, digits)` | Scientific form `"d.ddde+EE"` with at least two exponent digits, rounded half-to-even on the exact binary value. |
+
+The two half-to-even forms differ from the ECMAScript `toFixed`/`toExponential` calls, which round ties away from zero. The runtime unit is optional: a module that calls none of them links none of `scr_float_digits.c`.
 
 ## Fail closed
 

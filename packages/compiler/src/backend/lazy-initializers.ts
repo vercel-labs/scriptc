@@ -245,6 +245,8 @@ export const CLOSED_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "str.replaceLiteral",
   "str.replaceChars",
   "str.codePoints",
+  "str.codePointCount",
+  "str.reverseCodePoints",
   "array.undefinedKey",
 ]);
 

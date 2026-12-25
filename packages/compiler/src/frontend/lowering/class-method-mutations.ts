@@ -69,6 +69,12 @@ export function collectClassMethodMutations(
     site: ts.Node;
   }[] = [];
   const reflection: ts.PropertyAccessExpression[] = [];
+  /** Keys a reflective definition (Object.defineProperty/defineProperties,
+   * Reflect.defineProperty) installs on a class instance: a literal or
+   * literal-typed name, or "*" for one the compiler cannot name. The
+   * receiver type is resolved after `receiverType` exists; a null receiver
+   * is a definition whose target type leaves no bound. */
+  const definedInstanceKeys: { name: string; receiver: ts.Expression | null }[] = [];
   const globals: ts.Identifier[] = [];
   const jsAssignments: (ts.PropertyAccessExpression | ts.ElementAccessExpression)[] = [];
   const computedMethods: ts.Expression[] = [];
@@ -253,13 +259,16 @@ export function collectClassMethodMutations(
   };
   const functionFreeDictionary = (value: ts.Expression): boolean => {
     const type = lowerer.typeOf(value);
-    if (lowerer.classImplementedProtocol(type)) return false;
-    return lowerer.checker
+    // A type with no string index holds no method name, so the protocol
+    // answer cannot change this one. Ask the index first: reading a type's
+    // members for the protocol query costs far more than its index infos,
+    // and most receivers of a computed write have no string index.
+    const stringIndexes = lowerer.checker
       .getIndexInfosOfType(type)
-      .some(
-        (index) =>
-          (index.keyType.flags & ts.TypeFlags.StringLike) !== 0 && functionFree(index.type),
-      );
+      .filter((index) => (index.keyType.flags & ts.TypeFlags.StringLike) !== 0);
+    if (stringIndexes.length === 0) return false;
+    if (lowerer.classImplementedProtocol(type)) return false;
+    return stringIndexes.some((index) => functionFree(index.type));
   };
   const literalLoopKeys = (key: ts.Expression): (string | number)[] | null => {
     if (!ts.isIdentifier(key)) return null;
@@ -648,6 +657,54 @@ export function collectClassMethodMutations(
       if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))
         lowerer.noteMethodAccess(String(key.text), call);
     }
+    // A key a definition installs on an instance answers later reads and
+    // writes before the class's prototype accessor of that name, as Node's
+    // [[Get]] and [[Set]] do when the instance has an own descriptor. A key
+    // whose value the compiler cannot name may be any name, so it marks the
+    // wildcard.
+    const noteDefinedInstanceKey = (keyNode: ts.Expression): void => {
+      const key = withoutParenthesesAssertionsNonNull(keyNode);
+      if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) {
+        definedInstanceKeys.push({
+          name: ts.isNumericLiteral(key) ? String(Number(key.text)) : key.text,
+          receiver: receiverNode,
+        });
+        return;
+      }
+      const type = lowerer.typeOf(key);
+      if (type.flags & ts.TypeFlags.ESSymbolLike) return;
+      const names = literalValues(type);
+      if (names === null || names.length === 0) {
+        definedInstanceKeys.push({ name: "*", receiver: null });
+        return;
+      }
+      for (const name of names)
+        definedInstanceKeys.push({ name: String(name), receiver: receiverNode });
+    };
+    const isDefine = objectMethod === "defineProperty" || reflectMethod === "defineProperty";
+    if (isDefine && call.arguments.nodes[1]) noteDefinedInstanceKey(call.arguments.nodes[1]);
+    if (objectMethod === "defineProperties" && call.arguments.nodes[1]) {
+      const map = withoutParenthesesAssertionsNonNull(call.arguments.nodes[1]);
+      if (ts.isObjectLiteralExpression(map))
+        for (const field of map.properties.nodes) {
+          if (ts.isSpreadAssignment(field) || !field.name) {
+            definedInstanceKeys.push({ name: "*", receiver: null });
+            continue;
+          }
+          const name = field.name;
+          if (ts.isComputedPropertyName(name)) noteDefinedInstanceKey(name.expression);
+          else if (
+            ts.isIdentifier(name) ||
+            ts.isStringLiteralLike(name) ||
+            ts.isNumericLiteral(name)
+          )
+            definedInstanceKeys.push({
+              name: ts.isNumericLiteral(name) ? String(Number(name.text)) : name.text,
+              receiver: receiverNode,
+            });
+        }
+      else definedInstanceKeys.push({ name: "*", receiver: null });
+    }
     if (single && call.arguments.nodes[1]) markKey(call.arguments.nodes[1], call, receiver);
     else if (objectMethod === "defineProperties" && call.arguments.nodes[1]) {
       notePrototypeKeys(call.arguments.nodes[1]);
@@ -816,6 +873,30 @@ export function collectClassMethodMutations(
       return null;
     return type;
   };
+  // The accessor names those definitions shadow: a defined own property of
+  // an accessor's name answers reads and writes on the instance before the
+  // class's getter or setter (Node's [[Get]]/[[Set]]). A definition whose
+  // receiver type bounds nothing may reach any class, so it names the key
+  // for every class.
+  lowerer.checker.prefetchClassCollection(
+    definedInstanceKeys.flatMap((defined) => (defined.receiver ? [defined.receiver] : [])),
+    [],
+  );
+  for (const defined of definedInstanceKeys) {
+    const type = defined.receiver ? receiverType(defined.receiver) : null;
+    if (type === null) {
+      lowerer.instanceDefinedAccessors.add(defined.name);
+      continue;
+    }
+    const property = lowerer.checker.getPropertyOfType(type, defined.name);
+    if (
+      property?.declarations?.some(
+        (declaration) =>
+          ts.isGetAccessorDeclaration(declaration) || ts.isSetAccessorDeclaration(declaration),
+      )
+    )
+      lowerer.instanceDefinedAccessors.add(defined.name);
+  }
   // The classes whose instances a setPrototypeOf call may reprototype: every
   // class whose instances its target's type admits, or all of them for a
   // target `receiverType` cannot judge.

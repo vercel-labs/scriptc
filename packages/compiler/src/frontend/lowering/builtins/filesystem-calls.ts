@@ -2,7 +2,7 @@ import { dynUndefinedExpr, boolLit, numLit, strLit, varRef } from "../../../ir/b
 import * as ts from "../../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer } from "../lowerer.js";
-import { jsFsPathValue, lowerFsPath } from "./fs-paths.js";
+import { jsFsPathValue, lowerFsDescriptorDispatch, lowerFsPath } from "./fs-paths.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import {
   type BuiltinModuleFn,
@@ -33,6 +33,7 @@ import {
 import { lowerBuiltinOptionalDefault, optionMember, literalBoolOptions } from "./arguments.js";
 import { defaultAfterUndefined } from "../optional-arguments.js";
 import { isConstantOperand } from "../expressions/library-callbacks.js";
+import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import { constInitializerOf } from "../lower-exprs.js";
 import {
   lowerFsTimestampValue,
@@ -1377,8 +1378,14 @@ export function lowerFsMkdirSyncCall(
   }
   // An options value whose arms only the runtime sees, or whose typed arms
   // are ones Node's ladder reports rather than folds: the runtime runs that
-  // ladder over the whole object.
-  const lowered = lowerer.lowerExpr(optsNode!);
+  // ladder over the whole object. An options literal is built as a dynamic
+  // object: lowering it at the declared options type would convert a member
+  // such as `mode: true` into that type's union and trap before the runtime
+  // reports Node's ERR_INVALID_ARG_TYPE.
+  const literal = withoutParenthesesTypeWrappers(optsNode!);
+  const lowered = ts.isObjectLiteralExpression(literal)
+    ? lowerDynObjectLiteral(lowerer, literal)
+    : lowerer.lowerExpr(optsNode!);
   const value = lowered.type.kind === "dyn" ? lowered : lowerer.coerceInto(optsNode!, lowered, DYN);
   return {
     kind: "libCall",
@@ -2203,6 +2210,169 @@ export function lowerFsSyncWriteOptionsCall(
   };
 }
 
+/** The synchronous fs calls whose untyped path Node also takes as a file
+ * descriptor (readFileSync, writeFileSync and appendFileSync in a JavaScript
+ * source): the value decides at run time, so the descriptor entry runs when
+ * it is a number and the path lowering otherwise. Null for every other
+ * call. */
+export function lowerFsDescriptorCall(
+  lowerer: Lowerer,
+  expr: ts.CallExpression,
+  bi: { module: string; member: string },
+  loc: SrcLoc,
+): IrExpr | null {
+  if (bi.module !== "fs") return null;
+  const member = bi.member;
+  if (member !== "readFileSync" && member !== "writeFileSync" && member !== "appendFileSync")
+    return null;
+  const args = expr.arguments.nodes;
+  const first = args[0];
+  if (first === undefined || args.some(ts.isSpreadElement)) return null;
+  if (member === "readFileSync" && args.length > 2) return null;
+  if (member !== "readFileSync" && (args.length < 2 || args.length > 3)) return null;
+  const statements: IrStmt[] = [];
+  const saved = new Map<ts.Expression, { localId: string; type: IrType } | null | undefined>();
+  const dyn = (value: IrExpr | null): IrExpr =>
+    value === null
+      ? dynUndefinedExpr(loc)
+      : value.type.kind === "dyn"
+        ? value
+        : { kind: "dynFrom", value, type: DYN, loc };
+  let data: IrExpr | null = null;
+  let options: IrExpr | null = null;
+  const stage = (node: ts.Expression | undefined): IrExpr | null => {
+    if (node === undefined) return null;
+    const at = locOf(node);
+    // Kept, like the descriptor: the call takes this argument when the
+    // pre-dispatch declines, so the fallback stages the lowering this probe
+    // already made instead of lowering the argument's subtree again.
+    const lowered = lowerer.lowerKeptOperand(node);
+    const unitType = lowered.type;
+    const unit =
+      lowered.kind === "unitLit" ||
+      unitType.kind === "nullT" ||
+      unitType.kind === "undefinedT" ||
+      unitType.kind === "void";
+    let value = lowered;
+    if (unit) {
+      while (value.kind === "seqExpr") {
+        statements.push(...value.stmts);
+        value = value.result;
+      }
+      if (value.kind !== "unitLit") statements.push({ kind: "exprStmt", expr: value, loc: at });
+      value =
+        unitType.kind === "nullT"
+          ? {
+              kind: "dynFrom",
+              value: { kind: "unitLit", unit: "null", type: unitType, loc: at },
+              type: DYN,
+              loc: at,
+            }
+          : dynUndefinedExpr(at);
+    }
+    const slot = lowerer.declareHiddenLocal("%fsArg", value.type);
+    statements.push({ kind: "varDecl", localId: slot.id, init: value, loc: at });
+    for (const key of new Set([node, withoutParenthesesTypeWrappers(node)])) {
+      if (!saved.has(key)) saved.set(key, lowerer.stagedArguments.get(key));
+      lowerer.stagedArguments.set(key, { localId: slot.id, type: value.type });
+    }
+    return varRef(slot.id, value.type, at);
+  };
+  const restore = (): void => {
+    for (const [key, previous] of saved) {
+      if (previous === undefined) lowerer.stagedArguments.delete(key);
+      else lowerer.stagedArguments.set(key, previous);
+    }
+    saved.clear();
+  };
+  if (member === "readFileSync") {
+    return lowerFsDescriptorDispatch(
+      lowerer,
+      first,
+      () => {
+        if (args[1] === undefined) {
+          const path = lowerFsPath(lowerer, first);
+          return { kind: "libCall", fn: "fs.readFileSyncBytes", args: [path], type: BYTES_U8, loc };
+        }
+        return lowerFsEncodedRead(lowerer, expr, false, loc);
+      },
+      (value) => ({
+        kind: "libCall",
+        fn: "fs.readFdDyn",
+        args: [value, dyn(options), strLit("path", loc)],
+        type: DYN,
+        loc,
+      }),
+      (value) => ({
+        kind: "libCall",
+        fn: "fs.readFdBytesDyn",
+        args: [value, strLit("path", loc)],
+        type: BYTES_U8,
+        loc,
+      }),
+      () => {
+        options = stage(args[1]);
+        return { statements, restore };
+      },
+    );
+  }
+  const third = args[2];
+  const inertOptions =
+    third === undefined ||
+    (ts.isStringLiteralLike(third) && (third.text === "utf8" || third.text === "utf-8")) ||
+    third.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(third) && third.text === "undefined");
+  return lowerFsDescriptorDispatch(
+    lowerer,
+    first,
+    () => {
+      if (third !== undefined)
+        return (
+          lowerFsSyncWriteOptionsCall(lowerer, expr, loc, member) ??
+          (member === "appendFileSync"
+            ? lowerFsAppendOptionsCall(lowerer, expr, loc)
+            : lowerFsWriteOptionsCall(lowerer, expr, loc, false))
+        );
+      const lowered = lowerFsWriteBytesCall(lowerer, expr, bi, loc);
+      if (lowered) return lowered;
+      const path = lowerFsPath(lowerer, first);
+      const dataType = lowerer.mapTypeOf(lowerer.typeOf(args[1]!));
+      if (dataType?.kind !== "string") return null;
+      return {
+        kind: "libCall",
+        fn: member === "appendFileSync" ? "fs.appendFileSync" : "fs.writeFileSync",
+        args: [path, lowerer.lowerExprExpecting(args[1]!, STRING)],
+        type: VOID,
+        loc,
+      };
+    },
+    (value) => {
+      const written = dyn(data);
+      if (inertOptions)
+        return {
+          kind: "libCall",
+          fn: "fs.writeFdDyn",
+          args: [value, written, strLit("path", loc)],
+          type: VOID,
+          loc,
+        };
+      return {
+        kind: "libCall",
+        fn: "fs.writeFdOptionsDyn",
+        args: [value, written, dyn(options), strLit(member, loc)],
+        type: VOID,
+        loc,
+      };
+    },
+    undefined,
+    () => {
+      data = stage(args[1]);
+      options = inertOptions ? null : stageFsOptionsValue(lowerer, third, stage);
+      return { statements, restore };
+    },
+  );
+}
+
 /** fs.appendFileSync(p, data, options): Node's append with an options
  * record. Only the encoding lowers — the runtime appends the same utf8
  * bytes Node does — over a string, a view or a value whose type the call
@@ -2357,6 +2527,27 @@ export function lowerFsAppendOptionsCall(
 /** ts.CheckFlags.Readonly — the property symbol's readonly bit, the same
  * test decl-projection.ts makes for a projected declaration. */
 const READONLY_CHECK_FLAG = 8;
+
+/** Stage an options value before the descriptor branch, and for an object
+ * literal its property values first, so the record is built from those locals
+ * and the path lowering reads the same single evaluation of each. */
+function stageFsOptionsValue(
+  lowerer: Lowerer,
+  node: ts.Expression | undefined,
+  stage: (value: ts.Expression) => IrExpr | null,
+): IrExpr | null {
+  if (node === undefined) return null;
+  const literal = optionsLiteralOf(lowerer, node);
+  if (literal !== null) {
+    for (const property of literal.properties.nodes) {
+      if (ts.isPropertyAssignment(property)) stage(property.initializer);
+      else if (ts.isShorthandPropertyAssignment(property) && ts.isIdentifier(property.name))
+        stage(property.name);
+      else if (ts.isSpreadAssignment(property)) stage(property.expression);
+    }
+  }
+  return stage(node);
+}
 
 /** The object literal behind a write options argument: the literal
  * itself, or the initializer of the const binding that holds it (through

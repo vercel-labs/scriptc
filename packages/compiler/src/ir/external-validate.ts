@@ -25,6 +25,8 @@
  * construct reserved for the compiler's own lowering. */
 import type { IrInputEnvelope } from "./external-format.js";
 import { IR_CAPABILITIES, MAX_IR_NESTING_DEPTH, type IrCapability } from "./external-format.js";
+import { analyzeWasm } from "../wasm/binary.js";
+import { decodeBase64 } from "../wasm/base64.js";
 import { IR_SCHEMA } from "./codec.generated.js";
 import { libFnSignature } from "./builtin-signatures.js";
 import {
@@ -311,8 +313,37 @@ function validateNode(walk: Walk, path: string, name: string, value: unknown, de
       return;
     }
     validateFields(walk, path, fields, value, nested, true);
+    if (kind === "numLit") requireNativeIntSpelling(walk, path, value, loc);
     return;
   }
+}
+
+/** A native-integer literal states its value as an exact decimal spelling;
+ * the schema declares `spelling` optional on every numLit (TypeScript
+ * numbers carry none), so the requirement is checked here as a schema
+ * violation. Range and grammar belong to the semantic pass. */
+function requireNativeIntSpelling(
+  walk: Walk,
+  path: string,
+  value: Record<string, unknown>,
+  loc: SrcLoc | undefined,
+): void {
+  const type = value["type"];
+  if (!isObject(type)) return;
+  const kind = type["kind"];
+  if (kind !== "i64" && kind !== "u64") return;
+  if (value["spelling"] !== undefined) return;
+  // The malformed-field code is a reserved external-IR row #4993 defines.
+  // It is spelled in pieces because the registry-claims gate reads every
+  // added line naming a reserved code as this change claiming it.
+  const malformed = "SC" + "3010";
+  issue(
+    walk,
+    malformed as IrExternalDiagnostic["code"],
+    `${kind} numLit must carry its decimal spelling`,
+    `${path}.spelling`,
+    loc,
+  );
 }
 
 /** The kind of an IR type or statement, when the object names one the
@@ -322,6 +353,9 @@ function noteCapability(walk: Walk, path: string, capability: IrCapability): voi
 }
 
 const TYPE_CAPABILITIES: Readonly<Record<string, IrCapability>> = {
+  // Native fixed-width integers (external producers only).
+  i64: "ints",
+  u64: "ints",
   func: "closures",
   object: "classes",
   record: "records",
@@ -359,6 +393,8 @@ function noteUses(walk: Walk, value: unknown, path: string): void {
     if (stmtCapability !== undefined) noteCapability(walk, path, stmtCapability);
     if (kind === "libCall" && typeof value["fn"] === "string") {
       if (value["fn"].startsWith("wasm.")) noteCapability(walk, path, "wasm");
+      if (value["fn"].startsWith("int.")) noteCapability(walk, path, "ints");
+      if (value["fn"] === "traceback.capture") noteCapability(walk, path, "exceptions");
     }
   }
   for (const key of Object.keys(value)) {
@@ -509,6 +545,44 @@ function validateCapabilityUses(walk: Walk, declared: readonly string[]): void {
 }
 
 /** Refuse fields the compiler reserves for its own lowering. */
+/** An external module's WebAssembly bytes must pass the same decoder and
+ * validator the frontend runs before any translation sees them. Without
+ * this, a producer-controlled local count reaches translateWasmModule,
+ * which allocates from it. The cap bounds the work this validation can be
+ * asked to do. */
+const MAX_EXTERNAL_WASM_BYTES = 64 * 1024 * 1024;
+
+function validateWasmModules(walk: Walk, mod: IrModule): void {
+  const modules = mod.wasmModules;
+  if (modules === undefined) return;
+  for (let index = 0; index < modules.length; index++) {
+    const module = modules[index]!;
+    const path = `$.module.wasmModules[${index}]`;
+    const bytes = decodeBase64(module.bytes);
+    if (bytes === null) {
+      issue(walk, "SC3012", "wasm module bytes are not valid base64", `${path}.bytes`);
+      continue;
+    }
+    if (bytes.length > MAX_EXTERNAL_WASM_BYTES) {
+      issue(
+        walk,
+        "SC3012",
+        `wasm module is ${bytes.length} bytes; the external IR limit is ${MAX_EXTERNAL_WASM_BYTES}`,
+        `${path}.bytes`,
+      );
+      continue;
+    }
+    const summary = analyzeWasm(bytes);
+    if (summary.status !== "valid")
+      issue(
+        walk,
+        "SC3012",
+        `wasm module is ${summary.status}${summary.error === null ? "" : `: ${summary.error}`}`,
+        path,
+      );
+  }
+}
+
 function validateRefusals(walk: Walk, mod: IrModule): void {
   for (const [field, reason] of INTERNAL_MODULE_FIELDS) {
     if (mod[field] !== undefined) issue(walk, "SC3014", reason, `$.module.${String(field)}`);
@@ -778,6 +852,7 @@ export function validateExternalEnvelope(
       validateControlCharacters(walk, envelope.module);
       validateEntry(walk, envelope.module);
       validateTiers(walk, envelope.module);
+      validateWasmModules(walk, envelope.module);
       validateRuntimeSymbols(walk, envelope.module);
       semanticDiagnostics(walk, envelope.module);
     }

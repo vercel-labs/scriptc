@@ -2,7 +2,7 @@
 title: "CLI Reference"
 ---
 
-The `scriptc` command has seven subcommands: `build`, `run`, `coverage`, `types`, `cache warm`, `merge-profiles`, and `mcp`. `scriptc --help` prints this summary and the options below, and `scriptc --version` prints the installed version.
+The `scriptc` command has eight subcommands: `build`, `run`, `coverage`, `dev`, `types`, `cache warm`, `merge-profiles`, and `mcp`. `scriptc --help` prints this summary and the options below, and `scriptc --version` prints the installed version.
 
 ```console
 $ scriptc --help
@@ -32,6 +32,7 @@ Usage:
                                             they match
   scriptc cache warm [runtime|tls…]         verify and load precompiled runtime families
                                             for the current compiler/SDK/target
+  scriptc cache warm node                   download the pinned Node.js 24 binary for scriptc dev
   scriptc merge-profiles -o <out.profdata> [--sparse] <profile…>
                                             merge the raw profiles that
                                             --profile-generate runs wrote (or
@@ -39,12 +40,14 @@ Usage:
                                             profile for --profile-use;
                                             --sparse leaves out functions
                                             that never ran (a smaller file)
+  scriptc dev [file.ts|.js] [options]       run under pinned Node.js 24 with scriptc checks
+  scriptc dev test [files...] [options]     run node:test under pinned Node.js 24 with scriptc checks
   scriptc mcp                               serve these commands as MCP tools over stdio
 ```
 
 ## scriptc build
 
-Compiles a TypeScript or JavaScript entry file. By default it writes a native executable, or a WebAssembly module when the target is <code>wasm32-wasi</code>. The program is type-checked first by the TypeScript compiler, honoring the nearest `tsconfig.json`. Anything that can't compile is an error with an `SC`-prefixed code, a code frame, and usually a rewrite hint.
+Compiles a TypeScript or JavaScript entry file. By default it writes a native executable, or a WebAssembly module when the target is <code>wasm32-wasi</code> or <code>wasm32-wasip2</code>. The program is type-checked first by the TypeScript compiler, honoring the nearest `tsconfig.json`. Anything that can't compile is an error with an `SC`-prefixed code, a code frame, and usually a rewrite hint.
 
 ```console
 $ scriptc build fib.ts -o fib >/dev/null
@@ -81,11 +84,11 @@ Different output kinds accumulate in `.scriptc/`; rebuilding a kind updates its 
 
 ### Library mode
 
-`scriptc build --lib --profile <profile.json>` compiles the entry module named in a library profile into a static archive (`<name>.lib.a`) that a host application links, or into a Wasm reactor (`<name>.wasm`) on `wasm32-wasi`. The profile declares the exported functions and their symbols. Library builds take no input file and don't accept `--emit`, `--optimization`, `--strip`, `--ffi`, `--npm-static`, or `--define`; the profile controls emission and optimization. Add `--print=diagnostics` to write the [JSON diagnostics envelope](/docs/coverage#machine-readable-diagnostics) to stdout instead of the archive paths. The envelope names the profile as `entry`, keeps each diagnostic at its original source span, and reports the archive as `artifact` and, when the profile declares one, the contract sidecar as `sidecar`. See [WebAssembly Modules](/docs/wasm) for a complete profile and [iOS and Android](/docs/platforms#ios-and-android-arm64-library-mode) for mobile targets.
+`scriptc build --lib --profile <profile.json>` compiles the entry module named in a library profile into a static archive (`<name>.lib.a`) that a host application links, or into a Wasm reactor (`<name>.wasm`) on `wasm32-wasi`; `wasm32-wasip2` does not support library mode. The profile declares the exported functions and their symbols. Library builds take no input file and don't accept `--emit`, `--optimization`, `--strip`, `--ffi`, `--npm-static`, or `--define`; the profile controls emission and optimization. Add `--print=diagnostics` to write the [JSON diagnostics envelope](/docs/coverage#machine-readable-diagnostics) to stdout instead of the archive paths. The envelope names the profile as `entry`, keeps each diagnostic at its original source span, and reports the archive as `artifact` and, when the profile declares one, the contract sidecar as `sidecar`. See [WebAssembly Modules](/docs/wasm) for a complete profile and [iOS and Android](/docs/platforms#ios-and-android-arm64-library-mode) for mobile targets.
 
 ## scriptc run
 
-Builds the program, then runs it with stdio inherited. For <code>wasm32-wasi</code>, it runs the module with Node.js's WASI Preview 1 implementation, makes the current working directory available as <code>/</code>, and maps the host's temporary directory to <code>/tmp</code>.
+Builds the program, then runs it with stdio inherited. For <code>wasm32-wasi</code>, it runs the module with Node.js's WASI Preview 1 implementation, makes the current working directory available as <code>/</code>, and maps the host's temporary directory to <code>/tmp</code>. For <code>wasm32-wasip2</code>, it runs the component with wasmtime (50.0.0 or later) on <code>PATH</code>, with the same guest paths and environment.
 
 ```console
 $ scriptc run fib.ts
@@ -97,6 +100,49 @@ $ scriptc run fib.ts
 ## scriptc coverage
 
 Analyzes the program without building it and reports what compiles and what blocks the rest. See [Coverage Reports](/docs/coverage).
+
+## scriptc dev
+
+Runs and tests the project on the Node.js release scriptc pins, with the module resolution and load-time refusals a build applies. Use it as the edit and run loop; use `scriptc build` for the binary you ship.
+
+```console
+$ scriptc dev app.ts
+$ scriptc dev --watch app.ts
+$ scriptc dev test
+```
+
+`scriptc dev` starts the pinned Node.js 24 release with type stripping, the `scriptc` package condition, the nearest `tsconfig.json` `paths`, bundler extension resolution, and the bundled `@scriptc/experimental`, `@scriptc/node` and `@scriptc/threads` implementations. It refuses the builtin modules and native addons a build refuses, with the same diagnostic codes. Positional arguments after the entry file reach the program, and everything after `--` is passed through, including flags:
+
+```console
+$ scriptc dev app.ts -- --port 3000
+```
+
+With no file, it uses `scriptc.entry` from `package.json`, a single `bin` entry, `main`, then `src/index.ts`, `src/main.ts`, `index.ts` or `main.ts`.
+
+`--watch` runs the program again when a project source file changes, leaving out `node_modules`, `.git` and `.scriptc`. A program that exits stays watched; the next edit runs it again. `--no-clear` keeps the terminal contents between restarts.
+
+`scriptc dev test` runs `node --test` with the same loader. Pass test files to select them, or arguments after `--` to the test runner:
+
+```console
+$ scriptc dev test test/parse.test.ts
+$ scriptc dev test -- --test-name-pattern="parse"
+```
+
+`--compare` runs the program twice, once on Node.js and once as the executable `scriptc build` produces, and compares the exit code, stdout and stderr. The two runs use `TZ=UTC` and `LANG=C` and run without `NODE_TEST_CONTEXT`. On a difference it prints the first differing line and exits 1. When either run fails, it compares the uncaught error's class and message rather than the rest of the report, which Node.js and the compiled runtime format differently. It builds the program first, so the host needs the toolchain a build needs.
+
+The pinned release is Node.js 24.22.1. `scriptc dev` looks for it in `--node`, `SCRIPTC_DEV_NODE`, the managed cache, an optional `@scriptc/dev-node-<platform>` package installed by a project, or `node` on `PATH` with that exact version. When none has it, it downloads the official archive once, verifies the SHA-256 compiled into scriptc, and installs only its `bin/node` executable in a private, user-owned cache directory with an atomic rename. A cached binary is checked for the pinned size, SHA-256 and ownership before it runs. The download is HTTPS only, and `SCRIPTC_NODE_MIRROR` can name another HTTPS mirror; the pinned hash still applies. Node.js publishes no musl builds, so on musl systems point `--node` at a Node.js 24 build from the system package manager. `scriptc cache warm node` performs the download without running a program, for CI and Docker images. A project that never runs `scriptc dev` downloads no Node.js binary, and scriptc has no install scripts.
+
+Options:
+
+- `--watch`: restart the program when a project source file changes.
+- `--compare`: run both ways and compare the output. It cannot be combined with `--watch`.
+- `--define <process.env.NAME=value>`: set an environment variable for the program. The value is a JSON string, as with `scriptc build`. Repeatable.
+- `--node <path|system>`: use a specific Node.js 24 or newer binary. `system` uses the Node.js that runs scriptc when it is 24 or newer, then the first one on `PATH`.
+- `--no-clear`: do not clear the terminal before a watch restart.
+- `--quiet`: suppress the command's own status messages.
+- `-h, --help`: show usage for `scriptc dev` and `scriptc dev test`.
+
+Each file's stripped JavaScript is cached by the file's contents, so an edit transforms only the file that changed. `SCRIPTC_DEV_CACHE_DIR` overrides that cache. The command's implementation is part of the platform compiler package, not a separate dependency.
 
 ## scriptc types
 
@@ -119,6 +165,8 @@ commander@^15.0.0
 ## scriptc cache warm
 
 Verifies and loads the installed precompiled runtime objects and vendored libraries, and prints the cache directory. Pass `runtime`, `tls`, or both to select which to warm. Ordinary builds don't need this step. With `--sanitize`, it builds the instrumented runtime objects using a C toolchain.
+
+`scriptc cache warm node` downloads and verifies the pinned Node.js release that `scriptc dev` runs, and prints the executable's path. Use it in a Dockerfile or a CI setup step, so the first development run does not download.
 
 ## scriptc merge-profiles
 
@@ -173,7 +221,7 @@ Each command is one tool: `scriptc_build`, `scriptc_run`, `scriptc_coverage`, `s
   <dd>On Linux, link the C library and the other system libraries into the executable. The executable starts without the dynamic loader, which shortens its startup, and doesn't depend on the run host's glibc version. glibc executables link as static PIE, are about 1 MB larger, and need glibc's static libraries on the build machine (<code>libc6-dev</code> on Debian and Ubuntu, <code>glibc-static</code> on Fedora); they link only for the build machine's own glibc target. A program whose executable includes host, user, or group name lookups, which <code>dns.lookup</code>, <code>net</code> and <code>http</code> connections, <code>fetch</code>, and <code>os.userInfo()</code> use, is refused with <code>SC3002</code>: a static glibc executable loads the NSS modules for those lookups from the run host, which glibc supports only for the glibc version it was linked with. Build such a program without <code>--static</code>, or for an <code>&lt;arch&gt;-linux-musl</code> target. musl executables are always linked statically, and accept the flag. Valid only for executable builds.</dd>
 
   <dt><code>--optimization &lt;release|dev|speed&gt;</code></dt>
-  <dd>Select native optimization for executable, assembly, or object output. The default is <code>release</code> (<code>-O2</code>), which emits string retains and the retains and releases of dynamic values inline. <code>dev</code> uses <code>-O0</code> and emits source locations for TypeScript and JavaScript breakpoints and stack frames. Unless <code>--strip</code> is passed, the functions of a <code>dev</code> build keep stack frames with the file, line, and column of the running statement, so an uncaught error, an unhandled rejection, and an abort on Linux and macOS print where they happened; see <a href="/docs/limitations#process-arguments-and-errors">Process arguments and errors</a>. Run with <code>SCRIPTC_CONVERSION_TRACE=1</code>, such an executable also prints every failed runtime type check with its position, including the ones the program catches; see <a href="/docs/limitations#runtime-type-checks">Runtime type checks</a>. A <code>dev</code> build keeps a line table for source breakpoints and stepping. Add <code>--debug=full</code> to include source variable names and native storage descriptions; see <a href="/docs/limitations#native-debugging">Native debugging</a> for the supported representations. macOS executable builds also produce an adjacent <code>.dSYM</code> bundle. <code>speed</code> is <code>-O2</code> plus optimizations that trade binary size and build time for run-time speed: it emits the remaining reference counting inline and, on x86-64, starts every runtime function on a cache-line boundary. Expect larger executables and longer cold builds than <code>release</code>; how much faster a program runs depends on how much of its time is spent in the runtime. Where a runtime pack has no speed runtime, <code>speed</code> links the release runtime and keeps inline reference counting. Selecting <code>speed</code> never changes what <code>release</code> builds produce, and the two never share cached artifacts. Library profiles accept <code>"optimization": "speed"</code> for inline reference counting. In executables large enough to be divided into partitions, <code>dev</code> compiles each partition on its own, and <code>release</code> and <code>speed</code> add a step that lets partitions import small functions from each other; see <a href="/docs/how-it-works#build-parallelism">Build parallelism</a>.</dd>
+  <dd>Select native optimization for executable, assembly, or object output. The default is <code>release</code> (<code>-O2</code>), which emits string retains and the retains and releases of dynamic values inline. <code>dev</code> uses <code>-O0</code> and emits source locations for TypeScript and JavaScript breakpoints and stack frames. Unless <code>--strip</code> is passed, the functions of a <code>dev</code> build keep stack frames with the file, line, and column of the running statement, so an uncaught error, an unhandled rejection, and an abort on Linux and macOS print where they happened; see <a href="/docs/limitations#process-arguments-and-errors">Process arguments and errors</a>. Run with <code>SCRIPTC_CONVERSION_TRACE=1</code>, such an executable also prints every failed runtime type check with its position, including the ones the program catches; see <a href="/docs/limitations#runtime-type-checks">Runtime type checks</a>. A <code>dev</code> build keeps a line table for source breakpoints and stepping. Add <code>--debug=full</code> to include source variable names and native storage descriptions; see <a href="/docs/limitations#native-debugging">Native debugging</a> for the supported representations. macOS executable builds also produce an adjacent <code>.dSYM</code> bundle. <code>speed</code> is <code>-O3</code> plus optimizations that trade binary size and build time for run-time speed: it emits the remaining reference counting inline and, on x86-64, starts every runtime function on a cache-line boundary. Expect larger executables and longer cold builds than <code>release</code>; how much faster a program runs depends on how much of its time is spent in the runtime. Where a runtime pack has no speed runtime, <code>speed</code> links the release runtime and keeps inline reference counting. Selecting <code>speed</code> never changes what <code>release</code> builds produce, and the two never share cached artifacts. Library profiles accept <code>"optimization": "speed"</code> for <code>-O3</code> program compilation and inline reference counting. In executables large enough to be divided into partitions, <code>dev</code> compiles each partition on its own, and <code>release</code> and <code>speed</code> add a step that lets partitions import small functions from each other; see <a href="/docs/how-it-works#build-parallelism">Build parallelism</a>.</dd>
 
   <dt><code>--debug &lt;line-tables|full&gt;</code></dt>
   <dd>How much debug information a <code>dev</code> build carries. <code>line-tables</code> (the default) keeps source lines for breakpoints and stepping. <code>full</code> also describes local variables and their source types, for inspecting values in LLDB or GDB; it produces larger executables and takes longer to build. Ignored by other optimization levels.</dd>
@@ -191,7 +239,7 @@ Each command is one tool: `scriptc_build`, `scriptc_run`, `scriptc_coverage`, `s
   <dd>On Linux, when the program starts, move its code onto 2 MiB transparent huge pages, as Node's <code>--use-largepages=silent</code> does. A large program's code then takes a few instruction TLB entries instead of hundreds, and runs faster. The move applies only when the system grants huge pages to memory that asks for them (<code>/sys/kernel/mm/transparent_hugepage/enabled</code> is <code>always</code> or <code>madvise</code>), and only to the code between the first and the last 2 MiB boundary of the executable, so small programs keep their code as it is. Opt in only where the trade-offs are acceptable: the move takes about 3 ms per 10 MiB of code at every start, all of the moved code stays resident and is not shared with other processes running the same executable, and profilers that read symbols from the executable file report the moved code as anonymous memory. If a step of the move fails, the program runs with its code where it was. Valid only for executable builds; it has no effect on other platforms.</dd>
 
   <dt><code>--exceptions &lt;common|rare&gt;</code></dt>
-  <dd>On Linux, say how often the program throws. With the default, <code>common</code>, recursive functions and functions up to three calls above a <code>throw</code> report exceptions to their callers with a status check after each call, which costs a few nanoseconds per call and next to nothing when an exception passes. With <code>rare</code>, those functions also propagate exceptions by unwinding the native stack: their calls need no check, which makes programs such as type checkers, whose work is deep recursion that seldom throws, a few percent faster. An exception that crosses those functions then costs a native unwind, about 2 µs plus 0.1 to 0.7 µs per frame it crosses, so programs that throw in loops or use exceptions for control flow can become several times slower. Functions with a <code>throw</code> of their own keep the status check either way. It applies to executables and their LLVM and assembly output; object output and other platforms keep the status checks. A profile for <code>--profile-use</code> should be collected from a build with the same setting.</dd>
+  <dd>On Linux and macOS, say how often the program throws. With the default, <code>common</code>, Linux keeps recursive functions and functions up to three calls above a <code>throw</code> on a status check after each call, and macOS keeps the status check everywhere. With <code>rare</code>, those functions also propagate exceptions by unwinding the native stack: their calls need no check, which makes programs such as type checkers, whose work is deep recursion that seldom throws, faster. An exception that crosses those functions then costs a native unwind, about 2 µs plus 0.1 to 0.7 µs per frame it crosses on Linux x86-64 (and more via system <code>libunwind</code> on macOS), so programs that throw in loops or use exceptions for control flow can become several times slower. Functions with a <code>throw</code> of their own keep the status check either way. It applies to executables and their LLVM and assembly output; object output and other platforms keep the status checks. A profile for <code>--profile-use</code> should be collected from a build with the same setting.</dd>
 
   <dt><code>--target-cpu &lt;baseline|x86-64-v2|x86-64-v3|x86-64-v4|native&gt;</code></dt>
   <dd>On x86-64 targets, compile the program's code for an x86-64 microarchitecture level. The default, <code>baseline</code>, runs on any x86-64 CPU. A higher level lets LLVM use more instructions, and the executable then runs only on CPUs that support that level. <code>native</code> uses the highest level the build machine supports. Valid for executable, assembly, and object output on x86-64 targets. See <a href="#target-cpu">Target CPU</a>.</dd>
@@ -269,6 +317,18 @@ Each command is one tool: `scriptc_build`, `scriptc_run`, `scriptc_coverage`, `s
 ## Environment variables
 
 <dl>
+  <dt><code>SCRIPTC_DEV_NODE</code></dt>
+  <dd>The Node.js binary `scriptc dev` runs, as a path or <code>system</code> for the <code>node</code> on <code>PATH</code>. The release must be 24 or newer; a different version than the pinned one prints a notice.</dd>
+
+  <dt><code>SCRIPTC_NODE_MIRROR</code></dt>
+  <dd>An HTTPS base URL to download the pinned Node.js archive from instead of <code>nodejs.org</code>. The SHA-256 compiled into scriptc still decides whether the archive is used.</dd>
+
+  <dt><code>SCRIPTC_NODE_CACHE_DIR</code></dt>
+  <dd>The directory the pinned Node.js binaries are installed in. The default is <code>$XDG_CACHE_HOME/scriptc/node</code> when set, <code>$HOME/Library/Caches/scriptc/node</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\node</code> on Windows, and <code>$HOME/.cache/scriptc/node</code> elsewhere. When <code>SCRIPTC_CACHE_DIR</code> is set, the default is its <code>node</code> child directory. The directory must be owned by the current user and not writable by other users; scriptc refuses one that is not.</dd>
+
+  <dt><code>SCRIPTC_DEV_CACHE_DIR</code></dt>
+  <dd>The directory that holds the per-file transform cache of <code>scriptc dev</code>. The default is <code>$XDG_CACHE_HOME/scriptc/dev</code> when set, <code>$HOME/Library/Caches/scriptc/dev</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\dev</code> on Windows, and <code>$HOME/.cache/scriptc/dev</code> elsewhere. Each entry is keyed by the file's contents, so an edit misses only that file.</dd>
+
   <dt><code>SCRIPTC_CACHE_DIR</code></dt>
   <dd>Override the persistent build-cache root. By default it is <code>$XDG_CACHE_HOME/scriptc/build</code> when set, <code>$HOME/Library/Caches/scriptc/build</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\build</code> on Windows, and <code>$HOME/.cache/scriptc/build</code> elsewhere. Cached frontend results and LLVM artifacts, including the compiled partitions of large executables, are verified against their source, helper, target, and compilation settings. Native outputs also depend on the selected runtime pack and linker inputs. FFI objects, archives, and system libraries relink against their current dependencies. Sanitizer development builds additionally cache instrumented runtime objects and verify external compiler and header inputs. An existing POSIX override must already be private; otherwise caching is bypassed without changing the directory's permissions.</dd>
 
@@ -285,10 +345,10 @@ Each command is one tool: `scriptc_build`, `scriptc_run`, `scriptc_coverage`, `s
   <dd>The C compiler used for <code>--sanitize</code> builds. <code>zigcc</code> selects zig's <code>cc</code> subcommand.</dd>
 
   <dt><code>SCRIPTC_LINKER</code></dt>
-  <dd>The linker driver for executable builds, in place of the default (clang on macOS and glibc Linux, zig elsewhere). It receives only object files, archives, and system libraries, and locates the platform SDK and C runtime itself.</dd>
+  <dd>The linker driver for executable builds, in place of the default (clang on macOS and glibc Linux, zig elsewhere). It receives only object files, archives, and system libraries, and locates the platform SDK and C runtime itself. Without clang, a glibc Linux host links its own target with the host C compiler named by <code>CC</code>, <code>cc</code>, or <code>gcc</code>.</dd>
 
   <dt><code>SCRIPTC_TARGET</code></dt>
-  <dd>Target triple for cross-compilation, such as <code>aarch64-linux-gnu.2.36</code>, <code>x86_64-windows-gnu</code>, or <code>wasm32-wasi</code>. WASI builds default to a <code>.wasm</code> output name. See <a href="/docs/platforms">Platform Support</a>.</dd>
+  <dd>Target triple for cross-compilation, such as <code>aarch64-linux-gnu.2.36</code>, <code>x86_64-windows-gnu</code>, <code>wasm32-wasi</code>, or <code>wasm32-wasip2</code>. WASI builds default to a <code>.wasm</code> output name. See <a href="/docs/platforms">Platform Support</a>.</dd>
 
   <dt><code>SCRIPTC_RUNTIME_PACK</code></dt>
   <dd>A runtime pack directory to use instead of an installed <code>@scriptc/runtime-&lt;target&gt;</code> package.</dd>
@@ -466,6 +526,10 @@ For source breakpoints in Xcode or LLDB, build with <code>--optimization=dev</co
     <tr>
       <td><code>scriptc run</code> on <code>wasm32-wasi</code></td>
       <td>Node.js 24 or later on <code>PATH</code></td>
+    </tr>
+    <tr>
+      <td><code>scriptc run</code> on <code>wasm32-wasip2</code></td>
+      <td>wasmtime 50.0.0 or later on <code>PATH</code></td>
     </tr>
     <tr>
       <td><code>--static</code> on glibc Linux</td>

@@ -97,23 +97,25 @@ declare namespace NodeJS {
   }
   /* process.features: Node's flags, each with the value that holds for a
    * compiled binary (no inspector, not a debug build, no libuv, TLS and
-   * IPv6 present, no run-time TypeScript loading). A name Node does not
-   * define reads undefined through the index signature. */
+   * IPv6 present, no run-time TypeScript loading). The object is Node's:
+   * nine flags are writable data properties, the other four answer through
+   * getters, and a program may add keys of its own, whose values the index
+   * signature types. */
   interface ProcessFeatures {
-    readonly inspector: boolean;
-    readonly debug: boolean;
-    readonly uv: boolean;
-    readonly ipv6: boolean;
-    readonly tls_alpn: boolean;
-    readonly tls_sni: boolean;
-    readonly tls_ocsp: boolean;
-    readonly tls: boolean;
-    readonly openssl_is_boringssl: boolean;
+    inspector: boolean;
+    debug: boolean;
+    uv: boolean;
+    ipv6: boolean;
+    tls_alpn: boolean;
+    tls_sni: boolean;
+    tls_ocsp: boolean;
+    tls: boolean;
+    openssl_is_boringssl: boolean;
     readonly cached_builtins: boolean;
     readonly require_module: boolean;
     readonly quic: boolean;
     readonly typescript: "strip" | "transform" | false;
-    readonly [name: string]: boolean | "strip" | "transform" | undefined;
+    [name: string]: boolean | "strip" | "transform" | undefined;
   }
   interface ProcessRelease {
     name: string;
@@ -418,11 +420,16 @@ interface StdinStream {
   readonly readableLength: number;
   destroy(): void;
   setEncoding(encoding: "utf8"): void;
-  /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-   * Node applies); on a NON-TTY stdin the member does not exist in Node
-   * and the call throws Node's exact catchable TypeError. Node returns
-   * `this` for chaining; here the call is statement-position only. */
-  setRawMode(mode: boolean): void;
+  /* Termios raw mode on a TTY stdin: true and 'raw' apply libuv's
+   * UV_TTY_MODE_RAW, 'io' its UV_TTY_MODE_IO, and false restores the
+   * entry state; a string naming no mode throws ERR_INVALID_ARG_VALUE.
+   * On a NON-TTY stdin the member does not exist in Node and the call
+   * throws Node's exact catchable TypeError. Node returns `this` for
+   * chaining; here the call is statement-position only. */
+  setRawMode(mode: boolean | "raw" | "io"): void;
+  /* The mode the last call left: 'raw', 'io' or false, and undefined on a
+   * non-TTY stdin, where Node's own property is absent. */
+  readonly rawMode: "raw" | "io" | false;
   [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
 }
 
@@ -467,6 +474,10 @@ declare var process: {
   umask(mask?: number): number;
   /* chdir(2) — failures throw Node's fs-shaped catchable error. */
   chdir(directory: string): void;
+  /* Load a Node-API addon. The runtime answers the addon's napi_* calls
+   * itself; raw V8/NAN addons and --static builds are refused with Node's
+   * ERR_DLOPEN_FAILED. */
+  dlopen(module: object, filename: string, flags?: number): void;
   loadEnvFile(path?: string | URL | Uint8Array): void;
   /* The extra CLI arguments Node itself consumed (--expose-internals,
    * ...): a compiled binary consumed none, so this is always []. */
@@ -539,6 +550,14 @@ declare var process: {
    * (Node's diagnostics dump names its own addresses and is not
    * reproduced; the signal and the flush are). */
   abort(): never;
+  /* Replace the process image with `file` through execve(2), which keeps the
+   * three standard streams: the call never returns, and a failed one reports
+   * and aborts. Absent on Windows, like Node's member. */
+  execve?(
+    file: string,
+    args?: readonly string[],
+    env?: { [name: string]: string | undefined },
+  ): never;
   /* signal admits null (Node treats it as the SIGTERM default) — real
    * callers forward a `string | null` result field. */
   kill(pid: number, signal?: string | number | null): true;
@@ -593,80 +612,7 @@ declare var process: {
    * values, ending at EOF). setEncoding("utf8") makes later 'data' chunks
    * strings, split multibyte sequences included. off()/removeListener()
    * remove a listener by function identity, as Node does. */
-  stdin: {
-    readonly isTTY: boolean;
-    /* The descriptor the stream is built over (Node reports 0 here and
-     * 1/2 on stdout/stderr, whatever the underlying file is). */
-    readonly fd: 0;
-    /* True while a TTY stdin runs in raw mode; Node's own property is
-     * undefined on a non-TTY stdin (the `x || false` idiom). */
-    readonly isRaw: boolean;
-    on(event: "data", listener: (chunk: Uint8Array) => void): void;
-    /* After setEncoding("utf8"), 'data' delivers strings. */
-    on(event: "data", listener: (chunk: string) => void): void;
-    on(event: "end", listener: () => void): void;
-    on(event: "error", listener: (err: Error) => void): void;
-    /* Paused mode, as in Node: input stays buffered for read(), and the
-     * listener runs when input arrives while a read wanted more, and once
-     * at EOF. A 'readable' listener keeps the loop alive until EOF. */
-    on(event: "readable", listener: () => void): void;
-    /* readline.emitKeypressEvents(process.stdin)'s keys */
-    on(
-      event: "keypress",
-      listener: (str: string | undefined, key: import("readline").Key) => void,
-    ): void;
-    once(event: "data", listener: (chunk: Uint8Array) => void): void;
-    once(event: "data", listener: (chunk: string) => void): void;
-    once(event: "end", listener: () => void): void;
-    once(event: "error", listener: (err: Error) => void): void;
-    once(event: "readable", listener: () => void): void;
-    once(
-      event: "keypress",
-      listener: (str: string | undefined, key: import("readline").Key) => void,
-    ): void;
-    off(event: "data", listener: (chunk: Uint8Array) => void): void;
-    off(event: "data", listener: (chunk: string) => void): void;
-    off(event: "end", listener: () => void): void;
-    off(event: "error", listener: (err: Error) => void): void;
-    off(event: "readable", listener: () => void): void;
-    removeListener(event: "data", listener: (chunk: Uint8Array) => void): void;
-    removeListener(event: "data", listener: (chunk: string) => void): void;
-    removeListener(event: "end", listener: () => void): void;
-    removeListener(event: "error", listener: (err: Error) => void): void;
-    removeListener(event: "readable", listener: () => void): void;
-    /* The readable half of the stream. pause()/resume() set Node's flowing
-     * flag (input buffers instead of reaching 'data' listeners while
-     * paused, and flows again on resume); Node answers `this` and this
-     * call is statement-position only. read([size]) takes held input with
-     * Node's size coercion: a fractional size truncates, NaN (or no size)
-     * reads everything held, a size of zero or less reads nothing, and a
-     * size above 1 GiB throws Node's ERR_OUT_OF_RANGE. Null answers
-     * "nothing yet", and the answer is a Buffer, both exactly Node's.
-     * readableLength is what waits.
-     * isPaused() answers Node's paused mode: true after pause() or once a
-     * 'readable' listener is attached, and resume() with such a listener
-     * (or 'end') does not clear it. */
-    pause(): void;
-    resume(): void;
-    isPaused(): boolean;
-    /* Node's handle refcount: unref() lets the process exit with a
-     * consumer still registered, and ref() (the default) makes a consumer
-     * keep it alive again. Data still arrives while other work holds the
-     * loop, as in Node. Node returns `this` for chaining; this call is
-     * statement-position only. */
-    ref(): void;
-    unref(): void;
-    read(size?: number): Buffer | null;
-    readonly readableLength: number;
-    destroy(): void;
-    setEncoding(encoding: "utf8"): void;
-    /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-     * Node applies); on a NON-TTY stdin the member does not exist in Node
-     * and the call throws Node's exact catchable TypeError. Node returns
-     * `this` for chaining; here the call is statement-position only. */
-    setRawMode(mode: boolean): void;
-    [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
-  };
+  stdin: StdinStream;
   /* Process events, the CLI slice: the named POSIX signals (watching a
    * signal replaces its default disposition; removing the last listener
    * restores it; signal listeners never keep the loop alive — all Node's
@@ -722,6 +668,11 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  on(event: "worker", listener: (worker: any) => void): void;
+  once(event: "worker", listener: (worker: any) => void): void;
+  off(event: "worker", listener: (worker: any) => void): void;
+  removeListener(event: "worker", listener: (worker: any) => void): void;
+  on(event: "workerMessage", listener: (value: any, source: number) => void): void;
   /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
    * error channel: the monitor listener observes a thrown error before the
    * default report, the handler listener replaces it, and origin names the
@@ -746,6 +697,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  once(event: "workerMessage", listener: (value: any, source: number) => void): void;
   once(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -767,6 +719,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  off(event: "workerMessage", listener: (value: any, source: number) => void): void;
   off(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -792,6 +745,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  removeListener(event: "workerMessage", listener: (value: any, source: number) => void): void;
   removeListener(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -1186,6 +1140,22 @@ interface CryptoKeyPair {
   privateKey: CryptoKey;
   publicKey: CryptoKey;
 }
+/* What ML-KEM's encapsulateBits and encapsulateKey answer: the shared
+ * secret as bytes or as the key the *Key form imports, with the ciphertext. */
+interface EncapsulatedBits {
+  sharedKey: ArrayBuffer;
+  ciphertext: ArrayBuffer;
+}
+interface EncapsulatedKey {
+  sharedKey: CryptoKey;
+  ciphertext: ArrayBuffer;
+}
+/* ML-KEM's parameters: the security level. Node accepts a `context` member
+ * and never reads it, so it is declared for source compatibility only. */
+interface MlKemParams {
+  name: "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024";
+  context?: BufferSource;
+}
 /* HMAC and AES keys generate, import and export as 'raw' and 'jwk'
  * (PBKDF2 and HKDF keys import as 'raw'); ECDSA, ECDH, X25519 and RSA keys
  * generate, import and export as 'spki', 'pkcs8' and 'jwk', ECDSA and
@@ -1309,26 +1279,26 @@ interface SubtleCrypto {
     wrapAlgorithm: AlgorithmIdentifier | AesGcmParams | AesCbcParams | AesCtrParams | RsaOaepParams,
   ): Promise<ArrayBuffer>;
   encapsulateBits(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     encapsulationKey: CryptoKey,
-  ): Promise<{ sharedKey: ArrayBuffer; ciphertext: ArrayBuffer }>;
+  ): Promise<EncapsulatedBits>;
   encapsulateKey(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     encapsulationKey: CryptoKey,
-    keyAlgorithm: AlgorithmIdentifier,
+    keyAlgorithm: AlgorithmIdentifier | HmacImportParams | AesDerivedKeyParams | KmacImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
-  ): Promise<{ sharedKey: CryptoKey; ciphertext: ArrayBuffer }>;
+  ): Promise<EncapsulatedKey>;
   decapsulateBits(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     decapsulationKey: CryptoKey,
     ciphertext: BufferSource,
   ): Promise<ArrayBuffer>;
   decapsulateKey(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     decapsulationKey: CryptoKey,
     ciphertext: BufferSource,
-    keyAlgorithm: AlgorithmIdentifier,
+    keyAlgorithm: AlgorithmIdentifier | HmacImportParams | AesDerivedKeyParams | KmacImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKey>;
@@ -2092,6 +2062,12 @@ declare module "node:perf_hooks" {
       deliveryType?: string,
     ): PerformanceResourceTiming;
     setResourceTimingBufferSize(maxSize: number): void;
+    addEventListener(
+      type: string,
+      listener: ((event: Event) => void) | { handleEvent(event: Event): void } | null,
+      options?: AddEventListenerOptions | boolean,
+    ): void;
+    onresourcetimingbufferfull: ((event: Event) => void) | null;
     /* performance.toJSON(): nodeTiming, timeOrigin and the event-loop
      * utilization, in that key order. */
     toJSON(): any;
@@ -2196,6 +2172,8 @@ declare module "node:perf_hooks" {
   export interface IntervalHistogram extends Histogram {
     enable(): boolean;
     disable(): boolean;
+    /* Disables the histogram when the scope of a `using` declaration ends. */
+    [Symbol.dispose](): void;
   }
   export function monitorEventLoopDelay(options?: EventLoopMonitorOptions): IntervalHistogram;
   /* createHistogram's options and the RecordableHistogram its histograms

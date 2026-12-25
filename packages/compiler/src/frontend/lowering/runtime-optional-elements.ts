@@ -377,6 +377,7 @@ export class ArrayElementStates {
     if (ts.isArrayLiteralExpression(node)) return this.record(node);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) return this.scanCall(node);
     if (ts.isForOfStatement(node)) return this.scanForOf(node);
+    if (ts.isForInStatement(node)) return this.scanForIn(node);
     if (ts.isArrayBindingPattern(node)) return this.scanRestPattern(node);
     return false;
   }
@@ -933,6 +934,7 @@ export class ArrayElementStates {
     const callee = withoutParenthesesTypeWrappers(node.expression);
     if (!ts.isPropertyAccessExpression(callee)) return changed;
     if (this.scanReflectiveWrite(callee, args)) changed = true;
+    if (this.scanGroupBy(callee, args)) changed = true;
     // In-place stores into the receiver.
     let stored: readonly ts.Expression[];
     switch (callee.name.text) {
@@ -1010,6 +1012,27 @@ export class ArrayElementStates {
     return changed;
   }
 
+  /** `Object.groupBy`/`Map.groupBy` walk their source with the array
+   * iterator and store every visited element in its group, so a source that
+   * can hand the iterator a hole or a stored undefined groups a present
+   * undefined under the source's own element key: the group arrays hold it
+   * whatever their element type admits. Non-array sources reject an
+   * undefined value, and a generic source has no key to record. */
+  private scanGroupBy(
+    callee: ts.PropertyAccessExpression,
+    args: readonly ts.Expression[],
+  ): boolean {
+    if (callee.name.text !== "groupBy" || args.length !== 2) return false;
+    const owner = withoutParenthesesTypeWrappers(callee.expression);
+    if (!this.host.isGlobal(owner, "Object") && !this.host.isGlobal(owner, "Map")) return false;
+    if (args.some((arg) => ts.isSpreadElement(arg))) return false;
+    const source = args[0]!;
+    if (!this.mayYieldUndefined(source)) return false;
+    const keys = this.host.arrayKeys(source);
+    if (keys === null || keys.length === 0) return false;
+    return this.addUndefined(keys);
+  }
+
   /** A for-of loop over `node`'s iterable can bind `undefined`: a hole
    * or a stored undefined in the array it walks. When it cannot, every
    * element the loop reads is a present value. */
@@ -1050,10 +1073,17 @@ export class ArrayElementStates {
   }
 
   private scanForOf(node: ts.ForOfStatement): boolean {
-    if (!this.loopMayYieldUndefined(node)) return false;
+    const yieldsUndefined = this.loopMayYieldUndefined(node);
+    // The loop head's own store into an array element writes the yielded
+    // value there, and an index that is not the array's length can leave
+    // holes before it — whether or not the source itself yields undefined.
+    // A later iteration (or callback) over that array must read the holes
+    // and the stored undefined the way Node does, so the write records the
+    // same facts as `arr[i] = value`.
+    let changed = this.scanHeadStore(node.initializer, yieldsUndefined);
+    if (!yieldsUndefined) return changed;
     const known = this.loopHolesKnown(node);
     const initializer = node.initializer;
-    let changed = false;
     const mark = (name: ts.Node): void => {
       if (ts.isIdentifier(name)) {
         if (this.host.markIterationBinding(name, known)) changed = true;
@@ -1065,6 +1095,76 @@ export class ArrayElementStates {
       for (const declaration of initializer.declarations.nodes) mark(declaration.name);
     } else mark(initializer);
     return changed;
+  }
+
+  /** `for (arr[i] in obj)`: the head stores the enumeration key (a string,
+   * never undefined) into the element target — the same store facts as an
+   * element write, without the undefined arm. */
+  private scanForIn(node: ts.ForInStatement): boolean {
+    return this.scanHeadStore(node.initializer, false);
+  }
+
+  /** Records a loop head's store into an array element target: holes for a
+   * non-append index, and, when the loop can yield undefined, the undefined
+   * value the element now holds. A destructuring head (`for ([arr[0]] of
+   * xs)`, `for ({ x: arr[0] } of xs)`) stores through the same element
+   * write, so its targets are walked too. */
+  private scanHeadStore(
+    initializer: ts.ForOfStatement["initializer"] | ts.ForInStatement["initializer"],
+    storesUndefined: boolean,
+  ): boolean {
+    if (ts.isVariableDeclarationList(initializer)) return false;
+    return this.scanHeadTarget(initializer as ts.Expression, storesUndefined);
+  }
+
+  private scanHeadTarget(node: ts.Expression, storesUndefined: boolean): boolean {
+    const target = withoutParenthesesTypeWrappers(node);
+    if (ts.isElementAccessExpression(target)) {
+      const keys = this.host.arrayKeys(target.expression);
+      if (keys !== null && keys.length === 0) {
+        // Through a dynamic value, as an element write does: the viewed
+        // native array can take a hole and a value its element type lacks.
+        if (namesProperty(target)) return false;
+        let changed = false;
+        if (!isAppendIndex(target) && this.addViewHoles(target.expression)) changed = true;
+        if (this.addViewValues(target.expression)) changed = true;
+        return changed;
+      }
+      let changed = false;
+      if (storesUndefined && this.addUndefinedTo(target.expression)) changed = true;
+      if (!isAppendIndex(target) && this.addHolesTo(target.expression)) changed = true;
+      return changed;
+    }
+    // An assignment pattern's positions: `[a, , b]`, `{ x: y }`, a rest, a
+    // default (`a = v`, the same node shape as an assignment).
+    if (ts.isArrayLiteralExpression(target)) {
+      let changed = false;
+      for (const element of target.elements.nodes) {
+        if (ts.isOmittedExpression(element)) continue;
+        if (
+          this.scanHeadTarget(
+            ts.isSpreadElement(element) ? element.expression : element,
+            storesUndefined,
+          )
+        )
+          changed = true;
+      }
+      return changed;
+    }
+    if (ts.isObjectLiteralExpression(target)) {
+      let changed = false;
+      for (const prop of target.properties.nodes) {
+        if (ts.isSpreadAssignment(prop)) {
+          if (this.scanHeadTarget(prop.expression, storesUndefined)) changed = true;
+        } else if (ts.isPropertyAssignment(prop)) {
+          if (this.scanHeadTarget(prop.initializer, storesUndefined)) changed = true;
+        }
+      }
+      return changed;
+    }
+    if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+      return this.scanHeadTarget(target.left, storesUndefined);
+    return false;
   }
 }
 

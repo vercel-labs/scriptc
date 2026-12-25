@@ -1,5 +1,6 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
+import { lowerEventEmitterAsyncResourceMethodCall } from "./builtins/async-context.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
@@ -76,6 +77,7 @@ import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
+import { fsDirCalleeOf, type FsDirMember } from "../fs-dir-import.js";
 import {
   islandArgument,
   lowerIslandSuperCall,
@@ -98,6 +100,7 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
+import { lowerNativeProxyRevocable } from "./expressions/native-proxy.js";
 import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import {
   isZlibStreamMember,
@@ -163,7 +166,7 @@ import {
   RUNTIME_EMITTER_CLASS,
 } from "../../ir/ir.js";
 import { lowerProtocolMethodCall } from "./class-protocol-dispatch.js";
-import { MUTABLE_BUFFER_MEMBERS } from "./buffers.js";
+import { MUTABLE_BUFFER_MEMBERS, transferArgMayCarryBuffer } from "./buffers.js";
 import { isJsSourceFile, isNodeEsmFile, locOf, requireSpecOf } from "../program.js";
 import { isPackageShimFile, isShimIntrinsicName } from "../package-shims.js";
 import { lowerJsonRequireCall } from "./json-require.js";
@@ -327,7 +330,7 @@ import { narrowClassUnion, structuralReadType } from "./class-unions.js";
 import {
   httpClientFnBindingOf,
   httpClientFnRefOf,
-  lowerCompatReqStreamOptionalCall,
+  lowerCompatStreamOptionalCall,
   lowerHttpClientFnCall,
   lowerHttpClientFnRefCall,
   lowerNetConnectCall,
@@ -351,6 +354,7 @@ import {
 } from "./lower-classes.js";
 import { checkRefusedMemberUse } from "./class-member-refusals.js";
 import { classCallbackCall, isClassCallback } from "./class-callbacks.js";
+import { lowerObservedInstalledMemberCall } from "./prototype-augmentation.js";
 import { checkedClassAssertion } from "./class-assertions.js";
 import { lowerInstanceConstructorStaticCall } from "./class-instance-constructor.js";
 import {
@@ -428,6 +432,8 @@ import {
   checkedRestCallArgs,
   lowerSpreadArgsCall,
   completeArgs,
+  completeCallArgs,
+  withTrailingEffects,
   spreadCompletedArgTypes,
   omittedArgFor,
 } from "./call-arguments.js";
@@ -449,7 +455,11 @@ import {
   genericCallInstance,
 } from "./generic-functions.js";
 
-import { codeGenerationCalleeOf, lowerCodeGenerationCall } from "./code-generation.js";
+import {
+  codeGenerationCalleeOf,
+  lowerCodeGenerationCall,
+  lowerReturnThisProbeCall,
+} from "./code-generation.js";
 import { lowerRecordInheritedCall } from "./record-inherited.js";
 import { builtinConstructorNames, builtinConstructorText } from "./held-constructors.js";
 import { fenceDatePrototypeWriteCall } from "./expressions/property-access.js";
@@ -1027,6 +1037,13 @@ function callableHybridClosure(lowerer: Lowerer, value: IrExpr): IrExpr | null {
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
+  // `Function("return this")()`: the receiver-free immediate call of the
+  // global-object probe answers the global object (code-generation.ts). A
+  // probe whose result escapes keeps Node's EvalError below.
+  {
+    const probe = lowerReturnThisProbeCall(lowerer, expr);
+    if (probe !== null) return probe;
+  }
   // node:cluster's own event registration (`cluster.on('exit', ...)`) is a
   // method of the exports object, not one of the module's named exports, so
   // it is claimed before the checked-dynamic member path can read the
@@ -1163,6 +1180,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     if (object) return object;
   }
 
+  // Proxy.revocable(target, handler): the same argument lowering as
+  // `new Proxy`, answered as a checked-dynamic { proxy, revoke } object.
+  if (
+    ts.isPropertyAccessExpression(expr.expression) &&
+    expr.expression.name.text === "revocable" &&
+    ts.isIdentifier(expr.expression.expression) &&
+    expr.expression.expression.text === "Proxy" &&
+    lowerer.isStdlibGlobal(expr.expression.expression, "Proxy")
+  ) {
+    return lowerNativeProxyRevocable(lowerer, expr);
+  }
+
   // `EventEmitter.call(this)` in a constructor function: the untyped
   // EventEmitter constructor initializes the receiver.
   const builtinClassCall = lowerBuiltinClassCall(lowerer, expr);
@@ -1198,6 +1227,12 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   {
     const codeGeneration = codeGenerationCalleeOf(lowerer, expr.expression);
     if (codeGeneration !== null) return lowerCodeGenerationCall(lowerer, expr, codeGeneration);
+  }
+  // @scriptc/fs-dir: descriptor-relative filesystem calls the compiler owns
+  // (fs-dir-import.ts). The module is internal; its Node.js body never runs.
+  {
+    const dir = fsDirCalleeOf(lowerer.program, expr.expression);
+    if (dir !== null) return lowerFsDirCall(lowerer, expr, dir, loc);
   }
   // @scriptc/node call/callSync: a call into the Node island helper
   // (lower-node-island.ts).
@@ -1383,8 +1418,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   if (helperReturn) return helperReturn;
   const processOptional = lowerer.lowerProcessOptionalMethodCall(expr);
   if (processOptional) return processOptional;
-  const reqStreamOptional = lowerCompatReqStreamOptionalCall(lowerer, expr);
-  if (reqStreamOptional) return reqStreamOptional;
+  const compatStreamOptional = lowerCompatStreamOptionalCall(lowerer, expr);
+  if (compatStreamOptional) return compatStreamOptional;
   // `t.unref?.()` on a Timeout handle — same story: the method always
   // exists, so the optional call is the call.
   if (expr.questionDotToken && ts.isPropertyAccessExpression(expr.expression)) {
@@ -2302,7 +2337,6 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         const calleeDecl = calleeSymbol?.valueDeclaration;
         if (calleeDecl && ts.isFunctionDeclaration(calleeDecl))
           refuseWrittenParamCopy(lowerer, expr, calleeDecl, sig);
-        const args = lowerer.completeArgs(expr.arguments.nodes, sig.params, loc, expr);
         const declaration = calleeDecl;
         // A bare call supplies undefined as this, even inside a callback
         // currently carrying a receiver. The value-call ABI saves and
@@ -2312,6 +2346,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           ts.isFunctionDeclaration(declaration) &&
           declaration.parameters.nodes.some(isThisParameter)
         ) {
+          const args = lowerer.completeArgs(expr.arguments.nodes, sig.params, loc, expr);
           const callee = lowerer.lowerExpr(expr.expression);
           return reconcileOverloadReturn(lowerer, expr, {
             kind: "callValue",
@@ -2321,13 +2356,26 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
             loc,
           });
         }
-        return reconcileOverloadReturn(lowerer, expr, {
-          kind: "call",
-          callee: sig.name,
-          args,
-          type: sig.returnType,
+        // The direct call names its callee statically, so surplus effects a
+        // parameterless callee has no argument slot for run between the
+        // (empty) argument list and the invocation.
+        const { args, trailing } = completeCallArgs(
+          lowerer,
+          expr.arguments.nodes,
+          sig.params,
           loc,
-        });
+          expr,
+        );
+        return withTrailingEffects(
+          reconcileOverloadReturn(lowerer, expr, {
+            kind: "call",
+            callee: sig.name,
+            args,
+            type: sig.returnType,
+            loc,
+          }),
+          trailing,
+        );
       }
       // An ambient `declare function` nothing defines: Node evaluates
       // the callee first and throws ReferenceError before any argument
@@ -2546,6 +2594,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           loc,
         };
       }
+    }
+  }
+  {
+    const wrapped = withoutParenthesesTypeWrappers(expr.expression);
+    if (
+      wrapped !== expr.expression &&
+      ts.isPropertyAccessExpression(wrapped) &&
+      !wrapped.questionDotToken &&
+      lowerer.stdlibGlobalMember(wrapped, "process") === "execve"
+    ) {
+      const viaProcess = lowerer.lowerProcessMethodCall(expr, wrapped);
+      if (viaProcess) return viaProcess;
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
@@ -4704,6 +4764,31 @@ function lowerObjectOwnCall(
     stmts.push({ kind: "varDecl", localId: local.id, init: receiver, loc });
     receiverRef = varRef(local.id, receiver.type, loc);
   }
+  /* The member must exist to be called: a null-prototype dictionary has no
+   * Object.prototype method, and an own non-callable member is no function
+   * (Node's TypeError names the access, before the key is read). */
+  if (methodAccess !== null && receiverRef.type.kind === "dyn") {
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "dyn.requireOwnMethod",
+        args: [
+          receiverRef,
+          { kind: "strLit", value: method, type: STRING, loc },
+          {
+            kind: "strLit",
+            value: ts.getTextOfNode(methodAccess).replace(/\s+/g, ""),
+            type: STRING,
+            loc,
+          },
+        ],
+        type: VOID,
+        loc,
+      },
+      loc,
+    });
+  }
   // A typed handle in a program that adds properties to handles answers
   // from its own property table (scr_dyn_handle_props.c).
   const handleBox = boxedHandleReceiver(lowerer, receiverRef);
@@ -5863,6 +5948,267 @@ function lowerOptionalMemberCall(
   };
 }
 
+/** The member names whose stored function values can read their call
+ * receiver, found in one pass over the program: an object-literal method, a
+ * non-arrow function spelling `this`, a function reference, and the same
+ * values assigned to `value.name = ...` (or `value["name"] = ...`) after the
+ * object is built. Such a value called as `value.name()` sees `value` as
+ * `this` in JavaScript, which the static field call (no receiver) cannot
+ * pass, so a call through a field of that name keeps the checked union
+ * dispatch. One pass, cached per lowering pass: the answer is a function of
+ * the whole program, not of one union or call site. */
+function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string> {
+  const cached = lowerer.memberReceiverReads;
+  if (cached !== null) return cached;
+  const members = new Set<string>();
+  let open = false;
+  const nameOf = (node: ts.Node | undefined): string | null => {
+    if (node === undefined) return null;
+    // A computed property name counts when it spells a literal: `{ ["run"]:
+    // function () { … } }` declares the member `run`, exactly as an
+    // uncomputed name does. Any other expression names no member here.
+    if (ts.isComputedPropertyName(node))
+      return ts.isStringLiteralLike(node.expression) || ts.isNumericLiteral(node.expression)
+        ? node.expression.text
+        : null;
+    return ts.isIdentifier(node) || ts.isStringLiteralLike(node) ? node.text : null;
+  };
+  const spellsThis = (expression: ts.Expression): boolean => {
+    let found = false;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      // A nested plain function has its own receiver; an arrow keeps the
+      // enclosing one, so only the plain functions stop the walk.
+      if (
+        ts.isFunctionExpression(node) ||
+        ts.isFunctionDeclaration(node) ||
+        ts.isMethodDeclaration(node)
+      )
+        return;
+      if (node.kind === ts.SyntaxKind.ThisKeyword) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(expression, visit);
+    return found;
+  };
+  const readsReceiver = (value: ts.Expression): boolean => {
+    if (ts.isArrowFunction(value)) return false;
+    if (ts.isFunctionExpression(value)) return spellsThis(value);
+    // A reference to a function, or any value the scan cannot name.
+    return true;
+  };
+  /** The member names an element-access key can spell, or null when the
+   * checker cannot name it. A literal spells itself; a constant binding
+   * (`const key = "run"`, also through an alias) carries the literal in its
+   * TYPE, not its syntax; a union of literals names each one. */
+  const constantKeyNames = (expression: ts.Expression): readonly string[] | null => {
+    let node = expression;
+    while (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isTypeAssertion(node) ||
+      ts.isNonNullExpression(node)
+    )
+      node = node.expression;
+    if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return [node.text];
+    const type = lowerer.checker.getTypeAtLocation(node);
+    if (type === undefined) return null;
+    const parts = type.isUnionType() ? ts.constituentTypes(type) : [type];
+    const names: string[] = [];
+    for (const part of parts) {
+      if (part.isStringLiteralType()) names.push(part.value);
+      else if (part.isNumberLiteralType()) names.push(String(part.value));
+      else return null;
+    }
+    return names.length > 0 ? names : null;
+  };
+  /** The names a computed member key declares, by the property node the
+   * checker's object type lists. A constant key spelled by an identifier
+   * (`const key = "run"; { [key]: … }`) has no literal in its expression,
+   * but its property's symbol still carries the name. */
+  const declaredComputedNames = (
+    literal: ts.ObjectLiteralExpression,
+  ): ReadonlyMap<ts.Node, string> => {
+    const names = new Map<ts.Node, string>();
+    const type = lowerer.checker.getTypeAtLocation(literal);
+    if (type === undefined) return names;
+    for (const symbol of lowerer.checker.getPropertiesOfType(type)) {
+      const name = ts.symbolName(symbol);
+      for (const declaration of symbol.declarations ?? []) names.set(declaration, name);
+    }
+    return names;
+  };
+  for (const sf of lowerer.program.getSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (ts.isObjectLiteralExpression(node)) {
+        // Only an object with a computed key the syntax cannot read needs
+        // the checker's property names.
+        const unresolved = node.properties.nodes.some(
+          (property) =>
+            ts.isComputedPropertyName((property as { name?: ts.Node }).name) &&
+            nameOf((property as { name?: ts.Node }).name) === null,
+        );
+        const declared = unresolved ? declaredComputedNames(node) : null;
+        for (const property of node.properties.nodes) {
+          const name =
+            nameOf((property as { name?: ts.Node }).name) ?? declared?.get(property) ?? null;
+          if (name === null) {
+            // A computed member the checker cannot name could be any
+            // member of the object at run time.
+            if (ts.isComputedPropertyName((property as { name?: ts.Node }).name)) open = true;
+            continue;
+          }
+          if (ts.isPropertyAssignment(property)) {
+            if (readsReceiver(property.initializer)) members.add(name);
+          } else if (ts.isSpreadAssignment(property)) {
+            // A spread can carry the member from anywhere.
+            continue;
+          } else {
+            // A method, an accessor, a shorthand or an unknown member form.
+            members.add(name);
+          }
+        }
+        return undefined;
+      }
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        const left = node.left;
+        if (ts.isPropertyAccessExpression(left)) {
+          if (readsReceiver(node.right)) members.add(left.name.text);
+        } else if (ts.isElementAccessExpression(left)) {
+          const names = constantKeyNames(left.argumentExpression);
+          if (names === null) open = true;
+          else if (readsReceiver(node.right)) for (const name of names) members.add(name);
+        }
+      }
+      return undefined;
+    });
+  }
+  lowerer.memberReceiverReads = members;
+  lowerer.memberReceiverReadsOpen = open;
+  return members;
+}
+
+/** A call through a FUNCTION-VALUED FIELD that every arm of a union of
+ * records declares (`options.generation ? options.generation() : -1`, where
+ * both option shapes carry `generation?: () => number`). The member is no
+ * arm's method: JavaScript reads the property and calls the value, which is
+ * the static call a record receiver gets. Lowered as one shared-typed
+ * member read (unionDisc) narrowed to the call's function type, instead of
+ * boxing the receiver into the checked-dynamic tier the union METHOD
+ * dispatch uses. Null where the member could be a method (a class arm), the
+ * arms disagree on its field type, or the call site's narrowed type is not
+ * a single function. */
+function lowerUnionRecordFieldCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  value: IrExpr & { type: IrType & { kind: "union" } },
+): IrExpr | null {
+  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
+  const def = lowerer.unions.get(value.type.unionId);
+  const name = access.name.text;
+  if (!def || def.arms.length < 2) return null;
+  let fieldType: IrType | null = null;
+  for (const arm of def.arms) {
+    if (arm.kind !== "record") return null;
+    const shape = lowerer.shapes.get(arm.shapeId);
+    // An accessor slot is no property of the value's layout: keep the
+    // checked dispatch for it.
+    if (shape === undefined || shapeHasAccessorSlots(shape)) return null;
+    const field = shape.fields.find((f) => f.name === name);
+    if (field === undefined) return null;
+    if (fieldType === null) fieldType = field.type;
+    else if (!typeEquals(fieldType, field.type)) return null;
+  }
+  // Every arm must DECLARE the member as a property: a method (a class
+  // member, an interface method) keeps the checked union dispatch.
+  const declared = lowerer.typeOf(access.expression);
+  const parts = declared.isUnionType() ? ts.constituentTypes(declared) : [declared];
+  for (const arm of def.arms) {
+    const key = typeKey(arm);
+    const part = parts.find((p) => {
+      const mapped = lowerer.mapTypeOf(p);
+      return mapped !== null && typeKey(mapped) === key;
+    });
+    if (part === undefined) return null;
+    const prop = lowerer.checker.getPropertyOfType(part, name);
+    const decl = prop?.valueDeclaration ?? prop?.declarations?.[0];
+    if (prop === undefined || decl === undefined) return null;
+    if (
+      decl.kind === ts.SyntaxKind.MethodDeclaration ||
+      decl.kind === ts.SyntaxKind.MethodSignature
+    )
+      return null;
+    const signatures = lowerer.checker.getCallSignatures(
+      lowerer.checker.getNonNullableType(lowerer.checker.getTypeOfSymbol(prop)),
+    );
+    if (signatures.length === 0) return null;
+    // A call signature that declares a `this` parameter receives its
+    // receiver from the call expression. JavaScript binds the record:
+    // `value.run()` calls `run` with `this === value`. The static call
+    // below reads the function value and calls it with no receiver, so a
+    // function that reads `this` would see undefined — the checked union
+    // dispatch boxes the record and passes it. Keep that dispatch.
+    if (signatures.some((signature) => signature.getThisParameter() !== undefined)) return null;
+  }
+  if (fieldType === null) return null;
+  // The signature says nothing about a `this` parameter, but a value the
+  // program stores in a member of this name may still read its receiver — a
+  // method, a non-arrow function spelling `this`, a reference, including one
+  // assigned after the object was built. Then `value.name()` runs with
+  // `value` as `this`, which the static call cannot pass.
+  const receiverReading = membersWithReceiverReadingValues(lowerer);
+  // A computed member the checker could not name can carry any member at
+  // run time, so no field call may take the static path.
+  if (lowerer.memberReceiverReadsOpen || receiverReading.has(name)) return null;
+  // The checker's type of the read at this site (a truthiness guard
+  // narrows `F | undefined` to `F`); anything but one function keeps the
+  // existing union dispatch.
+  const callable = lowerer.mapTypeOf(lowerer.typeOf(access));
+  if (callable === null || callable.kind !== "func") return null;
+  const loc = locOf(call);
+  const source = lowerer.declareHiddenLocal("%unionReceiver", value.type);
+  const receiver: IrExpr = { kind: "varRef", localId: source.id, type: value.type, loc };
+  const disc: IrExpr = {
+    kind: "unionDisc",
+    unionId: value.type.unionId,
+    field: name,
+    value: receiver,
+    type: fieldType,
+    loc,
+  };
+  let callee: IrExpr = disc;
+  if (!typeEquals(fieldType, callable)) {
+    if (fieldType.kind !== "union") return null;
+    const tag = lowerer.armTag(fieldType.unionId, callable);
+    if (tag < 0) return null;
+    callee = {
+      kind: "unionNarrow",
+      unionId: fieldType.unionId,
+      tag,
+      value: disc,
+      type: callable,
+      loc,
+    };
+  }
+  const called = lowerCallThroughValue(lowerer, call, callee, loc);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: source.id, init: value, loc }],
+    result: called,
+    type: called.type,
+    loc,
+  };
+}
+
 function lowerUnionReceiverMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -5874,6 +6220,17 @@ function lowerUnionReceiverMethodCall(
   if (value?.type.kind !== "union") return null;
   const union = lowerer.unions.get(value.type.unionId);
   if (!union || !lowerer.dynConvertible(value.type)) return null;
+  // A function-valued FIELD every arm declares is no method: read it and
+  // call the value statically, as a record receiver does.
+  {
+    const fieldCall = lowerUnionRecordFieldCall(
+      lowerer,
+      call,
+      access,
+      value as IrExpr & { type: IrType & { kind: "union" } },
+    );
+    if (fieldCall !== null) return fieldCall;
+  }
   // The primitive arms whose own prototype declares this member. Those need
   // the static lowering under a runtime tag test; everything else can ride
   // the dynamic call.
@@ -6979,10 +7336,23 @@ function lowerDynReceiverMethodCall(
   };
 }
 
+/** A literal argument (a string, number, bigint, regular expression,
+ * boolean or null literal, or a template without substitutions): its
+ * evaluation runs no program code and cannot throw. */
+function isLiteralArgument(node: ts.Expression): boolean {
+  return (
+    ts.isLiteralExpression(node) ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
 /** `value.name(...args)` on a dyn receiver that may be a string or an
  * object: a string runs the String.prototype lowering, any other value
  * calls its member. The member is read before the arguments are
- * evaluated, and the arguments are evaluated once for either branch. */
+ * evaluated (only by that branch when the arguments are all literals),
+ * and the arguments are evaluated once for either branch. */
 function lowerStringOrMemberCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -7010,29 +7380,38 @@ function lowerStringOrMemberCall(
     ? { kind: "varRef", localId: builtinLocal.id, type: BOOL, loc }
     : receiverIsString;
   const stringLocal = wrappers ? lowerer.declareHiddenLocal("%dynCallString", DYN) : null;
-  const calleeLocal = lowerer.declareHiddenLocal("%dynCallCallee", DYN);
-  const callee = varRef(calleeLocal.id, DYN, loc);
+  const memberRead: IrExpr = {
+    kind: "dynKeyGet",
+    key: { kind: "strLit", value: access.name.text, type: STRING, loc: locOf(access) },
+    value: receiver,
+    type: DYN,
+    loc: locOf(access),
+  };
+  // When every argument is a literal, nothing can observe whether the
+  // member is read before or after them: only the other branch reads it,
+  // and the string branch holds no callee at all.
+  const lateMember = !wrappers && call.arguments.nodes.every(isLiteralArgument);
+  const calleeLocal = lateMember ? null : lowerer.declareHiddenLocal("%dynCallCallee", DYN);
+  const callee = calleeLocal ? varRef(calleeLocal.id, DYN, loc) : memberRead;
   const stmts: IrStmt[] = [
     { kind: "varDecl", localId: receiverLocal.id, init: recv, loc },
-    {
-      kind: "varDecl",
-      localId: calleeLocal.id,
-      init: {
-        kind: "ternary",
-        cond: receiverIsString,
-        then: dynUndefinedExpr(loc),
-        else_: {
-          kind: "dynKeyGet",
-          key: { kind: "strLit", value: access.name.text, type: STRING, loc: locOf(access) },
-          value: receiver,
-          type: DYN,
-          loc: locOf(access),
-        },
-        type: DYN,
-        loc,
-      },
-      loc,
-    },
+    ...(calleeLocal
+      ? [
+          {
+            kind: "varDecl" as const,
+            localId: calleeLocal.id,
+            init: {
+              kind: "ternary" as const,
+              cond: receiverIsString,
+              then: dynUndefinedExpr(loc),
+              else_: memberRead,
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ]
+      : []),
     ...(builtinLocal
       ? [
           {
@@ -7074,12 +7453,13 @@ function lowerStringOrMemberCall(
   });
   // String.prototype methods ignore arguments past the ones they read.
   const arity = DYN_STRING_ONLY_ARITY[access.name.text] ?? call.arguments.nodes.length;
-  const stringReceiver = (): IrExpr => ({
-    kind: "dynCheck",
-    value: stringLocal ? varRef(stringLocal.id, DYN, loc) : receiver,
-    type: STRING,
-    loc,
-  });
+  // Without wrapper objects the string branch runs only when the dynTest
+  // above found a string in the receiver local, which nothing rebinds:
+  // the conversion reads the string without checking it again.
+  const stringReceiver = (): IrExpr =>
+    stringLocal
+      ? { kind: "dynCheck", value: varRef(stringLocal.id, DYN, loc), type: STRING, loc }
+      : { kind: "dynCheck", value: receiver, kindProven: true, type: STRING, loc };
   const lowerString = (): IrExpr | null =>
     (call.arguments.nodes.length <= arity
       ? lowerRegexMethodCall(lowerer, call, access, stringReceiver)
@@ -7372,6 +7752,7 @@ const DYN_DISPATCH_METHODS = new Set([
   "return",
   "writeContinue",
   "writeEarlyHints",
+  "writeInformation",
   "cork",
   "uncork",
   "addTrailers",
@@ -7472,29 +7853,7 @@ function transferListMayCarryBuffer(
   /* Lowering also dispatches synthesized postMessage calls whose argument
    * list may be shorter than the node's; only a real second argument can
    * name a transfer list. */
-  const transferArg = call.arguments.nodes[1];
-  if (transferArg === undefined) return false;
-  const skip = (node: ts.Expression): ts.Expression => {
-    let current = node;
-    while (
-      ts.isParenthesizedExpression(current) ||
-      ts.isAsExpression(current) ||
-      ts.isNonNullExpression(current)
-    )
-      current = current.expression;
-    return current;
-  };
-  const list = skip(transferArg);
-  if (list.kind === ts.SyntaxKind.NullKeyword) return false;
-  if (ts.isIdentifier(list) && list.text === "undefined") return false;
-  if (!ts.isArrayLiteralExpression(list)) return true;
-  for (const element of list.elements.nodes) {
-    const value = skip(element);
-    if (ts.isSpreadElement(value)) return true;
-    const symbol = lowerer.typeOf(value)?.getSymbol?.();
-    if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
-  }
-  return false;
+  return transferArgMayCarryBuffer(lowerer, call.arguments.nodes[1]);
 }
 
 /** A postMessage reached through a computed key (`port["postMessage"](...)`)
@@ -14887,11 +15246,7 @@ function lowerObjLitGenericMethodCall(
     // instead of the object-literal wording when the method lives on an
     // interface.
     const onInterface = propSym.declarations.some(
-      (d) =>
-        d.parent !== undefined &&
-        (ts.isInterfaceDeclaration(d.parent) ||
-          ts.isTypeAliasDeclaration(d.parent) ||
-          ts.isTypeLiteralNode(d.parent)),
+      (d) => d.parent !== undefined && ts.isInterfaceDeclaration(d.parent),
     );
     // A receiver held as a checked-dynamic value (a class-backed interface)
     // dispatches by name to the runtime object's member, which a generic
@@ -15212,6 +15567,17 @@ function lowerObjectMethodCallOn(
   const info =
     lowerer.classes.get(receiverIr.className) ?? lowerer.flushDeferredClass(receiverIr.className);
   const found = info ? lowerer.findMethodOn(info, access.name.text) : null;
+  // A prototype member a linked module installed and the program writes
+  // again: read it from the receiver at the call, as JavaScript does
+  // (prototype-augmentation.ts).
+  if (
+    info !== undefined &&
+    info.installedMethods?.has(access.name.text) &&
+    lowerer.observedInstalledMembers.has(`${info.def.name}\0${access.name.text}`)
+  ) {
+    const installed = lowerObservedInstalledMemberCall(lowerer, call, access);
+    if (installed !== null) return installed;
+  }
   // A member the class refused (class-member-refusals.ts): this call is a
   // statically visible use of it.
   if (found) checkRefusedMemberUse(lowerer, found.declarer, access.name.text, access.name);
@@ -15327,6 +15693,10 @@ function lowerObjectMethodCallOn(
   ) {
     const stream = lowerStreamMethodCall(lowerer, call, access, info);
     if (stream) return stream;
+  }
+  if (!found) {
+    const asyncDestroy = lowerEventEmitterAsyncResourceMethodCall(lowerer, call, access);
+    if (asyncDestroy !== null) return asyncDestroy;
   }
   // The EventEmitter surface: API-named calls on emitter-rooted
   // receivers lower through the emitter spoke (subclass members with
@@ -16949,4 +17319,42 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+/** `@scriptc/fs-dir` calls: the descriptor is evaluated first, then the name,
+ *  and the runtime call takes them in that order. `mode` is Node's 0o666
+ *  default when the program leaves it out. */
+function lowerFsDirCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  member: FsDirMember,
+  loc: SrcLoc,
+): IrExpr {
+  const args = call.arguments.nodes;
+  const dirOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, F64);
+  const textOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, STRING);
+  switch (member) {
+    case "openDirNoFollow":
+      return { kind: "libCall", fn: "fs.dirOpenNoFollow", args: [textOf(0)], type: F64, loc };
+    case "openChild":
+      return {
+        kind: "libCall",
+        fn: "fs.dirOpenChild",
+        args: [dirOf(0), textOf(1), dirOf(2), args.length > 3 ? dirOf(3) : numLit(0o666, loc)],
+        type: F64,
+        loc,
+      };
+    case "names": {
+      const type: IrType = { kind: "array", elem: STRING };
+      return { kind: "libCall", fn: "fs.dirNames", args: [dirOf(0)], type, loc };
+    }
+    case "childKind":
+      return {
+        kind: "libCall",
+        fn: "fs.dirChildKind",
+        args: [dirOf(0), textOf(1)],
+        type: F64,
+        loc,
+      };
+  }
 }

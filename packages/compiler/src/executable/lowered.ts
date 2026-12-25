@@ -83,7 +83,7 @@ export function loweringOptions(
   options: CompileRequestOptions,
 ): Omit<
   CompileRequestOptions,
-  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept"
+  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept" | "fromModule"
 > {
   const {
     outPath: _outPath,
@@ -91,6 +91,7 @@ export function loweringOptions(
     emitLowered: _emitLowered,
     fromLowered: _fromLowered,
     fromLoweredAccept: _fromLoweredAccept,
+    fromModule: _fromModule,
     ...lowering
   } = options;
   return lowering;
@@ -611,7 +612,9 @@ export function usesLoweredProgram(options: CompileRequestOptions): boolean {
   return (
     options.emitLowered !== undefined ||
     options.fromLowered !== undefined ||
-    options.fromLoweredAccept !== undefined
+    options.fromLoweredAccept !== undefined ||
+    // A supplied module has no frontend inputs, so it takes no cache entry.
+    options.fromModule !== undefined
   );
 }
 

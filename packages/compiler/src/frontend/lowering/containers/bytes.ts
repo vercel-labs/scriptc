@@ -1914,6 +1914,25 @@ function literalBufEncoding(lowerer: Lowerer, encNode: ts.Expression): string | 
   return t.isStringLiteralType() ? knownBufEncoding(t.value) : undefined;
 }
 
+/** A setEncoding argument lowered for the call: a literal spelling keeps its
+ * folded canonical name (the emitted artifact is unchanged); any other
+ * value normalizes at the call through Node's normalizeEncoding — an empty
+ * name and nullish are utf8, an unknown name throws ERR_UNKNOWN_ENCODING
+ * where Node's StringDecoder constructor throws. A `BufferEncoding`-typed
+ * value therefore works as in Node. */
+export function lowerEncodingArgument(lowerer: Lowerer, encNode: ts.Expression): IrExpr {
+  const literal = literalBufEncoding(lowerer, encNode);
+  const loc = locOf(encNode);
+  if (literal !== undefined) return { kind: "strLit", value: literal, type: STRING, loc };
+  return {
+    kind: "libCall",
+    fn: "strdec.encodingValue",
+    args: [lowerer.coerceToExpected(lowerer.lowerExpr(encNode), DYN)],
+    type: STRING,
+    loc,
+  };
+}
+
 /** Whether an encoding argument's checker type is a string or a unit type
  * Node reads as "no encoding". Node's methods disagree on other values
  * (fill throws ERR_INVALID_ARG_TYPE; getEncodingOps coerces with `+ ''`),
@@ -3143,7 +3162,11 @@ function lowerBufferStaticValue(
   call: ts.CallExpression,
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
-  if (call.questionDotToken || access.questionDotToken) return null;
+  // chainBlocked, not a raw token test: an optional step over a global Node
+  // always defines (`globalThis.Buffer?.isBuffer`) has its guard folded away
+  // by the chain lowering, which then re-dispatches this call with the step
+  // marked handled. A guard that is still blocked stays out.
+  if (lowerer.chainBlocked(call, access)) return null;
   if (!lowerer.isStdlibGlobal(access.expression, "Buffer")) return null;
   const member = access.name.text;
   const loc = locOf(call);

@@ -1,6 +1,10 @@
 import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
-import { integerArithmeticRange, type IntegerRange } from "../../ir/integer-ranges.js";
+import {
+  integerArithmeticRange,
+  productCanBeNegativeZero,
+  type IntegerRange,
+} from "../../ir/integer-ranges.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { widenInteger, type LlInteger } from "./integer-values.js";
 
@@ -60,6 +64,9 @@ export function integerOrNaNRange(host: LlvmEmitterContext, e: IrExpr): IntegerR
     const left = integerOrNaNRange(host, e.left);
     const right = left && integerOrNaNRange(host, e.right);
     if (!right) return null;
+    // A product that can be -0 (a zero times a negative) is not an exact
+    // integer, so it has no range at all.
+    if (e.op === "*" && productCanBeNegativeZero(left!, right)) return null;
     // Integral operands give an integral result, but past the exact-integer
     // range the double result rounds, so the sum has no exact range: an
     // unbounded range says so. Analyses that need a magnitude (a wrapping
@@ -132,7 +139,9 @@ export function integerOrNaNIndex(
   // 2^63 fptosi is poison and freeze would hand the caller an arbitrary
   // integer. `bounded` says whether the range proves that; an unbounded one
   // leaves the caller to test the double itself before using the conversion.
-  const bounded = range.min >= -(2 ** 63) && range.max <= 2 ** 63 - 1;
+  // The upper test is strict because `2 ** 63 - 1` rounds to `2 ** 63` as a
+  // double, and the i64 max is `2^63 - 1`.
+  const bounded = range.min >= -(2 ** 63) && range.max < 2 ** 63;
   // A value that carries its integer and ordered bit needs no conversion.
   if (value.nanInteger !== undefined && value.ordered !== undefined)
     return { wide: value.nanInteger, ordered: value.ordered, bounded };
@@ -370,7 +379,10 @@ export function findIntegerOrNaNLocals(
       [value.right, value.left],
     ] as const) {
       if (self.kind !== "varRef" || self.localId !== id) continue;
-      if (other.kind === "numLit") return Number.isSafeInteger(other.value);
+      // A `-0` step of 0 yields -0 (`(-0) - 0`), which is not the exact
+      // integer 0.
+      if (other.kind === "numLit")
+        return Number.isSafeInteger(other.value) && !Object.is(other.value, -0);
       if (other.kind === "varRef") return found.has(other.localId);
     }
     return false;

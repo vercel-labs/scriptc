@@ -1,5 +1,16 @@
 import { defaultExportSymbolOf } from "./lower-modules.js";
 import { callReturnsReceiverFreeRecord, recordBindingIsRewritten } from "./receiver-reads.js";
+import {
+  assertionInitializerOf,
+  lenientCastTarget,
+  lenientDynCastBinding,
+  recordLenientCastStorage,
+} from "./dyn-cast-bindings.js";
+import {
+  dynCastValue,
+  freshDynSource,
+  noteDoubleAssertionWarning,
+} from "./expressions/narrowing.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
@@ -25,6 +36,7 @@ import { partialFieldRead } from "./partial-assertions.js";
 import { answerLinkedCopies, registerLinkedHelper } from "./record-links.js";
 import { recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
+import { knownDictionaryWrite, lowerKnownDictionaryWrite } from "./dict-writes.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
 import { lowerGlobalObjectValue } from "./lower-global-value.js";
@@ -71,10 +83,12 @@ import { lowerForAwaitDynStream, nodeStreamInterfaceSide } from "./dyn-streams.j
 import { lowerForAwaitValueStream } from "./builtins/hash-stream.js";
 import {
   TYPED_HANDLE_KINDS,
+  boxedHandleDeleteReceiver,
   boxedHandleReceiver,
   handleMemberGranted,
   lowerChildPropertyWrite,
   lowerHandlePropertyWrite,
+  shadowedCollectionMember,
 } from "./handle-properties.js";
 import {
   matchAllRowsReadByElements,
@@ -93,7 +107,11 @@ import {
   lowerRecordMemberDelete,
 } from "./expressions/erased-delete.js";
 import { declaresHoistedBinding, staticCondition } from "./static-typeof.js";
-import { conditionRunsNothing, constantCondition } from "./constant-conditions.js";
+import {
+  conditionRunsNothing,
+  constantCondition,
+  pureConstantCondition,
+} from "./constant-conditions.js";
 import {
   builtinPolyfillGuard,
   isBuiltinPolyfillEarlyExit,
@@ -101,14 +119,26 @@ import {
   noteBuiltinMemberWrite,
 } from "./builtin-member-writes.js";
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
+import { nonThenable } from "./containers/array-from-async.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
 import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
-import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import {
+  literalWrittenKeys,
+  lowerDynObjectLiteral,
+  writtenKeysArm,
+} from "./expressions/object-literals.js";
 import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
 import { lowerTupleOrEmptyPattern, nullishEmptyPatternSource } from "./nullish-empty-pattern.js";
 import { anyResidueReplacedBy } from "./any-collection-residue.js";
-import { iteratorCanStep, iteratorValue } from "./iterator-consumption.js";
+import {
+  arrayLoop,
+  iteratorCanStep,
+  iteratorForClose,
+  iteratorNext,
+  iteratorValue,
+  openIterator,
+} from "./iterator-consumption.js";
 import { notIterableSpelling } from "./iterable-spelling.js";
 import { isPrivateSplitConsumer } from "./split-consumers.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -118,7 +148,11 @@ import { InternalCompilerError } from "../../errors.js";
  * explicit resource management, and blocked-binding poisoning. */
 import { isWebStreamValueInJavaScript, typeInvolvesWebStream } from "./builtins/web-streams-dyn.js";
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesNonNull,
+  withoutParenthesesTypeWrappers,
+} from "../outer-expressions.js";
 import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { lowerOptionalIndex } from "./undefined-index.js";
 import {
@@ -237,6 +271,7 @@ import {
   dynFallbackType,
   neverTaintedJsType,
   staticImportNamespaceType,
+  tdzStorage,
 } from "./lowerer.js";
 import { enforceLibBoundary, lowerSurplusCalls } from "./lib-boundary.js";
 import { isPrimitiveValueType, lowerPrimitiveBaseDelete } from "./primitive-throws.js";
@@ -310,6 +345,7 @@ import {
   genericAliasPresenceStore,
   genericBindingPresenceStore,
   genericBindingStoredValue,
+  functionScopedBindingStore,
   implicitLocalFnInfoOf,
   implicitLocalFnNodeOf,
   implicitMethodCallInfersReturn,
@@ -393,6 +429,7 @@ import { lowerEnumDeclaration } from "./lower-enums.js";
 import {
   abstractPropertyDeclOf,
   aliasTypeofNarrows,
+  hasClassPayload,
   isMatchSliceType,
   lowerAbsenceProbe,
   lowerCompoundValueToTarget,
@@ -424,6 +461,12 @@ import {
 import { keptIdentityAssertion } from "./assertion-identity.js";
 import { jsArrayHoldsRawValue } from "./expressions/array-literals.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
+import {
+  isProxyIdentitySource,
+  isRevocablePairType,
+  proxyTaintedAssignmentSymbols,
+  spreadsProxyIdentity,
+} from "./expressions/proxy-sources.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { lowerUnionFieldDelete, lowerUnionFieldWrite } from "./expressions/union-fields.js";
 import {
@@ -452,11 +495,11 @@ import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
 import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
 import { builtinConstantsModuleOf } from "./builtins/constants.js";
-import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
+import { fencePerfEntryKeyWalk, lowerPerfHandlerWrite } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
-import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { refuseDefinedEnvKey, refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
 import { declaredTupleRestStart } from "./tuple-rest.js";
 import { guessedOverloadValue } from "./overload-choice.js";
@@ -467,10 +510,26 @@ interface UsingRegistration {
   loc: SrcLoc;
 }
 
-interface UsingMarker {
+export interface UsingMarker {
   start: number;
   cleanup: IrStmt[];
   loc: SrcLoc;
+}
+
+export function foldUsingMarkers(out: IrStmt[], usingMarkers: UsingMarker[]): void {
+  for (let i = usingMarkers.length - 1; i >= 0; i--) {
+    const marker = usingMarkers[i]!;
+    const body = out.splice(marker.start);
+    out.push({
+      kind: "tryCatch",
+      tryBody: body,
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: marker.cleanup,
+      suppressFinallyErrors: true,
+      loc: marker.loc,
+    });
+  }
 }
 
 /** An opted package's directly-returned empty array may take the function's
@@ -855,14 +914,53 @@ function cleanupForValue(
   return out;
 }
 
-function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
-  if (ts.isSourceFile(stmt.parent)) {
-    lowerer.unsupported(
-      "SC1090",
-      stmt,
-      "top-level 'using' declarations (wrap the resource lifetime in a block or function)",
-    );
+const valueExportBindingsByFile = new WeakMap<
+  ts.SourceFile,
+  { readonly checker: ts.TypeChecker; readonly symbols: ReadonlySet<ts.Symbol> }
+>();
+
+let valueExportSpecifierReads = 0;
+
+export function takeValueExportSpecifierReads(): number {
+  const reads = valueExportSpecifierReads;
+  valueExportSpecifierReads = 0;
+  return reads;
+}
+
+function valueExportBindings(sf: ts.SourceFile, checker: ts.TypeChecker): ReadonlySet<ts.Symbol> {
+  const cached = valueExportBindingsByFile.get(sf);
+  if (cached !== undefined && cached.checker === checker) return cached.symbols;
+  const symbols = new Set<ts.Symbol>();
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.moduleSpecifier !== undefined)
+      continue;
+    const clause = stmt.exportClause;
+    if (clause === undefined || !ts.isNamedExports(clause)) continue;
+    for (const element of clause.elements.nodes) {
+      if (element.isTypeOnly) continue;
+      valueExportSpecifierReads++;
+      const exported = checker.getSymbolAtLocation(element.propertyName ?? element.name);
+      if (exported === undefined) continue;
+      const target =
+        (exported.flags & ts.SymbolFlags.Alias) !== 0
+          ? checker.getAliasedSymbol(exported)
+          : exported;
+      symbols.add(target);
+    }
   }
+  valueExportBindingsByFile.set(sf, { checker, symbols });
+  return symbols;
+}
+
+function namedExportsBinding(
+  sf: ts.SourceFile,
+  checker: ts.TypeChecker,
+  symbol: ts.Symbol,
+): boolean {
+  return valueExportBindings(sf, checker).has(symbol);
+}
+
+function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
   if (ts.isCaseClause(stmt.parent) || ts.isDefaultClause(stmt.parent)) {
     lowerer.unsupported(
       "SC1090",
@@ -888,6 +986,10 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
       throw new InternalCompilerError("lowerer bug: using declaration emitted no acquisition");
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
     if (!symbol) throw new InternalCompilerError("lowerer bug: using declaration has no symbol");
+    if (ts.isSourceFile(stmt.parent) && namedExportsBinding(stmt.parent, lowerer.checker, symbol)) {
+      registrations.push({ acquire: [acquire], cleanup: [], loc: locOf(decl) });
+      continue;
+    }
     const binding =
       lowerer.bindingIn(lowerer.ctx, symbol) ?? lowerer.globalsBySymbol.get(symbol) ?? null;
     if (!binding)
@@ -906,7 +1008,8 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
  * elide when the whole statement fences (see the catch path below). */
 function pureAnnotatedDeadConst(stmt: ts.Statement, sf: ts.SourceFile): boolean {
   if (!ts.isVariableStatement(stmt) || !ts.isSourceFile(stmt.parent)) return false;
-  if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) return false;
+  const flags = stmt.declarationList.flags;
+  if ((flags & ts.NodeFlags.Const) === 0 || (flags & ts.NodeFlags.Using) !== 0) return false;
   const decls = stmt.declarationList.declarations.nodes;
   if (decls.length === 0) return false;
   return decls.every((d) => {
@@ -973,7 +1076,11 @@ export function provenanceElidedConstDecl(lowerer: Lowerer, decl: ts.VariableDec
  * construct doesn't hide the rest of the file's diagnostics. A single
  * source statement may expand to several IR statements (multi-declaration
  * `let a = 1, b = a + 1;`) but is counted once. */
-export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): IrStmt[] {
+export function lowerStmts(
+  lowerer: Lowerer,
+  stmts: readonly ts.Statement[],
+  usingMarkersOut?: UsingMarker[],
+): IrStmt[] {
   const out: IrStmt[] = [];
   const usingMarkers: UsingMarker[] = [];
   // JAVASCRIPT sources defer their compile fences to runtime (the
@@ -1210,19 +1317,8 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
     // list. Folding from the last registration outward produces the
     // spec's LIFO nesting and ensures a later initializer failure only
     // disposes resources acquired before it.
-    for (let i = usingMarkers.length - 1; i >= 0; i--) {
-      const marker = usingMarkers[i]!;
-      const body = out.splice(marker.start);
-      out.push({
-        kind: "tryCatch",
-        tryBody: body,
-        catchBody: null,
-        catchLocalId: null,
-        finallyBody: marker.cleanup,
-        suppressFinallyErrors: true,
-        loc: marker.loc,
-      });
-    }
+    if (usingMarkersOut === undefined) foldUsingMarkers(out, usingMarkers);
+    else usingMarkersOut.push(...usingMarkers);
   } finally {
     lowerer.activeStmtLists.pop();
   }
@@ -2777,7 +2873,15 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
     if (first && ts.getCombinedModifierFlags(first) & ts.ModifierFlags.Ambient) return null;
     return lowerer.lowerVarStatement(stmt);
   }
-  if (ts.isExpressionStatement(stmt)) return lowerer.lowerExprStatement(stmt.expression);
+  if (ts.isExpressionStatement(stmt)) {
+    // A package-installed prototype member lowered to a static class
+    // method (prototype-augmentation.ts): the class carries it now, so the
+    // runtime installation would only add the same function twice.
+    const call = withoutParentheses(stmt.expression);
+    if (ts.isCallExpression(call) && lowerer.installedPrototypeDefines.has(call))
+      return { kind: "block", body: [], loc: locOf(stmt) };
+    return lowerer.lowerExprStatement(stmt.expression);
+  }
   // `export default <expr>` (top-level only — preflight admitted it):
   // the assignment of the module's pre-registered `default` global.
   if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
@@ -2802,7 +2906,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       stmt.elseStatement,
       declaresHoistedBinding,
     );
-    const cond: IrExpr =
+    const lowerTest = (): IrExpr =>
       polyfill === null || !polyfill.pure
         ? lowerer.lowerCondition(test)
         : { kind: "boolLit", value: polyfill.value, type: BOOL, loc: locOf(test) };
@@ -2819,6 +2923,13 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       const taken = decided ? stmt.thenStatement : stmt.elseStatement;
       const untaken = decided ? stmt.elseStatement : stmt.thenStatement;
       if (untaken === undefined || !declaresHoistedBinding(untaken)) {
+        // A condition that is pure as well as constant (pureConstantCondition)
+        // runs nothing: lowering it would only rebuild the literal it already
+        // answers, so it is decided before the test lowers.
+        const pure = constant !== null && pureConstantCondition(lowerer, test);
+        const cond: IrExpr = pure
+          ? { kind: "boolLit", value: decided, type: BOOL, loc: locOf(test) }
+          : lowerTest();
         const arm = taken === undefined ? [] : lowerer.lowerScopedBlock(taken);
         const folded: IrStmt =
           constant !== null
@@ -2835,6 +2946,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
         return leading ? { kind: "block", body: [leading, folded], loc: locOf(stmt) } : folded;
       }
     }
+    const cond = lowerTest();
     // Aliased-typeof narrows (ms's `var type = typeof val` guard): the
     // then-branch lowers under what a TRUE condition proves, the
     // else-branch under a FALSE one — the var/let alias narrowing the
@@ -3412,6 +3524,19 @@ function lowerVarDeclarator(
   isConst: boolean,
   isLet: boolean,
 ): IrStmt[] {
+  // `const x = dynValue as T` whose every use reads a declared member
+  // (dyn-cast-bindings.ts): the probe and its hidden locals belong to the
+  // enclosing statement list, where the reads that consult them live.
+  if (ts.isIdentifier(decl.name) && !isVarDeclared(decl) && lenientDynCastBinding(lowerer, decl)) {
+    // A `var` hoists to the function; the lenient storage lives in the
+    // declaring statement list, so var bindings keep the checked conversion.
+    const global = lowerer.globalOf(decl.name) ?? null;
+    const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, global);
+    if (stmts !== null) {
+      if (global !== null) global.type = DYN;
+      return stmts;
+    }
+  }
   // An EXPORTED member of a function+namespace merge: its value is an own
   // property of the merged function object, written here at its source
   // position (lower-fundule.ts) — no module global exists for it.
@@ -3894,6 +4019,80 @@ export function isParseArgsDynCheckerType(lowerer: Lowerer, type: ts.Type): bool
  * where JS binds undefined). Defaults, rest elements, and computed keys
  * are fenced — each would need machinery beyond a read (an undefined
  * test, surplus packing, dynamic lookup). */
+/** Whether `expr` is `Proxy.revocable(...)`, or a binding that holds the
+ * record it returned. That record's `proxy` field is the Proxy identity and
+ * its `revoke` closure clears it, so storing the record in a typed layout
+ * (copying the proxy's target) would lose the revocation. */
+function isProxyRevocableSource(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isAssertionExpression(e)
+    ) {
+      e = e.expression as ts.Expression;
+      continue;
+    }
+    break;
+  }
+  if (isRevocablePairType(lowerer, lowerer.typeOf(e))) return true;
+  if (ts.isIdentifier(e)) {
+    const symbol = lowerer.checker.getSymbolAtLocation(e);
+    if (symbol !== undefined && lowerer.proxyRevocableSymbols.has(symbol)) return true;
+  }
+  return (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    e.expression.name.text === "revocable" &&
+    ts.isIdentifier(e.expression.expression) &&
+    lowerer.isStdlibGlobal(e.expression.expression, "Proxy")
+  );
+}
+
+/** Symbols some `=` assignment in `sf` writes a Proxy-tainted value to. A
+ * binding assigned such a value later (`let pair: T; pair =
+ * Proxy.revocable(...)`) still has to keep checked-dynamic storage from its
+ * declaration: materializing the record at the assignment would copy the
+ * target and run the handler's traps there. */
+/** The member name when `expr` reads `proxy` or `revoke` from a
+ * Proxy.revocable record: both members are the live revocable values, so a
+ * binding of the read must keep checked-dynamic storage. */
+function revocablePairMember(
+  lowerer: Lowerer,
+  expr: ts.Expression | undefined,
+): "proxy" | "revoke" | null {
+  if (!expr) return null;
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isAssertionExpression(e)
+    ) {
+      e = e.expression as ts.Expression;
+      continue;
+    }
+    break;
+  }
+  if (!ts.isPropertyAccessExpression(e) || e.questionDotToken !== undefined) return null;
+  if (e.name.text !== "proxy" && e.name.text !== "revoke") return null;
+  return isProxyRevocableSource(lowerer, e.expression) ? e.name.text : null;
+}
+
+function proxyBindingElementKeepsDyn(
+  el: ts.BindingElement,
+  proxySource: boolean,
+  revocableSource: boolean,
+): boolean {
+  if (proxySource && el.dotDotDotToken) return true;
+  if (!revocableSource) return false;
+  const key = el.propertyName ?? el.name;
+  return ts.isIdentifier(key) && key.text === "proxy";
+}
+
 export function lowerDestructuringDecl(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -3951,7 +4150,12 @@ export function lowerDestructuringDecl(
     init.type.kind !== "array" &&
     init.type.kind !== "dyn"
   ) {
-    lowerer.anyOpFence("destructuring", decl);
+    // A class instance destructures through the checked-dynamic value it
+    // boxes to: the pattern names its members (methods, accessors, fields)
+    // with the runtime's own lookups, as a JavaScript file's pattern does.
+    if (init.type.kind === "object" || hasClassPayload(lowerer, init.type))
+      init = lowerer.coerceInto(decl.initializer, init, DYN);
+    else lowerer.anyOpFence("destructuring", decl);
   }
   // An IR-string source the CHECKER does not type as a string: the
   // string lowerings below would read a value (its length, its code
@@ -4010,6 +4214,23 @@ export function lowerDestructuringDecl(
       : null;
   if (unitSource !== null) init = lowerer.coerceToExpected(init, DYN);
   const out: IrStmt[] = [];
+  const proxySource = isProxyIdentitySource(lowerer, decl.initializer);
+  const revocableSource = isProxyRevocableSource(lowerer, decl.initializer);
+  const keepDynElement = (el: ts.BindingElement): boolean =>
+    proxyBindingElementKeepsDyn(el, proxySource, revocableSource);
+  // A `proxy` member taken from a `Proxy.revocable` record is itself a Proxy
+  // identity: later spreads and typed reads of that binding must keep the
+  // live proxy instead of copying its target.
+  if (revocableSource && ts.isObjectBindingPattern(decl.name)) {
+    for (const el of decl.name.elements.nodes) {
+      if (el.dotDotDotToken) continue;
+      const key = el.propertyName ?? el.name;
+      if (!(ts.isIdentifier(key) && key.text === "proxy")) continue;
+      if (!ts.isIdentifier(el.name)) continue;
+      const proxySymbol = lowerer.checker.getSymbolAtLocation(el.name);
+      if (proxySymbol !== undefined) lowerer.proxyValueSymbols.add(proxySymbol);
+    }
+  }
   // V8's destructuring TypeError spells STATIC sources: an identifier
   // source reads "<name> is not iterable", an identifier-callee call
   // "<name> is not a function or its return value is not iterable";
@@ -4223,6 +4444,7 @@ export function lowerDestructuringDecl(
     out,
     dynSpell,
     parseArgsDynObject,
+    keepDynElement,
   );
   return out;
 }
@@ -4287,6 +4509,7 @@ export function lowerBindingPattern(
   out: IrStmt[],
   dynSpell?: string,
   allowDynObject = false,
+  keepDynElement?: (el: ts.BindingElement) => boolean,
 ): void {
   if (ts.isObjectBindingPattern(pattern)) {
     const patternType = lowerer.typeOf(pattern);
@@ -4317,6 +4540,7 @@ export function lowerBindingPattern(
       out,
       dynSpell,
       allowDynObject,
+      keepDynElement,
     );
     return;
   }
@@ -4682,17 +4906,55 @@ export function lowerBindingPattern(
         `array destructuring of non-array values (the source is ${srcType.kind}-typed)`,
       );
     }
+    // JS's array iterator latches: once a positional read finds the index
+    // past the end, every later position is undefined however much an
+    // earlier default's side effects grew the source. A pattern whose
+    // element can run program code carries a hidden `%destrDone` flag from
+    // that element on (arrayLatchStart): its own step latches before its
+    // default or nested pattern runs, so a later position never sees what
+    // that code appended. The pure positions before it keep their plain
+    // reads.
+    const latchStart = arrayLatchStart(
+      pattern.elements.nodes.map((el) => {
+        if (ts.isOmittedExpression(el) || el.name === undefined)
+          return { readable: false, runsUserCode: false };
+        return { readable: true, runsUserCode: bindingElementRunsUserCode(lowerer, el) };
+      }),
+    );
+    const done = latchStart < 0 ? null : declareDestructuringDoneFlag(lowerer, locOf(pattern), out);
     pattern.elements.nodes.forEach((el, i) => {
-      if (ts.isOmittedExpression(el) || el.name === undefined) return; // hole: position skipped, like JS over an array
       const loc = locOf(el);
+      const inRange =
+        done !== null && i >= latchStart
+          ? destructuringPositionInRange(
+              lowerer,
+              out,
+              done,
+              () => arrayLengthRead(srcRef(), loc),
+              i,
+              loc,
+            )
+          : null;
+      if (ts.isOmittedExpression(el) || el.name === undefined) return;
       // Array rest drains values from the iterator, so holes become
       // present undefined in the fresh tail. Nested rest patterns then
-      // destructure that materialized copy.
+      // destructure that materialized copy. A done iterator's tail is
+      // empty whatever the source grew to.
       if (el.dotDotDotToken) {
         if (el.initializer) {
           lowerer.unsupported("SC1031", el, "defaults on rest elements"); // tsc rejects; defensive
         }
-        const value = arrayRestValue(srcRef(), i, srcType, loc);
+        let value = arrayRestValue(srcRef(), i, srcType, loc);
+        if (inRange) {
+          value = {
+            kind: "ternary",
+            cond: inRange,
+            then: value,
+            else_: { kind: "arrayLit", elems: [], type: srcType, loc },
+            type: srcType,
+            loc,
+          };
+        }
         lowerer.bindPatternTarget(el.name, value, isLet, out);
         return;
       }
@@ -4709,11 +4971,21 @@ export function lowerBindingPattern(
         type: srcType.elem,
         loc,
       };
+      if (inRange) value = latchedArrayRead(lowerer, value, inRange) ?? value;
       // An array position may also sit PAST THE END — JS reads undefined
       // there and the default fires, where scriptc's plain array read
       // traps — so a defaulted position carries its own bounds test.
       if (el.initializer) {
-        value = arrayPositionDefault(lowerer, el, value, srcRef, i, srcType.elem, out);
+        value = arrayPositionDefault(
+          lowerer,
+          el,
+          value,
+          srcRef,
+          i,
+          srcType.elem,
+          out,
+          inRange ?? undefined,
+        );
       }
       lowerer.bindPatternTarget(el.name, value, isLet, out);
     });
@@ -4832,6 +5104,11 @@ export function lowerBindingPattern(
         });
       }
     }
+    // A rest element excludes every sibling key, including one a computed
+    // key evaluated at its own element position: `const { [key]: a, ...r }`.
+    // The saved ToPropertyKey result is reused, so the expression and its
+    // conversion run once and a symbol key still compares by identity.
+    const computedKeys = new Map<ts.BindingElement, IrExpr>();
     for (const el of pattern.elements.nodes) {
       if (el.name === undefined) continue;
       const loc = locOf(el);
@@ -4839,6 +5116,11 @@ export function lowerBindingPattern(
         const keys: IrExpr[] = [];
         for (const sibling of pattern.elements.nodes) {
           if (sibling === el || sibling.dotDotDotToken) continue;
+          const evaluatedKey = computedKeys.get(sibling);
+          if (evaluatedKey !== undefined) {
+            keys.push(evaluatedKey);
+            continue;
+          }
           const key = sibling.propertyName ?? sibling.name;
           const name =
             ts.isIdentifier(key) ||
@@ -4868,6 +5150,7 @@ export function lowerBindingPattern(
           isLet,
           out,
           allowDynObject,
+          keepDynElement?.(el) ?? false,
         );
         continue;
       }
@@ -4880,18 +5163,19 @@ export function lowerBindingPattern(
           ? patternKeyNameOf(lowerer, prop as ts.PropertyName)
           : null;
       // A runtime computed key (`{ [name]: v }`) reads the live property.
-      const runtimeRead =
+      const runtime =
         propName === null && ts.isComputedPropertyName(prop)
           ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, loc)
           : null;
-      if (propName === null && runtimeRead === null) {
+      if (propName === null && runtime === null) {
         lowerer.unsupported(
           "SC1031",
           el,
           "destructuring with computed keys that do not fold to one property name",
         );
       }
-      let value: IrExpr = runtimeRead ?? {
+      if (runtime !== null) computedKeys.set(el, runtime.key);
+      let value: IrExpr = runtime?.value ?? {
         kind: "dynKeyGet",
         key: { kind: "strLit", value: propName!, type: STRING, loc },
         value: srcRef(),
@@ -4913,7 +5197,14 @@ export function lowerBindingPattern(
           loc,
         };
       }
-      lowerer.bindPatternTarget(el.name, value, isLet, out, allowDynObject);
+      lowerer.bindPatternTarget(
+        el.name,
+        value,
+        isLet,
+        out,
+        allowDynObject,
+        keepDynElement?.(el) ?? false,
+      );
     }
     return;
   }
@@ -5233,7 +5524,9 @@ export function lowerBindingPattern(
           "destructuring with computed keys that do not fold to one property name",
         );
       }
-      const value = el.initializer ? applyBindingDefault(lowerer, el, runtimeRead) : runtimeRead;
+      const value = el.initializer
+        ? applyBindingDefault(lowerer, el, runtimeRead.value)
+        : runtimeRead.value;
       lowerer.bindPatternTarget(el.name, value, isLet, out);
       continue;
     }
@@ -6665,6 +6958,14 @@ function stdlibGlobalMemberDestructure(
           (absentByDefault
             ? dynUndefinedExpr(locOf(el))
             : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+    } else if (globalName === "Error" && propName === "stackTraceLimit") {
+      // `const { stackTraceLimit } = Error`: the limit is program state the
+      // runtime stores, not a method keyed on its receiver, so a detached
+      // binding reads the value the property spelling reads (fieldTarget's
+      // errorStackLimit container). The binding takes that value once, which
+      // is what a save, disable and restore in `finally` needs. Other
+      // members of the constructor keep their own lowerings and fences.
+      value = { kind: "libCall", fn: "error.stackLimitGet", args: [], type: F64, loc: locOf(el) };
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is
@@ -6938,6 +7239,196 @@ function undefArmDefault(
   return { kind: "ternary", cond: isUndef, then: dflt, else_: present, type: bodyT, loc };
 }
 
+/** A default expression that runs no program code and cannot reach the
+ * destructuring source: a literal, `null`/`true`/`false`, `void 0`, or a
+ * plain binding read. Such a default cannot grow the source array, so the
+ * positions after it keep their plain reads (zero cost). */
+function patternDefaultIsPure(e: ts.Expression): boolean {
+  const node = withoutParentheses(e);
+  if (
+    ts.isLiteralExpression(node) ||
+    node.kind === ts.SyntaxKind.NullKeyword ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword
+  )
+    return true;
+  if (ts.isIdentifier(node)) return true;
+  return ts.isVoidExpression(node) && patternDefaultIsPure(node.expression);
+}
+
+/** Whether one element of a BINDING pattern can run program code between
+ * the pattern's positional reads: an impure default, a nested pattern
+ * holding one or a checked-dynamic member read (a getter), or a computed
+ * key that is itself impure. */
+function bindingElementRunsUserCode(lowerer: Lowerer, el: ts.BindingElement): boolean {
+  if (el.name === undefined) return false;
+  if (el.initializer !== undefined && !patternDefaultIsPure(el.initializer)) return true;
+  return ts.isIdentifier(el.name) ? false : bindingPatternRunsUserCode(lowerer, el.name);
+}
+
+function bindingPatternRunsUserCode(
+  lowerer: Lowerer,
+  pattern: ts.ArrayBindingPattern | ts.ObjectBindingPattern,
+): boolean {
+  if (ts.isObjectBindingPattern(pattern)) {
+    // Each member of a checked-dynamic source is the runtime's keyed read,
+    // which can run a getter.
+    let dynamic = true;
+    try {
+      dynamic = lowerer.mapTypeOf(lowerer.typeOf(pattern))?.kind === "dyn";
+    } catch {
+      dynamic = true; // a type the checker cannot answer: assume a getter
+    }
+    if (dynamic) return true;
+  }
+  return pattern.elements.nodes.some((el) => {
+    if (ts.isOmittedExpression(el) || el.name === undefined) return false;
+    if (bindingElementRunsUserCode(lowerer, el)) return true;
+    const key = el.propertyName;
+    return (
+      key !== undefined && ts.isComputedPropertyName(key) && !patternDefaultIsPure(key.expression)
+    );
+  });
+}
+
+type ArrayPatternEffects = {
+  readable: boolean;
+  runsUserCode: boolean;
+  runsBeforeStep?: boolean;
+};
+
+/** Classify code that can run before the step (a member reference), or
+ * afterward (a default, a setter, or a nested pattern). */
+function assignmentElementEffects(el: ts.Expression): ArrayPatternEffects {
+  if (ts.isOmittedExpression(el)) return { readable: false, runsUserCode: false };
+  const node = withoutParentheses(el);
+  const defaulted =
+    ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+  const target = withoutParentheses(
+    defaulted ? node.left : ts.isSpreadElement(node) ? node.expression : node,
+  );
+  return {
+    readable: true,
+    runsUserCode: !ts.isIdentifier(target) || (defaulted && !patternDefaultIsPure(node.right)),
+    runsBeforeStep: ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target),
+  };
+}
+
+/** Pick the first step that must track exhaustion, or -1 for plain reads.
+ * A target reference can grow the source before its own step, so start at
+ * the previous position. A default, setter, or nested pattern can grow it
+ * after the step, so start at its own position if a later read can observe
+ * the growth. With no effects before that first tracked step, checking
+ * the length there also detects any earlier exhaustion. */
+function arrayLatchStart(elements: readonly ArrayPatternEffects[]): number {
+  let laterRead = false;
+  let start = -1;
+  for (let i = elements.length - 1; i >= 0; i--) {
+    const element = elements[i]!;
+    if (element.runsBeforeStep && i > 0) start = i - 1;
+    else if (element.runsUserCode && laterRead) start = i;
+    laterRead ||= element.readable;
+  }
+  return start;
+}
+
+/** Declares an array pattern's hidden `%destrDone` latch, false. */
+function declareDestructuringDoneFlag(
+  lowerer: Lowerer,
+  loc: SrcLoc,
+  out: IrStmt[],
+): { id: string } {
+  const flag = lowerer.declareHiddenLocal("%destrDone", BOOL, true);
+  out.push({
+    kind: "varDecl",
+    localId: flag.id,
+    init: { kind: "boolLit", value: false, type: BOOL, loc },
+    loc,
+  });
+  return { id: flag.id };
+}
+
+/** One array pattern position's in-range test under the latch (the
+ * iterator step): false once an earlier position was past the end, and it
+ * latches that state here so a source grown afterwards never yields a later
+ * element. Call it at the step's turn: after an assignment target's
+ * reference is evaluated, before the position's default, nested pattern,
+ * or setter runs. */
+function destructuringPositionInRange(
+  lowerer: Lowerer,
+  out: IrStmt[],
+  done: { id: string },
+  lengthOf: () => IrExpr,
+  index: number,
+  loc: SrcLoc,
+): IrExpr {
+  const doneRef = (): IrExpr => varRef(done.id, BOOL, loc);
+  const inRange = lowerer.declareHiddenLocal("%dinRange", BOOL);
+  out.push({
+    kind: "varDecl",
+    localId: inRange.id,
+    init: {
+      kind: "logical",
+      op: "&&",
+      left: { kind: "unary", op: "!", operand: doneRef(), type: BOOL, loc },
+      right: {
+        kind: "bin",
+        op: "<",
+        left: numLit(index, loc),
+        right: lengthOf(),
+        type: BOOL,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+    loc,
+  });
+  // `inRange` is already false once done, so the step's result alone is
+  // the new latch.
+  out.push({
+    kind: "assign",
+    localId: done.id,
+    value: { kind: "unary", op: "!", operand: varRef(inRange.id, BOOL, loc), type: BOOL, loc },
+    loc,
+  });
+  return varRef(inRange.id, BOOL, loc);
+}
+
+/** A positional read guarded by the latch: undefined once the pattern's
+ * iterator is done, at the read's own type. Null when the read's type has
+ * no undefined to answer with (the default's own bounds test carries the
+ * latch instead). */
+function latchedArrayRead(lowerer: Lowerer, read: IrExpr, inRange: IrExpr): IrExpr | null {
+  const missing =
+    read.type.kind === "dyn"
+      ? dynUndefinedExpr(read.loc)
+      : lowerer.wrappedUndefined(read.type, read.loc);
+  if (!missing) return null;
+  return {
+    kind: "ternary",
+    cond: inRange,
+    then: read,
+    else_: missing,
+    type: read.type,
+    loc: read.loc,
+  };
+}
+
+/** An array source's `length`, read through the intrinsic its kind owns. */
+function arrayLengthRead(source: IrExpr, loc: SrcLoc): IrExpr {
+  return source.type.kind === "bytes"
+    ? {
+        kind: "bytesIntrinsic",
+        method: "length",
+        receiver: source,
+        args: [],
+        type: F64,
+        loc,
+      }
+    : { kind: "arrIntrinsic", method: "length", receiver: source, args: [], type: F64, loc };
+}
+
 /** An array binding default tests the value produced by the read. Holes,
  * out-of-range positions, and explicit undefined share the same arm.
  * Typed-array reads retain the separate bounds check below. */
@@ -6949,6 +7440,10 @@ function arrayPositionDefault(
   index: number,
   elemT: IrType,
   out: IrStmt[],
+  /** The latched in-range test (destructuringPositionInRange) of a pattern
+   * whose earlier element can grow the source; the bounds test below then
+   * carries the latch instead of reading the length again. */
+  inRangeOverride?: IrExpr,
 ): IrExpr {
   const name = el.name!; // callers skip nameless elisions
   const bodyT = patternBindingType(lowerer, name);
@@ -6963,6 +7458,7 @@ function arrayPositionDefault(
     elemT,
     bodyT,
     out,
+    inRangeOverride,
   );
 }
 
@@ -6979,6 +7475,8 @@ function arrayPositionDefaultValue(
   elemT: IrType,
   bodyT: IrType,
   out: IrStmt[],
+  /** The caller's latched in-range test, when the pattern needs one. */
+  inRangeOverride?: IrExpr,
 ): IrExpr {
   const loc = read.loc;
   if (read.type.kind === "union" && lowerer.armTag(read.type.unionId, UNDEFINED_T) >= 0) {
@@ -6992,33 +7490,17 @@ function arrayPositionDefaultValue(
   if (isUnitType(elemT)) {
     return lowerer.lowerExprExpecting(init, bodyT);
   }
-  const source = srcRef();
-  const length: IrExpr =
-    source.type.kind === "bytes"
+  const inRange: IrExpr =
+    inRangeOverride === undefined
       ? {
-          kind: "bytesIntrinsic",
-          method: "length",
-          receiver: source,
-          args: [],
-          type: F64,
+          kind: "bin",
+          op: "<",
+          left: { kind: "numLit", value: index, type: F64, loc },
+          right: arrayLengthRead(srcRef(), loc),
+          type: BOOL,
           loc,
         }
-      : {
-          kind: "arrIntrinsic",
-          method: "length",
-          receiver: source,
-          args: [],
-          type: F64,
-          loc,
-        };
-  const inRange: IrExpr = {
-    kind: "bin",
-    op: "<",
-    left: { kind: "numLit", value: index, type: F64, loc },
-    right: length,
-    type: BOOL,
-    loc,
-  };
+      : inRangeOverride;
   const undefTag = elemT.kind === "union" ? lowerer.armTag(elemT.unionId, UNDEFINED_T) : -1;
   if (elemT.kind === "union" && undefTag >= 0) {
     const wrapped = lowerer.wrappedUndefined(elemT, loc);
@@ -7524,13 +8006,17 @@ export function bindPatternTarget(
   isLet: boolean,
   out: IrStmt[],
   allowDynObject = false,
+  keepDyn = false,
 ): void {
   const loc = value.loc;
   if (ts.isIdentifier(name)) {
     const symbol = lowerer.checker.getSymbolAtLocation(name);
     const g = symbol ? lowerer.globalsBySymbol.get(symbol) : undefined;
     if (g) {
-      if (value.type.kind === "dyn" && jsBindingKeepsCheckedObject(lowerer, name, g.type))
+      if (
+        value.type.kind === "dyn" &&
+        (keepDyn || jsBindingKeepsCheckedObject(lowerer, name, g.type))
+      )
         g.type = DYN;
       out.push({
         kind: "assign",
@@ -7564,15 +8050,31 @@ export function bindPatternTarget(
     // the elements written before it.
     const dynStays =
       value.type.kind === "dyn" &&
-      ((() => {
-        const mapped = lowerer.mapTypeOf(lowerer.typeOf(name));
-        return mapped === null || jsBindingKeepsCheckedObject(lowerer, name, mapped);
-      })() ||
+      (keepDyn ||
+        (() => {
+          const mapped = lowerer.mapTypeOf(lowerer.typeOf(name));
+          return mapped === null || jsBindingKeepsCheckedObject(lowerer, name, mapped);
+        })() ||
         readsHeldEvolvingArray(lowerer, name));
-    let type = dynStays
-      ? DYN
-      : (lowerer.runtimeOptionalBindingType(name, lowerer.irTypeOf(name)) ??
-        lowerer.irTypeOf(name));
+    // A pattern binding the checker types `never` has no value of its own
+    // to represent: `never` is the uninhabited placeholder the checker
+    // leaves where it cannot say what the read holds (a JavaScript pattern
+    // over an untyped source is the common case), and never's f64 spelling
+    // is the cheapest dead slot, not a conversion. The read IS a runtime
+    // value, so bind it at its own type — the declarator's exhaustiveness-
+    // witness rule, one target at a time. Without this, destructuring a
+    // checked-dynamic member lowers every bound name through `js.toF64`
+    // and throws "expected number" for the string the object holds.
+    const neverBinding =
+      lowerer.checker.isNeverType(lowerer.typeOf(name)) &&
+      value.type.kind !== "void" &&
+      !isUnitType(value.type);
+    let type = neverBinding
+      ? value.type
+      : dynStays
+        ? DYN
+        : (lowerer.runtimeOptionalBindingType(name, lowerer.irTypeOf(name)) ??
+          lowerer.irTypeOf(name));
     if (type.kind === "void") lowerer.badType(name, lowerer.typeOf(name));
     // Inside a generic instance the checker types a pattern's names from
     // the DECLARED source type, which still mentions the type parameters,
@@ -8189,6 +8691,90 @@ function dynamicBindingInitializer(lowerer: Lowerer, decl: ts.VariableDeclaratio
   return made !== null && isPrototypeMadeBinding(lowerer, decl) ? made : decl.initializer!;
 }
 
+/** A lenient cast binding's statements: the dynamic value keeps Node's
+ * object, a fit probe runs the SAME dynCheck under a catch, and the typed
+ * record it builds holds the value when it fits. Member reads branch on
+ * the fits flag (dyn-cast-bindings.ts). */
+function lenientCastBindingStatements(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+  name: string,
+  isLet: boolean,
+  global: IrLocal | null,
+): IrStmt[] | null {
+  const cast = assertionInitializerOf(decl);
+  const target = lenientCastTarget(lowerer, decl);
+  if (cast === null || target === null || lowerer.shapes.get(target.shapeId) === undefined)
+    return null;
+  noteDoubleAssertionWarning(lowerer, cast);
+  const loc = locOf(decl);
+  const operand = lowerer.lowerExprExpecting(cast.expression, DYN);
+  // Only a fresh operand can be snapshotted: nothing else reaches it, so
+  // a typed record and later dynamic reads cannot disagree. A shared
+  // operand keeps its reads on the dynamic value, which Node's aliases
+  // mutate.
+  const fresh = freshDynSource(lowerer, cast, operand);
+  const source = lowerer.declareHiddenLocal("%castSource", DYN);
+  const binding = global ?? lowerer.declareLocal(decl.name as ts.Identifier, name, DYN, isLet);
+  const sourceRef = (): IrExpr => ({ kind: "varRef", localId: source.id, type: DYN, loc });
+  const storeBinding: IrStmt =
+    global === null
+      ? { kind: "varDecl", localId: binding.id, init: sourceRef(), loc }
+      : {
+          kind: "assign",
+          localId: binding.id,
+          value: sourceRef(),
+          ...(global.tdz ? { initializes: true as const } : {}),
+          loc,
+        };
+  if (!fresh) {
+    recordLenientCastStorage(decl, { source, record: null, fits: null });
+    return [{ kind: "varDecl", localId: source.id, init: operand, loc }, storeBinding];
+  }
+  const record = lowerer.declareHiddenLocal("%castRecord", target, true);
+  const fits = lowerer.declareHiddenLocal("%castFits", BOOL, true);
+  recordLenientCastStorage(decl, { source, record, fits });
+  return [
+    { kind: "varDecl", localId: source.id, init: operand, loc },
+    storeBinding,
+    {
+      kind: "varDecl",
+      localId: fits.id,
+      init: { kind: "boolLit", value: true, type: BOOL, loc },
+      loc,
+    },
+    // The probe assigns the typed record inside the catch region. Only a
+    // declaration registers the local's slot for scope cleanup, and an
+    // assignment alone moves the conversion result out of temporary
+    // cleanup, so the record and everything it holds would leak on every
+    // return. The empty initializer keeps the slot null until the fit
+    // branch stores it; the release at scope end answers null.
+    { kind: "varDecl", localId: record.id, init: null, loc },
+    {
+      kind: "tryCatch",
+      tryBody: [
+        {
+          kind: "assign",
+          localId: record.id,
+          value: dynCastValue(lowerer, cast, sourceRef(), target),
+          loc,
+        },
+      ],
+      catchBody: [
+        {
+          kind: "assign",
+          localId: fits.id,
+          value: { kind: "boolLit", value: false, type: BOOL, loc },
+          loc,
+        },
+      ],
+      catchLocalId: null,
+      finallyBody: null,
+      loc,
+    },
+  ];
+}
+
 export function lowerVarDecl(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -8226,6 +8812,30 @@ export function lowerVarDecl(
     }
   }
   if (!ts.isIdentifier(decl.name)) lowerer.unsupported("SC1031", decl.name);
+  if (decl.initializer !== undefined && isNativeProxyInitializer(lowerer, decl.initializer)) {
+    const proxySymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (proxySymbol !== undefined) lowerer.proxyValueSymbols.add(proxySymbol);
+  }
+  if (decl.initializer !== undefined && isProxyRevocableSource(lowerer, decl.initializer)) {
+    const revocableSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (revocableSymbol !== undefined) lowerer.proxyRevocableSymbols.add(revocableSymbol);
+  }
+  if (decl.initializer !== undefined && spreadsProxyIdentity(lowerer, decl.initializer)) {
+    const spreadSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (spreadSymbol !== undefined) lowerer.proxySpreadSymbols.add(spreadSymbol);
+  }
+  // Only the `proxy` member is a live Proxy identity; `revoke` converts
+  // into a typed function slot like any other dynamic closure.
+  if (
+    decl.initializer !== undefined &&
+    revocablePairMember(lowerer, decl.initializer) === "proxy"
+  ) {
+    const memberSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (memberSymbol !== undefined) {
+      lowerer.proxyPairMemberSymbols.add(memberSymbol);
+      lowerer.proxyValueSymbols.add(memberSymbol);
+    }
+  }
   // A binding that holds `process.env` under any type but the env record
   // is a snapshot copy whose reads would drift from Node's live table
   // (refuseHeldEnvCopyHold); refuse it here, at the hold itself.
@@ -8426,16 +9036,34 @@ export function lowerVarDecl(
         lowerer.ctx.tdzPredeclared.delete(symbol!);
         return { kind: "assign", localId: pre.id, value, initializes: true, loc: locOf(decl) };
       }
+      // A binding declared inside a function that the program reads as a
+      // VALUE stores one fresh closure here, so every read in one call of
+      // the enclosing function answers the same function object.
+      const stored = functionScopedBindingStore(lowerer, decl, info);
+      if (stored !== null) return stored;
       return genericBindingPresenceStore(info, decl);
     }
   }
 
   // `const h = id` — an ALIAS of a generic function: the alias's symbol
   // registers the target's info (calls and pinned values resolve like
-  // the target's own name) and the binding has no runtime value, so the
-  // statement emits nothing but the flag of a module-scope alias whose
-  // reads can run before it (genericAliasPresenceStore).
-  if (bindingGenericFnAliasInfoOf(lowerer, decl)) return genericAliasPresenceStore(lowerer, decl);
+  // the target's own name) and the binding has no runtime value of its own,
+  // so the statement emits nothing but the flag of a module-scope alias
+  // whose reads can run before it (genericAliasPresenceStore). A closure
+  // over the frame that read the alias before this declaration did resolve
+  // to an ordinary TDZ box, and JavaScript has the alias hold the target's
+  // one function object: the box takes that value here.
+  const aliasInfo = bindingGenericFnAliasInfoOf(lowerer, decl);
+  if (aliasInfo) {
+    const aliasSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    const preAlias = aliasSymbol ? lowerer.ctx.tdzPredeclared.get(aliasSymbol) : undefined;
+    if (preAlias && decl.initializer !== undefined) {
+      const value = lowerer.lowerGenericFnValue(decl.initializer, aliasInfo);
+      lowerer.ctx.tdzPredeclared.delete(aliasSymbol!);
+      return { kind: "assign", localId: preAlias.id, value, initializes: true, loc: locOf(decl) };
+    }
+    return genericAliasPresenceStore(lowerer, decl);
+  }
 
   // `const stored = overloadedDeclaration`: no runtime slot is needed;
   // calls project onto the declaration's implementation ABI and value
@@ -8487,6 +9115,14 @@ export function lowerVarDecl(
   // (statics are zero/NULL-initialized; uninitialized globals need no
   // statement at all).
   const declSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+  // A binding some later assignment fills with a Proxy-tainted value keeps
+  // checked-dynamic storage from its declaration.
+  const proxyTaintedWrite =
+    declSymbol !== undefined &&
+    (lowerer.proxyTaintedSymbols.has(declSymbol) ||
+      proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(decl)).has(declSymbol));
+  const proxyPairMemberWrite =
+    declSymbol !== undefined && lowerer.proxyPairMemberSymbols.has(declSymbol);
   const g = ts.isIdentifier(decl.name)
     ? lowerer.globalOf(decl.name)
     : declSymbol
@@ -8511,6 +9147,7 @@ export function lowerVarDecl(
       }
     }
     if (!typeEquals(promotedGlobal, g.type)) g.type = promotedGlobal;
+    if (proxyTaintedWrite || proxyPairMemberWrite) g.type = DYN;
     if (!decl.initializer) {
       // `let x: string | undefined;` at file scope: READABLE before any
       // assignment — JS gives undefined, so the slot must hold the
@@ -8532,6 +9169,21 @@ export function lowerVarDecl(
           : lowerer.unassignedSlotInit(g.type, locOf(decl));
       if (wrapped) return { kind: "assign", localId: g.id, value: wrapped, loc: locOf(decl) };
       return null;
+    }
+    // `const x = dynValue as T` whose every use reads a declared member:
+    // the assertion erases, so the global holds the dynamic value
+    // (dyn-cast-bindings.ts).
+    if (
+      ts.isIdentifier(decl.name) &&
+      !isVarDeclared(decl) &&
+      lenientDynCastBinding(lowerer, decl)
+    ) {
+      // A module-level `var` hoists to the module; its lenient storage
+      // lives in the declaring statement list, so it keeps the checked
+      // conversion like every other var.
+      g.type = DYN;
+      const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, false, g);
+      if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
     }
     // `const files = pkg.list()`: an undeclared island object stays a
     // handle (lower-node-island.ts), so the binding holds it as dyn, and a
@@ -8565,6 +9217,14 @@ export function lowerVarDecl(
     }
     const proxyTargetGlobal = proxyTargetLiteral !== null;
     if (proxyTargetGlobal) g.type = DYN;
+    // A `Proxy.revocable` result's checked-dynamic record holds the live
+    // Proxy identity (and the closure that revokes it); a typed layout
+    // would copy the target's properties at the construction site.
+    if (
+      declSymbol !== undefined &&
+      (lowerer.proxyRevocableSymbols.has(declSymbol) || lowerer.proxySpreadSymbols.has(declSymbol))
+    )
+      g.type = DYN;
     const guardedRead = isGuardedRecordRead(lowerer, decl)
       ? lowerAbsenceProbe(lowerer, decl.initializer)
       : null;
@@ -8625,6 +9285,15 @@ export function lowerVarDecl(
       lowerer.dynStatCalls.has(withoutParentheses(decl.initializer))
     )
       g.type = DYN;
+    if (
+      !decl.type &&
+      !hasJsTypeAnnotation(decl) &&
+      raw.type.kind === "dyn" &&
+      lowerer.dynPromptReads.has(withoutParenthesesNonNull(decl.initializer))
+    ) {
+      g.type = DYN;
+      if (declSymbol !== undefined) lowerer.jsWidenedBindings.add(declSymbol);
+    }
     g.type = inferredOptionalRecordType(lowerer, decl, g.type, raw.type);
     // A module const keeps its initializer's record or array layout, as a
     // function's const does (keepsInitializerLayout). An annotated module
@@ -8719,7 +9388,10 @@ export function lowerVarDecl(
       lowerer.armTag(raw.type.unionId, UNDEFINED_T) >= 0 &&
       typeEquals(lowerer.stripUndefinedArm(raw.type), g.type)
     ) {
-      g.type = raw.type;
+      // The absence the checker does not admit needs storage that can hold it.
+      // A lexical binding's slot is its TDZ guard, a pointer, so it takes the
+      // checked-dynamic value there (tdzStorage); a `var` keeps the union.
+      g.type = tdzStorage(g, raw.type);
       lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
@@ -8789,7 +9461,16 @@ export function lowerVarDecl(
       !lowerer.checkedJsFile(ts.getSourceFileOfNode(decl)) &&
       decl.initializer !== undefined &&
       jsArrayHoldsRawValue(lowerer, decl.initializer);
-    const local = hoistVarBinding(lowerer, declSymbol, decl.name, rawElements ? DYN : undefined);
+    const revocableHold =
+      decl.initializer !== undefined &&
+      (isProxyRevocableSource(lowerer, decl.initializer) ||
+        spreadsProxyIdentity(lowerer, decl.initializer));
+    const local = hoistVarBinding(
+      lowerer,
+      declSymbol,
+      decl.name,
+      rawElements || revocableHold || proxyTaintedWrite || proxyPairMemberWrite ? DYN : undefined,
+    );
     if (!decl.initializer) return null;
     const init = lowerer.lowerExprExpecting(decl.initializer, local.type);
     return { kind: "assign", localId: local.id, value: init, loc: locOf(decl) };
@@ -8822,6 +9503,7 @@ export function lowerVarDecl(
     // immediately (the type covers the unassigned state), so they
     // initialize to the interned undefined arm like an omitted optional.
     let type = lowerer.irTypeOf(decl.name);
+    if (proxyTaintedWrite) type = DYN;
     const earlyRead = declSymbol !== undefined && lowerer.earlyReadVars.has(declSymbol);
     if (earlyRead) type = lowerer.runtimeOptionalBindingType(decl.name, type);
     if (type.kind === "dyn" && isLet && decl.type === undefined) {
@@ -8863,6 +9545,14 @@ export function lowerVarDecl(
     return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
   }
 
+  // `const x = dynValue as T` whose every use reads a declared member:
+  // TypeScript erases the assertion, so the binding holds the dynamic value
+  // and each read answers the member's actual value (dyn-cast-bindings.ts).
+  if (ts.isIdentifier(decl.name) && !isVarDeclared(decl) && lenientDynCastBinding(lowerer, decl)) {
+    const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, null);
+    if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
+  }
+
   if (
     ts.isIdentifier(decl.name) &&
     (islandHandleBinding(lowerer, decl.name) ||
@@ -8873,6 +9563,21 @@ export function lowerVarDecl(
       lowerer.lowerExpr(dynamicBindingInitializer(lowerer, decl)),
       DYN,
     );
+    const local = lowerer.declareLocal(decl.name, decl.name.text, DYN, isLet);
+    return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
+  }
+  // `Proxy.revocable(...)`'s record keeps checked-dynamic storage: its
+  // `proxy` field is the revocable Proxy identity, which a typed layout
+  // would replace with a copy of the target (and materializing it would run
+  // the handler's traps at the construction site, before any use).
+  if (
+    ts.isIdentifier(decl.name) &&
+    declSymbol !== undefined &&
+    (lowerer.proxyRevocableSymbols.has(declSymbol) ||
+      lowerer.proxySpreadSymbols.has(declSymbol) ||
+      lowerer.proxyPairMemberSymbols.has(declSymbol))
+  ) {
+    const init = lowerer.coerceToExpected(lowerer.lowerExprExpecting(decl.initializer!, DYN), DYN);
     const local = lowerer.declareLocal(decl.name, decl.name.text, DYN, isLet);
     return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
   }
@@ -8976,6 +9681,7 @@ export function lowerVarDecl(
   // A Proxy target's storage is the Proxy's own checked-dynamic property
   // table, whatever the checker infers for the literal.
   if (proxyTargetBinding) type = DYN;
+  if (proxyTaintedWrite) type = DYN;
   // `const made = new V()` where V is a mixin RESULT binding: the checker
   // types the value by the class expression the mixin body returns, but the
   // constructed value is that call site's INSTANTIATION. The binding keeps
@@ -8996,6 +9702,15 @@ export function lowerVarDecl(
     lowerer.dynStatCalls.has(withoutParentheses(decl.initializer))
   )
     type = DYN;
+  if (
+    !decl.type &&
+    !hasJsTypeAnnotation(decl) &&
+    init.type.kind === "dyn" &&
+    lowerer.dynPromptReads.has(withoutParenthesesNonNull(decl.initializer))
+  ) {
+    type = DYN;
+    if (declSymbol !== undefined) lowerer.jsWidenedBindings.add(declSymbol);
+  }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
     !decl.type &&
@@ -9382,6 +10097,25 @@ export function lowerVarDecl(
     if (js) type = js;
   }
   if (!type) lowerer.badType(decl.name, lowerer.typeOf(decl.name));
+  // A JavaScript `const m = new Map(seed)` the lowering built at the
+  // checked-dynamic slots its seed could prove: an entry spread the
+  // checker types as an ordinary array (an untyped `map(function () {
+  // return [k, v]; })` result) makes the inferred Map slot types a guess,
+  // and Node stores every entry's own key and value. The binding takes the
+  // layout its initializer actually has, like a checker-`any` const; an
+  // annotation, JSDoc or explicit type arguments keep their declared
+  // layout (lower-classes widens only the unannotated forms).
+  if (
+    type !== null &&
+    type.kind === "map" &&
+    init.type.kind === "map" &&
+    !typeEquals(type, init.type) &&
+    !isLet &&
+    isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+    !decl.type &&
+    !hasJsTypeAnnotation(decl)
+  )
+    type = init.type;
   let settledType: IrType = type;
   if (
     !isLet &&
@@ -9606,9 +10340,19 @@ export function lowerVarDecl(
         ? { ...expr, result: unwrapFinal(expr.result, replacement), type: replacement.type }
         : replacement;
     const value = finalValue(init);
-    if (value.kind === "dynCheck" && value.value.type.kind === "dyn") {
+    // A numeric slot over a value the lowering left checked-dynamic (`a - b`,
+    // `a & b`, `-a`, `~a`, `a++`, `o.v++` or `x -= b` over an `any` operand,
+    // or a call whose JavaScript result is dynamic): tsc infers Number, but
+    // BigInt operands answer a BigInt, so the binding keeps the value too.
+    const unchecked =
+      value.kind === "dynCheck" && value.value.type.kind === "dyn"
+        ? value.value
+        : value.type.kind === "dyn" && settledType.kind === "f64"
+          ? value
+          : undefined;
+    if (unchecked !== undefined) {
       settledType = DYN;
-      init = unwrapFinal(init, value.value);
+      init = unwrapFinal(init, unchecked);
       if (declSymbol !== undefined) {
         // Reads answer the stored value instead of narrowing it to the
         // checker's inferred type (isJsWidenedBinding in identifiers.ts).
@@ -10101,6 +10845,50 @@ function isJsPromiseStaticCall(value: IrExpr): boolean {
   return result.kind === "libCall" && result.fn === "promise.genericStatic";
 }
 
+/** The destination a fresh literal should build at when the declaration's
+ * slot supplies one and the checker's contextual type names a wider layout
+ * (an assertion or a satisfies target): the union slot whose arm the
+ * literal's written keys name, or the declared array layout. Undefined when
+ * the literal is not that shape or the contextual type already is the slot,
+ * so every other initializer keeps its current path. */
+function freshLiteralSlotTarget(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  slot: IrType | undefined,
+): IrType | undefined {
+  if (slot === undefined) return undefined;
+  let literal: ts.Expression = node;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(literal) ||
+      ts.isNonNullExpression(literal) ||
+      ts.isSatisfiesExpression(literal) ||
+      ts.isAsExpression(literal) ||
+      ts.isTypeAssertion(literal)
+    )
+      literal = literal.expression;
+    else break;
+  }
+  if (ts.isObjectLiteralExpression(literal) && slot.kind === "union") {
+    const def = lowerer.unions.get(slot.unionId);
+    const arm = def ? writtenKeysArm(lowerer, def, literalWrittenKeys(lowerer, literal)) : null;
+    return arm ? slot : undefined;
+  }
+  if (ts.isArrayLiteralExpression(literal) && slot.kind === "array") {
+    // Only a target the source names (an annotation, an assertion or a
+    // satisfies clause) can be wider than the literal's own layout. A binding
+    // the checker inferred from this literal has no contextual type, and its
+    // slot is the checker's reading of the same values: it can be narrower
+    // than they lower to (a missing array element reads undefined while it is
+    // typed as the element), so the literal keeps building its own layout.
+    const contextual = lowerer.checker.getContextualType(literal);
+    if (contextual === undefined) return undefined;
+    const mapped = lowerer.mapTypeOf(contextual);
+    return mapped && typeEquals(mapped, slot) ? undefined : slot;
+  }
+  return undefined;
+}
+
 function lowerVariableInitializer(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -10128,7 +10916,7 @@ function lowerVariableInitializer(
     // (`slot`: the binding's type where that is known before the
     // initializer lowers), so the binding holds it without an adapter.
     return ts.isArrayLiteralExpression(value) || ts.isConditionalExpression(value)
-      ? lowerer.lowerExprExpecting(node, expected)
+      ? lowerer.lowerExprExpecting(node, expected ?? freshLiteralSlotTarget(lowerer, node, slot))
       : lowerer.lowerAtSlot(node, slot);
   }
 
@@ -10162,7 +10950,10 @@ function lowerVariableInitializer(
     lowerer.chainRecvByNode.set(keyNode, lowerer.ensureString(optional, keyNode));
   }
   try {
-    return lowerer.lowerExprExpecting(node, expected);
+    return lowerer.lowerExprExpecting(
+      node,
+      expected ?? freshLiteralSlotTarget(lowerer, node, slot),
+    );
   } finally {
     for (const [keyNode, prior] of previous) {
       if (prior) lowerer.chainRecvByNode.set(keyNode, prior);
@@ -10235,32 +11026,39 @@ function jsObjectBindingExpands(
   const names = new Set(shape.fields.map((field) => field.name));
   let scope: ts.Node = decl;
   while (scope.parent && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
-  const aliases = new Set([symbol]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const collect = (node: ts.Node): void => {
-      if (
-        ts.isVariableDeclaration(node) &&
-        ts.isIdentifier(node.name) &&
-        node.initializer &&
-        !node.type &&
-        !hasJsTypeAnnotation(node)
-      ) {
-        const source = withoutParentheses(node.initializer);
-        const sourceSymbol = ts.isIdentifier(source)
-          ? lowerer.resolveValueSymbol(source)
-          : undefined;
-        const alias = lowerer.resolveValueSymbol(node.name);
-        if (sourceSymbol && aliases.has(sourceSymbol) && alias && !aliases.has(alias)) {
-          aliases.add(alias);
-          changed = true;
-        }
+  // The scope's alias edges (`const b = a` makes `b` an alias of `a`), read
+  // in one pass, then followed from `symbol`: a chain of aliases costs one
+  // walk of the scope, not one per alias it adds.
+  const annotated = jsTypeAnnotationMemo();
+  const edges = new Map<ts.Symbol, ts.Symbol[]>();
+  const collect = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      !node.type &&
+      !annotated(node)
+    ) {
+      const source = withoutParentheses(node.initializer);
+      const sourceSymbol = ts.isIdentifier(source) ? lowerer.resolveValueSymbol(source) : undefined;
+      const alias = lowerer.resolveValueSymbol(node.name);
+      if (sourceSymbol && alias) {
+        const targets = edges.get(sourceSymbol);
+        if (targets) targets.push(alias);
+        else edges.set(sourceSymbol, [alias]);
       }
-      ts.forEachChild(node, collect);
-    };
-    collect(scope);
-  }
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(scope);
+  const aliases = new Set([symbol]);
+  const pending = [symbol];
+  for (let index = 0; index < pending.length; index++)
+    for (const alias of edges.get(pending[index]!) ?? [])
+      if (!aliases.has(alias)) {
+        aliases.add(alias);
+        pending.push(alias);
+      }
   let expands = false;
   const property = (node: ts.Node): string | null | undefined => {
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node))
@@ -10341,36 +11139,86 @@ export function hasJsTypeAnnotation(decl: ts.VariableDeclaration): boolean {
   const list = decl.parent;
   const statement = list?.parent;
   if (!statement) return false;
-  const source = ts.getSourceFileOfNode(decl);
-  // An earlier declarator's cast of `void <literal>` (the spelling the
-  // file-system shadow serves for `var v = void 0`, js-void-initializers.ts)
-  // types that initializer: its comment is not an annotation of the
-  // declarators after it.
+  if (!ts.isVariableDeclarationList(list))
+    return ts.sourceTextRangeMatches(
+      ts.getSourceFileOfNode(decl),
+      statement.pos,
+      ts.tokenStartOfNode(decl),
+      /@type\b/,
+      ts.LEADING_SPAN,
+    );
+  return jsTypeAnnotatedDeclarators(list, decl).at(-1) ?? false;
+}
+
+/** hasJsTypeAnnotation for each declarator of `list` in order, up to and
+ * including `last` (all of them without it), in one pass over the list's
+ * text: the text that leads up to a declarator is the text that leads up to
+ * the one before it, that declarator, and what follows it, so each stretch
+ * is read once. An earlier declarator's cast of `void <literal>` (the
+ * spelling the file-system shadow serves for `var v = void 0`,
+ * js-void-initializers.ts) types that initializer: its comment is not an
+ * annotation of the declarators after it, so the text read starts again
+ * after it, but an annotation before it still speaks for every later one. */
+export function jsTypeAnnotatedDeclarators(
+  list: ts.VariableDeclarationList,
+  last?: ts.VariableDeclaration,
+): boolean[] {
+  const answers: boolean[] = [];
+  const statement = list.parent;
+  if (!statement) return answers;
+  const source = ts.getSourceFileOfNode(list);
+  // `from` is where the text not read yet starts: the end of a token (the
+  // statement's `pos` or a void cast's end) or a declarator's first token.
   let from = statement.pos;
-  if (ts.isVariableDeclarationList(list) && list.declarations.nodes[0] !== decl) {
-    for (const earlier of list.declarations.nodes) {
-      if (earlier === decl) break;
-      if (!isVoidLiteralCast(earlier.initializer)) continue;
-      if (
-        ts.sourceTextRangeMatches(
-          source,
-          from,
-          ts.tokenStartOfNode(earlier),
-          /@type\b/,
-          ts.LEADING_SPAN,
-        )
-      )
-        return true;
-      from = earlier.end;
+  let span = ts.LEADING_SPAN;
+  // An `@type` since the start or the last void cast: it annotates the
+  // declarators until the next void cast...
+  let seen = false;
+  // ...and one before a void cast annotates every declarator after it.
+  let sticky = false;
+  for (const decl of list.declarations.nodes) {
+    if (!sticky && !seen) {
+      const start = ts.tokenStartOfNode(decl);
+      seen = ts.sourceTextRangeMatches(source, from, start, /@type\b/, span);
+      from = start;
+      span = ts.UP_TO_TOKEN_SPAN;
+    }
+    answers.push(sticky || seen);
+    if (decl === last) break;
+    if (!sticky && isVoidLiteralCast(decl.initializer)) {
+      sticky = seen;
+      seen = false;
+      from = decl.end;
+      span = ts.LEADING_SPAN;
     }
   }
-  return ts.sourceTextRangeMatches(
-    source,
-    from,
-    ts.tokenStartOfNode(decl),
-    /@type\b/,
-    ts.LEADING_SPAN,
-  );
+  return answers;
+}
+
+/** hasJsTypeAnnotation through a memo kept for one analysis: the first
+ * question about a declarator of a list answers every declarator of that
+ * list in one pass (jsTypeAnnotatedDeclarators), so a walk that asks about
+ * many declarators of one long list reads its text once instead of once per
+ * declarator. Keep the memo no longer than the analysis that made it. */
+export function jsTypeAnnotationMemo(
+  onListRead?: (declarators: number) => void,
+): (decl: ts.VariableDeclaration) => boolean {
+  const answers = new Map<ts.Node, boolean>();
+  return (decl) => {
+    let answer = answers.get(decl);
+    if (answer !== undefined) return answer;
+    const list = decl.parent;
+    if (list !== undefined && ts.isVariableDeclarationList(list)) {
+      const listAnswers = jsTypeAnnotatedDeclarators(list);
+      const declarations = list.declarations.nodes;
+      for (let index = 0; index < declarations.length; index++)
+        answers.set(declarations[index]!, listAnswers[index] ?? false);
+      onListRead?.(declarations.length);
+    }
+    answer = answers.get(decl) ?? hasJsTypeAnnotation(decl);
+    answers.set(decl, answer);
+    return answer;
+  };
 }
 
 /** Whether shape inference typed the declaration (an `@type` tag in a
@@ -10853,6 +11701,19 @@ function lowerDynSwitch(
         "switch case values that cannot compare strictly with 'unknown'",
       );
     }
+    // A string, number or boolean test compares with the discriminant's
+    // payload in place, as `value === "literal"` does: boxing the test
+    // allocated a dyn for every case the switch passed through.
+    const scalar = test.type.kind;
+    if (scalar === "string" || scalar === "f64" || scalar === "bool") {
+      return {
+        kind: "dynScalarEq",
+        left: stableDisc,
+        right: test,
+        type: BOOL,
+        loc: locOf(expression),
+      };
+    }
     return {
       kind: "dynScalarEq",
       left: stableDisc,
@@ -11101,6 +11962,8 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
     lowerer.isProcessEnv(target.expression) ||
     heldEnvValueType(lowerer, target.expression) !== null
   ) {
+    if (ts.isElementAccessExpression(target))
+      refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
     // A dynamic key keeps Node's delete trap semantics: a Symbol removes
     // nothing (and never converts), anything else ToStrings first.
     if (
@@ -11303,7 +12166,7 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
   // A typed handle in a program that adds properties to handles: the
   // delete removes an entry of its property table (scr_dyn_handle_props.c).
   {
-    const boxed = boxedHandleReceiver(lowerer, obj);
+    const boxed = boxedHandleDeleteReceiver(lowerer, obj);
     if (boxed) {
       const strict = { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc } as const;
       if (ts.isElementAccessExpression(target)) {
@@ -12924,6 +13787,10 @@ export function lowerExprStatement(
           const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
           if (abortWrite) return { kind: "exprStmt", expr: abortWrite, loc: locOf(expr) };
         }
+        {
+          const perfWrite = lowerPerfHandlerWrite(lowerer, expr.left, expr.right);
+          if (perfWrite) return { kind: "exprStmt", expr: perfWrite, loc: locOf(expr) };
+        }
         // The writable Event accessors on Event subclass instances.
         {
           const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);
@@ -13208,6 +14075,19 @@ export function lowerExprStatement(
             if (holdsCompiledPromise(lowerer, expr.left.expression))
               return compiledPromiseMemberWrite(lowerer, expr.left, expr.right);
             const loc = locOf(expr);
+            if (knownDictionaryWrite(lowerer, expr.left.expression, expr.right))
+              return {
+                kind: "exprStmt",
+                expr: lowerKnownDictionaryWrite(
+                  lowerer,
+                  expr.left.expression,
+                  recv,
+                  expr.left.name.text,
+                  expr.right,
+                  loc,
+                ),
+                loc,
+              };
             const key: IrExpr = {
               kind: "strLit",
               value: expr.left.name.text,
@@ -13508,11 +14388,33 @@ export function lowerExprStatement(
           if (
             recv &&
             (recv.type.kind === "dyn" ||
+              // A class constructor's `prototype` is non-writable: Node
+              // evaluates the receiver and the value, then throws a TypeError
+              // from the store. The runtime's class function table keeps the
+              // slot non-writable, so the checked store produces exactly that
+              // throw (and a plain function held by the slot keeps JS's
+              // writable behavior). Compile it instead of refusing the build:
+              // the throw happens only where Node's does.
+              (expr.left.name.text === "prototype" && recv.type.kind === "classval") ||
               (isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
                 recv.type.kind === "union" &&
                 lowerer.dynConvertible(recv.type)))
           ) {
             const loc = locOf(expr);
+            if (knownDictionaryWrite(lowerer, expr.left.expression, expr.right)) {
+              return {
+                kind: "exprStmt",
+                expr: lowerKnownDictionaryWrite(
+                  lowerer,
+                  expr.left.expression,
+                  recv,
+                  expr.left.name.text,
+                  expr.right,
+                  loc,
+                ),
+                loc,
+              };
+            }
             return {
               kind: "exprStmt",
               expr: {
@@ -15367,15 +16269,18 @@ function lowerAssignTargetInto(
         return;
       }
     } else if (recvT?.kind === "record") {
-      // Tuple positions and LITERAL declared record keys are field
-      // writes (the element-write lowering's own rule); runtime keys
+      // Tuple positions and a constant key naming a declared field are
+      // field writes (the element-write lowering's own rule); runtime keys
       // keep the fence below.
       const shape = lowerer.shapes.get(recvT.shapeId);
-      const litKey =
-        ts.isStringLiteralLike(t.argumentExpression) || ts.isNumericLiteral(t.argumentExpression)
-          ? lowerer.foldedStringKeyOf(t.argumentExpression)
-          : null;
-      const field = litKey !== null ? shape?.fields.find((f) => f.name === litKey) : undefined;
+      // The same constant-key resolution a plain keyed write makes: a
+      // syntactic literal AND a pure expression whose checker type proves
+      // one property name (a literal-typed const, a folded template) spell
+      // one key. The declared field must win for both — otherwise the
+      // folded key would write an overflow entry that shadows the field and
+      // skips the field's own type validation.
+      const keyText = lowerer.foldedStringKeyOf(t.argumentExpression);
+      const field = keyText !== null ? shape?.fields.find((f) => f.name === keyText) : undefined;
       if (field) {
         const obj = lowerer.lowerExpr(t.expression);
         if (obj.type.kind === "record") {
@@ -15388,6 +16293,60 @@ function lowerAssignTargetInto(
             shapeId: recvT.shapeId,
             field: field.name,
             value,
+            loc,
+          });
+          return;
+        }
+      }
+      if (shape?.indexValue !== undefined) {
+        // An index-signature key (`for (dict["k"] of xs)`): the same keyed
+        // write `dict["k"] = v` makes, through the overflow entry. A
+        // constant key naming no declared field can only hit the overflow,
+        // so no collision with a declared field is validated; a runtime
+        // key may name any field, so every field must be able to take the
+        // index signature's value (the same gate the plain keyed write
+        // makes, and a fence rather than an IR the validator rejects).
+        const overflowOnly = keyText !== null;
+        const writable =
+          overflowOnly ||
+          (shape.indexValue.kind === "dyn"
+            ? shape.fields.every((f) => lowerer.dynConvertible(f.type))
+            : shape.fields.every((f) => typeEquals(f.type, shape.indexValue!)));
+        if (!writable) {
+          lowerer.unsupported(
+            "SC1090",
+            t,
+            `dynamic keyed writes to '${lowerer.fmt(recvT)}' (a declared field's type cannot take the index signature's value at runtime)`,
+          );
+        }
+        const obj = lowerer.lowerExpr(t.expression);
+        if (obj.type.kind === "record") {
+          const recv = lowerer.declareHiddenLocal("%dtRecv", obj.type);
+          out.push({ kind: "varDecl", localId: recv.id, init: obj, loc });
+          let key: IrExpr;
+          if (keyText !== null) {
+            key = { kind: "strLit", value: keyText, type: STRING, loc };
+          } else {
+            key = lowerer.lowerExpr(t.argumentExpression);
+            if (key.type.kind !== "string") {
+              lowerer.unsupported("SC1090", t.argumentExpression, "indexing with non-string keys");
+            }
+            const idx = lowerer.declareHiddenLocal("%dtIdx", STRING);
+            out.push({ kind: "varDecl", localId: idx.id, init: key, loc });
+            key = varRef(idx.id, STRING, loc);
+          }
+          const value = lowerer.intoIndexValueSlot(
+            valueOf(shape.indexValue),
+            shape.indexValue,
+            blame,
+          );
+          out.push({
+            kind: "recordKeySet",
+            obj: { kind: "varRef", localId: recv.id, type: obj.type, loc },
+            shapeId: recvT.shapeId,
+            key,
+            value,
+            ...(overflowOnly ? { overflowOnly: true as const } : {}),
             loc,
           });
           return;
@@ -15432,6 +16391,53 @@ function lowerAssignTargetInto(
     targetNode,
     "destructuring assignment to targets with no static write form (assign a variable, then write the parts out)",
   );
+}
+
+/** The writes a for-of/for-in head's non-declaration target makes for one
+ * element (or key): a pre-declared binding, a destructuring assignment, or a
+ * member write (a typed field, an array or bytes element, a tuple position,
+ * or a checked-dynamic member). The value is read before the target's
+ * reference is evaluated, as Node's assignment does after it obtains the
+ * iteration value. Null when the target has no static write form. */
+export function loopTargetWrites(
+  lowerer: Lowerer,
+  target: ts.Expression,
+): ((value: IrExpr) => IrStmt[]) | null {
+  let t: ts.Node = target;
+  while (ts.isParenthesizedExpression(t)) t = t.expression;
+  const loc = locOf(t);
+  if (ts.isObjectLiteralExpression(t) || ts.isArrayLiteralExpression(t))
+    return (value) => [
+      lowerDestructuringAssign(
+        lowerer,
+        t as ts.ArrayLiteralExpression | ts.ObjectLiteralExpression,
+        value,
+        t,
+        loc,
+      ),
+    ];
+  if (ts.isIdentifier(t)) {
+    const writable = lowerer.resolveWritable(t);
+    if (writable === null) return null;
+    return (value) => [
+      {
+        kind: "assign",
+        localId: writable.id,
+        value: lowerer.coerceInto(t as ts.Expression, value, writable.type),
+        loc,
+      },
+    ];
+  }
+  if (
+    (ts.isPropertyAccessExpression(t) && !t.questionDotToken) ||
+    (ts.isElementAccessExpression(t) && !t.questionDotToken)
+  )
+    return (value) => {
+      const out: IrStmt[] = [];
+      lowerAssignTargetInto(lowerer, out, t as ts.Expression, t, null, () => value, true);
+      return out;
+    };
+  return null;
 }
 
 function destructAssignPiece(
@@ -15508,6 +16514,10 @@ function lowerArrayAssignInto(
   literalSource = false,
 ): void {
   let srcType = tmpRef().type;
+  // Only an array source can be grown by a target's or a default's side
+  // effects; a string splits into a fresh chars array below, and a tuple,
+  // bytes, or checked-dynamic source has its own read discipline.
+  const sourceCanGrow = srcType.kind === "array";
   // A STRING source (`[a, b] = s`): the declaration path's rule in
   // assignment position — the string iterator's code-point split
   // (str.codePoints, astral characters whole) into a hidden chars array,
@@ -15645,8 +16655,30 @@ function lowerArrayAssignInto(
     const elemType = (srcType as IrType & { kind: "array" }).elem;
     return arrayValueRead(lowerer, tmpRef(), numLit(i, locOf(at)), elemType, locOf(at));
   };
+  // Track exhaustion before a target reference, default, or setter can
+  // obscure it. A read steps after evaluating its receiver and key, and an
+  // elision steps without reading an element.
+  const latchStart =
+    sourceCanGrow && elemsRef === null && !isTuple
+      ? arrayLatchStart(elements.map(assignmentElementEffects))
+      : -1;
+  const done = latchStart < 0 ? null : declareDestructuringDoneFlag(lowerer, loc, out);
   elements.forEach((el, i) => {
-    if (ts.isOmittedExpression(el)) return; // elision: position consumed, nothing assigned
+    const stepInRange = (): IrExpr | null =>
+      done !== null && i >= latchStart
+        ? destructuringPositionInRange(
+            lowerer,
+            out,
+            done,
+            () => arrayLengthRead(tmpRef(), locOf(el)),
+            i,
+            locOf(el),
+          )
+        : null;
+    if (ts.isOmittedExpression(el)) {
+      stepInRange();
+      return;
+    }
     let targetNode: ts.Expression = el;
     let defaultNode: ts.Expression | null = null;
     let isRest = false;
@@ -15676,6 +16708,9 @@ function lowerArrayAssignInto(
     // latter receive null: no single binding type exists there, and
     // defaults on nested targets fence in the shared machinery).
     const readOf = (targetT: IrType | null): IrExpr => {
+      // The iterator step: lowerAssignTargetInto calls readOf once, after it
+      // emitted the target's reference.
+      const inRange = stepInRange();
       if (isRest) {
         if (srcType.kind === "bytes") {
           const all: IrExpr = {
@@ -15695,7 +16730,7 @@ function lowerArrayAssignInto(
             loc: locOf(el),
           };
         }
-        return isTuple
+        const tail = isTuple
           ? tupleTailValue(
               lowerer,
               el,
@@ -15706,6 +16741,17 @@ function lowerArrayAssignInto(
               targetT,
             )
           : arrayRestValue(tmpRef(), i, srcType, locOf(el));
+        // A done iterator's tail is empty, whatever the source grew to.
+        if (!inRange) return tail;
+        const freshTail: IrType = tail.type;
+        return {
+          kind: "ternary",
+          cond: inRange,
+          then: tail,
+          else_: { kind: "arrayLit", elems: [], type: freshTail, loc: locOf(el) },
+          type: freshTail,
+          loc: locOf(el),
+        };
       }
       if (
         isTuple &&
@@ -15724,6 +16770,7 @@ function lowerArrayAssignInto(
       // position carries the bounds test (past the end JS reads
       // undefined where the plain read would trap).
       let read = elemRead(i, el);
+      if (inRange) read = latchedArrayRead(lowerer, read, inRange) ?? read;
       if (defaultNode !== null) {
         if (read.type.kind === "dyn") {
           const boundary = read.type;
@@ -15764,6 +16811,7 @@ function lowerArrayAssignInto(
                 srcType.kind === "bytes" ? F64 : (srcType as IrType & { kind: "array" }).elem,
                 targetT,
                 out,
+                inRange ?? undefined,
               );
         }
       }
@@ -15814,6 +16862,70 @@ function isUntypedIterable(lowerer: Lowerer, node: ts.Expression): boolean {
   const type = lowerer.typeOf(node);
   if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
   return lowerer.mapTypeOf(type)?.kind === "dyn";
+}
+
+function collectionIteratorCall(
+  lowerer: Lowerer,
+  head: ts.Expression,
+): { proj: ForOfIterProjection; receiver: ts.Expression } | null {
+  if (
+    !ts.isCallExpression(head) ||
+    head.arguments.nodes.length !== 0 ||
+    head.questionDotToken ||
+    !ts.isPropertyAccessExpression(head.expression) ||
+    head.expression.questionDotToken
+  )
+    return null;
+  const name = head.expression.name.text;
+  if (name !== "keys" && name !== "values" && name !== "entries") return null;
+  if (
+    !lowerer.isStdlibMember(head.expression) ||
+    shadowedCollectionMember(lowerer, head.expression)
+  )
+    return null;
+  return { proj: name, receiver: head.expression.expression };
+}
+
+function lowerForAwaitCollection(
+  lowerer: Lowerer,
+  stmt: ts.ForOfStatement,
+  labels?: string[],
+): IrStmt | null {
+  if (!lowerer.ctx.isAsync || isJsSourceFile(stmt.getSourceFile())) return null;
+  let head: ts.Expression = stmt.expression;
+  while (ts.isParenthesizedExpression(head)) head = head.expression;
+  const view = collectionIteratorCall(lowerer, head);
+  const source = view === null ? head : view.receiver;
+  const sourceT = lowerer.mapTypeOf(lowerer.typeOf(source));
+  if (sourceT === null) return null;
+  if (sourceT.kind === "string") {
+    if (view !== null) return null;
+    return lowerForOfString(lowerer, stmt, lowerer.lowerExpr(source), labels, true);
+  }
+  if (sourceT.kind !== "set" && sourceT.kind !== "map") return null;
+  const proj = view === null ? undefined : view.proj;
+  const yieldsPair =
+    sourceT.kind === "map" ? proj === undefined || proj === "entries" : proj === "entries";
+  const yielded = yieldsPair
+    ? null
+    : sourceT.kind === "map"
+      ? proj === "keys"
+        ? sourceT.key
+        : sourceT.value
+      : sourceT.elem;
+  if (yielded !== null && !nonThenable(lowerer, yielded)) {
+    lowerer.unsupported(
+      "SC1070",
+      stmt.expression,
+      `for-await over ${sourceT.kind === "map" ? "Map" : "Set"} values that may be promises or thenables`,
+    );
+  }
+  const container = lowerer.lowerExpr(source);
+  if (container.type.kind === "map")
+    return lowerForOfMap(lowerer, stmt, container, container.type, proj, true, labels);
+  if (container.type.kind === "set")
+    return lowerForOfSet(lowerer, stmt, container, container.type, proj, true, labels);
+  return null;
 }
 
 /** `for (const x of map.get(k) ?? [])`: the receiver's checker type is one
@@ -15977,6 +17089,8 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     if (dynStream) return dynStream;
     const builtin = lowerForAwaitBuiltin(lowerer, stmt);
     if (builtin) return builtin;
+    const collection = lowerForAwaitCollection(lowerer, stmt, labels);
+    if (collection) return collection;
     // An untyped value (a JavaScript async generator whose recursive
     // return the checker types `any`): a compiled async generator steps
     // natively; any other value takes the checked-dynamic async protocol.
@@ -16073,25 +17187,18 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   // applied (JS's container iterators are live views, so the desugar's
   // add-visited/delete-skipped contract is the iterator's own). Stored
   // iterator OBJECTS still have no lowering — the drain-hint fence
-  // stays for every other position.
+  // stays for every other position. A member the program's JavaScript gave
+  // the collection (a grant) is no builtin view: the head keeps the
+  // ordinary lowering, which dispatches the call through the handle's box.
   {
     let src: ts.Expression = stmt.expression;
     while (ts.isParenthesizedExpression(src)) src = src.expression;
-    if (
-      ts.isCallExpression(src) &&
-      src.arguments.nodes.length === 0 &&
-      !src.questionDotToken &&
-      ts.isPropertyAccessExpression(src.expression) &&
-      !src.expression.questionDotToken &&
-      (src.expression.name.text === "keys" ||
-        src.expression.name.text === "values" ||
-        src.expression.name.text === "entries") &&
-      lowerer.isStdlibMember(src.expression)
-    ) {
-      const proj = src.expression.name.text as ForOfIterProjection;
-      const recv = lowerer.mapTypeOf(lowerer.typeOf(src.expression.expression));
+    const view = collectionIteratorCall(lowerer, src);
+    if (view) {
+      const { proj, receiver } = view;
+      const recv = lowerer.mapTypeOf(lowerer.typeOf(receiver));
       if (recv?.kind === "map" || recv?.kind === "set") {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "map") {
           return lowerForOfMap(lowerer, stmt, container, container.type, proj);
         }
@@ -16102,18 +17209,13 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       // URLSearchParams projections ride the same head-consumed rule:
       // the live index walk with the projection applied.
       if (recv?.kind === "searchParams") {
-        return lowerForOfSearchParams(
-          lowerer,
-          stmt,
-          lowerer.lowerExpr(src.expression.expression),
-          proj,
-        );
+        return lowerForOfSearchParams(lowerer, stmt, lowerer.lowerExpr(receiver), proj);
       }
       // ARRAY keys()/entries() projections: the live index walk yielding
       // the index or the [index, element] pair.
       // `values` falls through to the receiver unwrap below.
       if (recv?.kind === "array" && (proj === "keys" || proj === "entries")) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "array") {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -16126,7 +17228,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
         lowerer.shapes.get(recv.shapeId)?.tuple &&
         (proj === "keys" || proj === "entries")
       ) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "record" && lowerer.shapes.get(container.type.shapeId)?.tuple) {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -16135,7 +17237,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       // Their fixed length makes the walk simpler, but the yielded keys
       // and [key, numeric value] pairs are identical to Array's.
       if (recv?.kind === "bytes" && (proj === "keys" || proj === "entries")) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "bytes") {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -16484,30 +17586,6 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
         if (arm?.kind === "promise") promiseElem = arm;
       }
     }
-    const nonThenable = (type: IrType): boolean => {
-      if (type.kind === "union") {
-        const arms = lowerer.unions.get(type.unionId)?.arms;
-        return arms !== undefined && arms.every(nonThenable);
-      }
-      if (type.kind === "record") {
-        const shape = lowerer.shapes.get(type.shapeId);
-        return (
-          shape !== undefined &&
-          !shape.indexValue &&
-          !shape.fields.some((field) => field.name === "then")
-        );
-      }
-      return (
-        type.kind === "f64" ||
-        type.kind === "bigint" ||
-        type.kind === "string" ||
-        type.kind === "bool" ||
-        type.kind === "symbol" ||
-        type.kind === "array" ||
-        type.kind === "undefinedT" ||
-        type.kind === "nullT"
-      );
-    };
     if (
       promiseElem &&
       yieldedT.kind === "union" &&
@@ -16515,7 +17593,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     ) {
       awaitPromiseTag = lowerer.armTag(yieldedT.unionId, promiseElem);
       elemValueT = lowerer.withUndefinedArm(promiseElem.inner);
-    } else if (!nonThenable(elementType)) {
+    } else if (!nonThenable(lowerer, elementType)) {
       lowerer.unsupported(
         "SC1070",
         stmt.expression,
@@ -16815,49 +17893,25 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     };
   };
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    // `for (x of xs)` over a PRE-DECLARED writable binding: JS assigns
-    // the existing binding once per pass — one shared binding across
-    // iterations, exactly the `var` loop-variable story (and where such
-    // heads usually come from). Identifier targets lower as the
-    // per-iteration assign; destructuring heads run the destructuring-
-    // assignment machinery on the element once per pass; member-write
-    // targets keep the fence.
-    let target: ts.Node = stmt.initializer;
-    while (ts.isParenthesizedExpression(target)) target = target.expression;
-    if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target)) {
-      const elemType = elemValueT;
-      const loc = locOf(target);
-      const tmp = lowerer.declareHiddenLocal("%vof", elemType);
-      const elemRef: IrExpr = { kind: "varRef", localId: tmp.id, type: elemType, loc };
-      const assigns: IrStmt = lowerDestructuringAssign(lowerer, target, elemRef, target, loc);
-      const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
-      return forValues(tmp.id, [assigns, ...body]);
-    }
-    if (ts.isIdentifier(target)) {
-      const writable = lowerer.resolveWritable(target);
-      if (writable) {
-        const elemType = elemValueT;
-        const loc = locOf(target);
-        const tmp = lowerer.declareHiddenLocal("%vof", elemType);
-        const write: IrStmt = {
-          kind: "assign",
-          localId: writable.id,
-          value: lowerer.coerceInto(
-            target,
-            { kind: "varRef", localId: tmp.id, type: elemType, loc },
-            writable.type,
-          ),
-          loc,
-        };
-        const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
-        return forValues(tmp.id, [write, ...body]);
-      }
-    }
-    lowerer.unsupported(
-      "SC1090",
-      stmt.initializer,
-      "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
-    );
+    // `for (x of xs)` over a PRE-DECLARED writable binding: JS assigns the
+    // existing binding once per pass — one shared binding across iterations,
+    // exactly the `var` loop-variable story. A destructuring head runs the
+    // assignment machinery on the element; a member target (`o.p`, `o[i]`)
+    // writes that member once per pass.
+    const head = stmt.initializer as ts.Expression;
+    const writes = loopTargetWrites(lowerer, head);
+    if (writes === null)
+      lowerer.unsupported(
+        "SC1090",
+        head,
+        "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
+      );
+    const elemType = elemValueT;
+    const loc = locOf(head);
+    const tmp = lowerer.declareHiddenLocal("%vof", elemType);
+    const elemRef: IrExpr = { kind: "varRef", localId: tmp.id, type: elemType, loc };
+    const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
+    return forValues(tmp.id, [...writes(elemRef), ...body]);
   }
   const list = stmt.initializer;
   const resourceLoop = (list.flags & ts.NodeFlags.Using) !== 0;
@@ -17033,22 +18087,20 @@ function lowerForOfStoredNumericIterator(
   },
   labels?: string[],
 ): IrStmt {
-  let exprTarget: { id: string; type: IrType } | null = null;
+  let exprWrites: ((value: IrExpr) => IrStmt[]) | null = null;
   let exprTargetNode: ts.Identifier | null = null;
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    let target: ts.Node = stmt.initializer;
+    const head = stmt.initializer as ts.Expression;
+    let target: ts.Node = head;
     while (ts.isParenthesizedExpression(target)) target = target.expression;
-    if (ts.isIdentifier(target)) {
-      exprTarget = lowerer.resolveWritable(target);
-      exprTargetNode = target;
-    }
-    if (!exprTarget) {
+    if (ts.isIdentifier(target)) exprTargetNode = target;
+    exprWrites = loopTargetWrites(lowerer, head);
+    if (exprWrites === null)
       lowerer.unsupported(
         "SC1090",
-        stmt.initializer,
-        "for-of over a stored numeric iterator assigning anything but a pre-declared identifier",
+        head,
+        "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
       );
-    }
   }
   const list = ts.isVariableDeclarationList(stmt.initializer) ? stmt.initializer : null;
   if (list && (list.flags & ts.NodeFlags.Using) !== 0) {
@@ -17119,15 +18171,16 @@ function lowerForOfStoredNumericIterator(
 
   lowerer.scopes.push(new Map());
   try {
-    const varTarget = exprTarget ?? (decl ? forOfVarTarget(lowerer, decl) : null);
-    const value = varTarget
-      ? lowerer.declareHiddenLocal("%numiterValue", valueT)
-      : lowerer.declareLocal(
-          decl!.name as ts.Identifier,
-          (decl!.name as ts.Identifier).text,
-          valueT,
-          isLet,
-        );
+    const varTarget = decl ? forOfVarTarget(lowerer, decl) : null;
+    const value =
+      varTarget || exprWrites
+        ? lowerer.declareHiddenLocal("%numiterValue", valueT)
+        : lowerer.declareLocal(
+            decl!.name as ts.Identifier,
+            (decl!.name as ts.Identifier).text,
+            valueT,
+            isLet,
+          );
     if (!varTarget && valueT.kind === "union") {
       const root = lowerer.runtimeOptionalRootOf(value);
       lowerer.runtimeOptionalLocals.add(root);
@@ -17186,7 +18239,9 @@ function lowerForOfStoredNumericIterator(
               loc,
             } satisfies IrStmt,
           ]
-        : []),
+        : exprWrites
+          ? exprWrites(valueRef)
+          : []),
     ];
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
     return {
@@ -17317,7 +18372,8 @@ function lowerForOfMatchAll(
       },
     ];
     const sym = lowerer.checker.getSymbolAtLocation(name);
-    if (sym) lowerer.matchAllIndexBindings.set(sym, { idxsLocalId, curLocalId: cur.id });
+    if (sym)
+      lowerer.matchAllIndexBindings.set(sym, { idxsLocalId, curLocalId: cur.id, ctx: lowerer.ctx });
     let body: IrStmt[];
     try {
       body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement));
@@ -17399,24 +18455,23 @@ function lowerForOfClassIterator(
   cit: ClassIteratorInfo,
   labels?: string[],
 ): IrStmt {
-  let exprTarget: { id: string; type: IrType } | null = null;
+  let exprWrites: ((value: IrExpr) => IrStmt[]) | null = null;
   let exprTargetNode: ts.Identifier | null = null;
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    // `for (v of new MyStringIterator)` over a PRE-DECLARED identifier:
-    // assign the existing binding per pass (the string head's rule).
-    let target: ts.Node = stmt.initializer;
+    // `for (v of new MyStringIterator)` over a PRE-DECLARED target: a
+    // binding assign, a destructuring assignment, or a member write runs
+    // once per pass (the string head's rule).
+    const head = stmt.initializer as ts.Expression;
+    let target: ts.Node = head;
     while (ts.isParenthesizedExpression(target)) target = target.expression;
-    if (ts.isIdentifier(target)) {
-      exprTarget = lowerer.resolveWritable(target);
-      exprTargetNode = target;
-    }
-    if (!exprTarget) {
+    if (ts.isIdentifier(target)) exprTargetNode = target;
+    exprWrites = loopTargetWrites(lowerer, head);
+    if (exprWrites === null)
       lowerer.unsupported(
         "SC1090",
-        stmt.initializer,
-        "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
+        head,
+        "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
       );
-    }
   }
   const list = ts.isVariableDeclarationList(stmt.initializer) ? stmt.initializer : null;
   if (list && (list.flags & ts.NodeFlags.Using) !== 0) {
@@ -17453,10 +18508,9 @@ function lowerForOfClassIterator(
             },
           ]
         : [];
-    const varTarget =
-      exprTarget ?? (decl !== null && pattern === null ? forOfVarTarget(lowerer, decl) : null);
+    const varTarget = decl !== null && pattern === null ? forOfVarTarget(lowerer, decl) : null;
     const x =
-      varTarget || pattern
+      varTarget || pattern || exprWrites
         ? lowerer.declareHiddenLocal("%vof", cit.valueT)
         : lowerer.declareLocal(
             decl!.name as ts.Identifier,
@@ -17513,6 +18567,13 @@ function lowerForOfClassIterator(
         },
         loc,
       },
+      // The iterator is open from the moment next() yields a value: Node's
+      // IteratorClose runs return() when the loop head's own work throws —
+      // a setter the assignment target calls, a computed key, a
+      // destructuring target — so the close flag must be clear before the
+      // target is written, not after. (A next() that throws keeps it set:
+      // there is no open iterator to close then.)
+      ...setDone(false),
       ...(varTarget
         ? [
             {
@@ -17522,8 +18583,9 @@ function lowerForOfClassIterator(
               loc,
             } satisfies IrStmt,
           ]
-        : []),
-      ...setDone(false),
+        : exprWrites
+          ? exprWrites(xRef)
+          : []),
       // A destructuring loop variable binds from the value just read, in
       // the body's own control flow: an abrupt completion there (a trapping
       // position read, a throwing default) closes the iterator like the
@@ -17624,6 +18686,7 @@ function lowerForOfDyn(
   needsClose.mutable = true;
   const error = lowerer.declareHiddenLocal("%dofError", CAUGHT);
   const syncIterator = asyncLoop ? lowerer.declareHiddenLocal("%dofSync", BOOL) : null;
+  const array = asyncLoop ? null : arrayLoop(lowerer);
   lowerer.untypedLoops.set(generator, {
     kind: generator.id,
     value: value.id,
@@ -17654,11 +18717,11 @@ function lowerForOfDyn(
     type: DYN,
     loc,
   });
-  const call = (callee: IrExpr): IrExpr =>
+  const call = (callee: IrExpr, receiver: IrExpr): IrExpr =>
     check({
       kind: "dynCall",
       callee,
-      receiver: varRef(iterator.id, DYN, loc),
+      receiver,
       calleeName: "iterator method",
       args: [],
       type: DYN,
@@ -17670,11 +18733,11 @@ function lowerForOfDyn(
     value: { kind: "boolLit", value, type: BOOL, loc },
     loc,
   });
-  const close = (): IrStmt[] => [
+  const closeWith = (target: IrExpr): IrStmt[] => [
     {
       kind: "varDecl",
       localId: returned.id,
-      init: get(varRef(iterator.id, DYN, loc), "return"),
+      init: get(target, "return"),
       loc,
     },
     {
@@ -17702,14 +18765,14 @@ function lowerForOfDyn(
                 awaitDyn({
                   kind: "dynCall",
                   callee: varRef(returned.id, DYN, loc),
-                  receiver: varRef(iterator.id, DYN, loc),
+                  receiver: target,
                   calleeName: "iterator method",
                   args: [],
                   type: DYN,
                   loc,
                 }),
               )
-            : call(varRef(returned.id, DYN, loc)),
+            : call(varRef(returned.id, DYN, loc), target),
           loc,
         },
         // A synchronous iterator's return() result is read as the
@@ -17738,37 +18801,39 @@ function lowerForOfDyn(
       loc,
     },
   ];
+  const close = (): IrStmt[] => {
+    const original = varRef(iterator.id, DYN, loc);
+    if (array === null) return closeWith(original);
+    const receiver = lowerer.declareHiddenLocal("%dofCloseIterator", DYN);
+    return [
+      {
+        kind: "varDecl",
+        localId: receiver.id,
+        init: iteratorForClose(array, original, loc),
+        loc,
+      },
+      ...closeWith(varRef(receiver.id, DYN, loc)),
+    ];
+  };
   const elemInit = (): IrExpr => varRef(value.id, DYN, loc);
   lowerer.scopes.push(new Map());
   try {
     const binds: IrStmt[] = [];
     if (!ts.isVariableDeclarationList(stmt.initializer)) {
-      // Pre-declared heads: identifier targets assign the existing
-      // binding once per pass (JS's shared-binding rule); literal
-      // patterns run the destructuring-assignment machinery over the
-      // dyn element; member targets keep the fence.
-      let target: ts.Node = stmt.initializer;
-      while (ts.isParenthesizedExpression(target)) target = target.expression;
-      const tmp = lowerer.declareHiddenLocal("%vof", DYN);
-      binds.push({ kind: "varDecl", localId: tmp.id, init: elemInit(), loc });
-      const elemRef: IrExpr = { kind: "varRef", localId: tmp.id, type: DYN, loc };
-      if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target)) {
-        binds.push(lowerDestructuringAssign(lowerer, target, elemRef, target, loc));
-      } else if (ts.isIdentifier(target) && lowerer.resolveWritable(target)) {
-        const writable = lowerer.resolveWritable(target)!;
-        binds.push({
-          kind: "assign",
-          localId: writable.id,
-          value: lowerer.coerceInto(target, elemRef, writable.type),
-          loc,
-        });
-      } else {
+      // Pre-declared heads: the dyn element lands in a hidden per-iteration
+      // local, then a binding assign, a destructuring assignment, or a member
+      // write runs once per pass (JS's shared-target rule).
+      const head = stmt.initializer as ts.Expression;
+      const writes = loopTargetWrites(lowerer, head);
+      if (writes === null)
         lowerer.unsupported(
           "SC1090",
-          stmt.initializer,
-          "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
+          head,
+          "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
         );
-      }
+      const tmp = lowerer.declareHiddenLocal("%vof", DYN);
+      binds.push({ kind: "varDecl", localId: tmp.id, init: elemInit(), loc });
+      binds.push(...writes({ kind: "varRef", localId: tmp.id, type: DYN, loc }));
     } else {
       const list = stmt.initializer;
       if ((list.flags & ts.NodeFlags.Using) !== 0) {
@@ -17843,6 +18908,7 @@ function lowerForOfDyn(
                 done,
                 loc,
                 "iterator method",
+                array,
               ),
           loc,
         },
@@ -17863,18 +18929,21 @@ function lowerForOfDyn(
     return {
       kind: "block",
       body: [
-        {
-          kind: "varDecl",
-          localId: iterator.id,
-          init: check({
-            kind: "libCall",
-            fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
-            args: [iterable, { kind: "strLit", value: spell, type: STRING, loc }],
-            type: DYN,
-            loc,
-          }),
+        ...openIterator(
+          lowerer,
+          array,
+          iterator,
+          iterable,
+          (source) =>
+            check({
+              kind: "libCall",
+              fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
+              args: [source, { kind: "strLit", value: spell, type: STRING, loc }],
+              type: DYN,
+              loc,
+            }),
           loc,
-        },
+        ),
         ...(syncIterator
           ? [
               {
@@ -17896,7 +18965,7 @@ function lowerForOfDyn(
         {
           kind: "varDecl",
           localId: next.id,
-          init: get(varRef(iterator.id, DYN, loc), "next"),
+          init: iteratorNext(array, get(varRef(iterator.id, DYN, loc), "next"), loc),
           loc,
         },
         {
@@ -18062,31 +19131,25 @@ function lowerForOfString(
   stmt: ts.ForOfStatement,
   iterable: IrExpr,
   labels?: string[],
+  awaitsResults = false,
 ): IrStmt {
-  let exprTarget: { id: string; type: IrType } | null = null;
+  let exprWrites: ((value: IrExpr) => IrStmt[]) | null = null;
   let exprTargetNode: ts.Identifier | null = null;
-  let exprPattern: ts.ObjectLiteralExpression | ts.ArrayLiteralExpression | null = null;
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    // `for (v of "hello")` over a PRE-DECLARED identifier: assign the
-    // existing binding per pass (the array head's rule). PATTERN heads
-    // (`for ([a] of "xy")`) destructure the per-iteration code point
-    // through the string-source assignment lowerings; member targets
-    // keep the fence.
-    let target: ts.Node = stmt.initializer;
+    // `for (v of "hello")` over a PRE-DECLARED target: a binding assign, a
+    // destructuring assignment, or a member write runs once per pass (the
+    // array head's rule), from the per-iteration code point.
+    const head = stmt.initializer as ts.Expression;
+    let target: ts.Node = head;
     while (ts.isParenthesizedExpression(target)) target = target.expression;
-    if (ts.isIdentifier(target)) {
-      exprTarget = lowerer.resolveWritable(target);
-      exprTargetNode = target;
-    } else if (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target)) {
-      exprPattern = target;
-    }
-    if (!exprTarget && !exprPattern) {
+    if (ts.isIdentifier(target)) exprTargetNode = target;
+    exprWrites = loopTargetWrites(lowerer, head);
+    if (exprWrites === null)
       lowerer.unsupported(
         "SC1090",
-        stmt.initializer,
-        "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
+        head,
+        "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
       );
-    }
   }
   const list = ts.isVariableDeclarationList(stmt.initializer) ? stmt.initializer : null;
   if (list && (list.flags & ts.NodeFlags.Using) !== 0) {
@@ -18113,9 +19176,9 @@ function lowerForOfString(
       decl !== null && !ts.isIdentifier(decl.name)
         ? (decl.name as ts.ArrayBindingPattern | ts.ObjectBindingPattern)
         : null;
-    const varTarget = exprTarget ?? (decl && !declPattern ? forOfVarTarget(lowerer, decl) : null);
+    const varTarget = decl && !declPattern ? forOfVarTarget(lowerer, decl) : null;
     const ch =
-      varTarget || declPattern || exprPattern
+      varTarget || declPattern || exprWrites || awaitsResults
         ? lowerer.declareHiddenLocal("%vof", STRING)
         : lowerer.declareLocal(
             decl!.name as ts.Identifier,
@@ -18124,87 +19187,161 @@ function lowerForOfString(
             isLet,
           );
     const chRef: IrExpr = { kind: "varRef", localId: ch.id, type: STRING, loc };
-    const head: IrStmt[] = [
-      {
-        kind: "varDecl",
-        localId: ch.id,
-        init: {
+    const advance: IrStmt = {
+      kind: "assign",
+      localId: i.id,
+      value: {
+        kind: "bin",
+        op: "+",
+        left: iRef(),
+        right: {
           kind: "strIntrinsic",
-          method: "cpAtByte",
-          receiver: sRef(),
-          args: [iRef()],
-          type: STRING,
-          loc,
-        },
-        loc,
-      },
-      ...(varTarget
-        ? [
-            {
-              kind: "assign",
-              localId: varTarget.id,
-              value: lowerer.coerceInto(decl?.name ?? exprTargetNode!, chRef, varTarget.type),
-              loc,
-            } satisfies IrStmt,
-          ]
-        : []),
-      {
-        kind: "assign",
-        localId: i.id,
-        value: {
-          kind: "bin",
-          op: "+",
-          left: iRef(),
-          right: {
-            kind: "strIntrinsic",
-            method: "byteLength",
-            receiver: chRef,
-            args: [],
-            type: F64,
-            loc,
-          },
+          method: "byteLength",
+          receiver: chRef,
+          args: [],
           type: F64,
           loc,
         },
+        type: F64,
         loc,
       },
-    ];
+      loc,
+    };
+    const writeTarget = (): IrStmt[] => {
+      if (varTarget)
+        return [
+          {
+            kind: "assign",
+            localId: varTarget.id,
+            value: lowerer.coerceInto(decl?.name ?? exprTargetNode!, chRef, varTarget.type),
+            loc,
+          },
+        ];
+      if (exprWrites) return exprWrites(chRef);
+      if (awaitsResults && !declPattern) {
+        const local = lowerer.declareLocal(
+          decl!.name as ts.Identifier,
+          (decl!.name as ts.Identifier).text,
+          STRING,
+          isLet,
+        );
+        return [{ kind: "varDecl", localId: local.id, init: chRef, loc }];
+      }
+      return [];
+    };
+    const readCh: IrStmt = {
+      kind: "varDecl",
+      localId: ch.id,
+      init: {
+        kind: "strIntrinsic",
+        method: "cpAtByte",
+        receiver: sRef(),
+        args: [iRef()],
+        type: STRING,
+        loc,
+      },
+      loc,
+    };
+    const hop = (): IrStmt => ({
+      kind: "exprStmt",
+      expr: { kind: "libCall", fn: "async.hop", args: [], type: VOID, loc },
+      loc,
+    });
+    const needsClose = awaitsResults ? lowerer.declareHiddenLocal("%strofNeedsClose", BOOL) : null;
+    if (needsClose) needsClose.mutable = true;
+    const setClose = (owed: boolean): IrStmt => ({
+      kind: "assign",
+      localId: needsClose!.id,
+      value: { kind: "boolLit", value: owed, type: BOOL, loc },
+      loc,
+    });
+    const head: IrStmt[] = awaitsResults
+      ? [readCh, advance, hop(), hop(), setClose(true), ...writeTarget()]
+      : [readCh, ...writeTarget(), advance];
     if (declPattern) {
       lowerer.lowerBindingPattern(declPattern, () => chRef, STRING, isLet, head);
     }
-    if (exprPattern) {
-      head.push(lowerDestructuringAssign(lowerer, exprPattern, chRef, exprPattern, loc));
-    }
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
+    const end = (): IrStmt => ({
+      kind: "if",
+      cond: {
+        kind: "bin",
+        op: ">=",
+        left: iRef(),
+        right: {
+          kind: "strIntrinsic",
+          method: "byteLength",
+          receiver: sRef(),
+          args: [],
+          type: F64,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      },
+      then: [setClose(false), hop(), hop(), { kind: "break", loc }],
+      else_: null,
+      loc,
+    });
+    const lengthRef = (): IrExpr => ({
+      kind: "strIntrinsic",
+      method: "byteLength",
+      receiver: sRef(),
+      args: [],
+      type: F64,
+      loc,
+    });
+    const walkCond: IrExpr = awaitsResults
+      ? { kind: "boolLit", value: true, type: BOOL, loc }
+      : {
+          kind: "bin",
+          op: "<",
+          left: iRef(),
+          right: lengthRef(),
+          type: BOOL,
+          loc,
+        };
+    const walkBody: IrStmt[] = awaitsResults ? [end(), ...head, ...body] : [...head, ...body];
+    const walk = (): IrStmt => ({
+      kind: "while",
+      cond: walkCond,
+      body: walkBody,
+      ...(labels && { labels }),
+      loc,
+    });
     return {
       kind: "block",
       body: [
         { kind: "varDecl", localId: s.id, init: iterable, loc },
         { kind: "varDecl", localId: i.id, init: { kind: "numLit", value: 0, type: F64, loc }, loc },
-        {
-          kind: "while",
-          cond: {
-            kind: "bin",
-            op: "<",
-            left: iRef(),
-            right: {
-              kind: "strIntrinsic",
-              method: "byteLength",
-              receiver: sRef(),
-              args: [],
-              type: F64,
+        ...(needsClose
+          ? [
+              {
+                kind: "varDecl" as const,
+                localId: needsClose.id,
+                init: { kind: "boolLit" as const, value: false, type: BOOL, loc },
+                loc,
+              },
+            ]
+          : []),
+        needsClose
+          ? {
+              kind: "tryCatch",
+              tryBody: [walk()],
+              catchBody: null,
+              catchLocalId: null,
+              finallyBody: [
+                {
+                  kind: "if",
+                  cond: varRef(needsClose.id, BOOL, loc),
+                  then: [hop()],
+                  else_: null,
+                  loc,
+                },
+              ],
               loc,
-            },
-            type: BOOL,
-            loc,
-          },
-          body: [...head, ...body],
-          // The labels ride the WHILE (continue re-enters at its
-          // condition — the cursor already advanced in head, so a
-          // labeled continue never re-reads a character).
-          ...(labels && { labels }),
-          loc,
-        },
+            }
+          : walk(),
       ],
       loc,
     };
@@ -18487,38 +19624,25 @@ function lowerForInOverKeys(
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
     // `for (k in obj)` over a PRE-DECLARED writable binding: one shared
     // binding assigned once per pass, exactly for-of's rule.
-    let target: ts.Node = stmt.initializer;
-    while (ts.isParenthesizedExpression(target)) target = target.expression;
-    if (ts.isIdentifier(target)) {
-      const writable = lowerer.resolveWritable(target);
-      if (writable) {
-        const tmp = lowerer.declareHiddenLocal("%kin", STRING);
-        const write: IrStmt = {
-          kind: "assign",
-          localId: writable.id,
-          value: lowerer.coerceInto(
-            target,
-            { kind: "varRef", localId: tmp.id, type: STRING, loc },
-            writable.type,
-          ),
-          loc,
-        };
-        const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
-        return {
-          kind: "forOf",
-          localId: tmp.id,
-          iterable: keys,
-          body: visit(tmp.id, [write], body),
-          ...(labels && { labels }),
-          loc,
-        };
-      }
-    }
-    lowerer.unsupported(
-      "SC1090",
-      stmt.initializer,
-      "for-in over this assignment target (declare the key in the head — for (const k in obj) — or assign a plain declared variable)",
-    );
+    const head = stmt.initializer as ts.Expression;
+    const writes = loopTargetWrites(lowerer, head);
+    if (writes === null)
+      lowerer.unsupported(
+        "SC1090",
+        head,
+        "for-in over this assignment target (declare the key in the head, or assign a writable variable or member)",
+      );
+    const tmp = lowerer.declareHiddenLocal("%kin", STRING);
+    const keyRef: IrExpr = { kind: "varRef", localId: tmp.id, type: STRING, loc };
+    const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
+    return {
+      kind: "forOf",
+      localId: tmp.id,
+      iterable: keys,
+      body: visit(tmp.id, writes(keyRef), body),
+      ...(labels && { labels }),
+      loc,
+    };
   }
   const list = stmt.initializer;
   const decl = list.declarations.nodes[0]!; // the grammar allows exactly one
@@ -18667,30 +19791,18 @@ function lowerForInArray(
     let keyDecl: IrStmt;
     let writes: IrStmt[] = [];
     if (!ts.isVariableDeclarationList(stmt.initializer)) {
-      let target: ts.Node = stmt.initializer;
-      while (ts.isParenthesizedExpression(target)) target = target.expression;
-      const writable = ts.isIdentifier(target) ? lowerer.resolveWritable(target) : null;
-      if (!writable) {
+      const head = stmt.initializer as ts.Expression;
+      const targetWrites = loopTargetWrites(lowerer, head);
+      if (targetWrites === null) {
         lowerer.unsupported(
           "SC1090",
-          stmt.initializer,
-          "for-in over this assignment target (declare the key in the head — for (const k in arr) — or assign a plain declared variable)",
+          head,
+          "for-in over this assignment target (declare the key in the head, or assign a writable variable or member)",
         );
       }
       const tmp = lowerer.declareHiddenLocal("%kin", STRING);
       keyDecl = { kind: "varDecl", localId: tmp.id, init: keyInit, loc };
-      writes = [
-        {
-          kind: "assign",
-          localId: writable.id,
-          value: lowerer.coerceInto(
-            target as ts.Expression,
-            { kind: "varRef", localId: tmp.id, type: STRING, loc },
-            writable.type,
-          ),
-          loc,
-        },
-      ];
+      writes = targetWrites({ kind: "varRef", localId: tmp.id, type: STRING, loc });
     } else {
       const decl = stmt.initializer.declarations.nodes[0]!;
       if (!ts.isIdentifier(decl.name)) lowerer.unsupported("SC1031", decl.name);

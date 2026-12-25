@@ -25,6 +25,7 @@ import * as ts from "./ts7/adapter.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import type { SrcLoc } from "../ir/ir.js";
 import { isJsSourceFileName } from "./tsc-codes.js";
+import { opensWithUseStrict } from "./directive-prologue.js";
 
 /** The early-error codes. SC0005 and SC0006 are the Block/CaseBlock static
  * semantics (a statement list may not declare one lexical name twice, and a
@@ -78,7 +79,11 @@ export function earlyErrorDiagnostics7(
   isModuleCode: (sf: ts.SourceFile) => boolean,
 ): ScrDiagnostic[] {
   const diags: ScrDiagnostic[] = [];
-  const isStrict: IsStrictCode = (sf, node) => isStrictCode(sf, node, isModuleCode);
+  // Prologue answers, per statement list, for this run only: a body's prologue
+  // is asked about once for every assignment in its scope whose target needs
+  // its strictness, and answering reads the directive's text as written.
+  const prologues = new WeakMap<readonly ts.Statement[], boolean>();
+  const isStrict: IsStrictCode = (sf, node) => isStrictCode(sf, node, isModuleCode, prologues);
   // PrivateBoundNames per class, for this run only.
   const privateNames = new Map<ts.ClassLikeDeclaration, Set<string>>();
   for (const sf of files) {
@@ -701,28 +706,38 @@ function isStrictCode(
   sf: ts.SourceFile,
   node: ts.Node,
   isModuleCode: (sf: ts.SourceFile) => boolean,
+  prologues: WeakMap<readonly ts.Statement[], boolean>,
 ): boolean {
   if (isModuleCode(sf)) return true;
   for (let n: ts.Node | undefined = node.parent; n !== undefined; n = n.parent) {
-    if (ts.isSourceFile(n)) return hasUseStrictPrologue(n.statements.nodes);
+    if (ts.isSourceFile(n)) return hasUseStrictPrologue(n.statements.nodes, prologues);
     if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) return true;
     if (ts.isFunctionLike(n)) {
       const body = n.body;
-      if (body !== undefined && ts.isBlock(body) && hasUseStrictPrologue(body.statements.nodes))
+      if (
+        body !== undefined &&
+        ts.isBlock(body) &&
+        hasUseStrictPrologue(body.statements.nodes, prologues)
+      )
         return true;
     }
   }
   return false;
 }
 
-function hasUseStrictPrologue(statements: readonly ts.Statement[]): boolean {
-  for (const stmt of statements) {
-    if (!ts.isExpressionStatement(stmt)) return false;
-    const expr = stmt.expression;
-    if (!ts.isStringLiteral(expr)) return false;
-    if (expr.text === "use strict") return true;
-  }
-  return false;
+/** Whether a statement list opens with a "use strict" directive. `prologues`
+ * keeps the answer per list, so a list whose strictness many assignments ask
+ * about is read once: the directive's text as written comes from getText(),
+ * which walks back over the comments before it. */
+function hasUseStrictPrologue(
+  statements: readonly ts.Statement[],
+  prologues: WeakMap<readonly ts.Statement[], boolean>,
+): boolean {
+  const known = prologues.get(statements);
+  if (known !== undefined) return known;
+  const answer = opensWithUseStrict(statements);
+  prologues.set(statements, answer);
+  return answer;
 }
 
 /* ── SC0011: `await` where the grammar makes it an operator ─────────────
@@ -741,14 +756,29 @@ function hasUseStrictPrologue(statements: readonly ts.Statement[]): boolean {
  * the arrow's own async-ness), while the arrow's PARAMETERS keep the
  * context's [Await].
  *
+ * [Await] is not the whole rule, because the goal symbol reserves the word
+ * on its own: 12.7.2 lists `await` as a ReservedWord and leaves its
+ * exceptions to 13.1, where 13.1.1 makes `Identifier : IdentifierName but
+ * not ReservedWord` a Syntax Error whenever the goal symbol is Module. So in
+ * module code `await` cannot be an Identifier in ANY position: the scopes
+ * above reset [Await] without unreserving the word, which is why Node
+ * refuses a `var await` inside a plain function, an arrow body or a field
+ * initializer in a `.mjs` file it accepts in a `.cjs` one.
+ *
  * tsc accepts every one of these positions, so nothing in the checker's
  * gate rejects them; Node's parser does (`var await = 1` in an async
  * function is "Unexpected reserved word"), and the position a negative
- * parse test pins is exactly this one. The IdentifierName positions stay
- * open — `o.await`, `{ await: 1 }`, `class C { await() {} }` are ordinary
- * JavaScript — as do the labels' identifier slots only where [Await] is
- * false (`await: for (;;) break await;` is legal in sloppy script code and
- * a Syntax Error inside an async function). */
+ * parse test pins is exactly this one. A class's or a function's NAME is a
+ * BindingIdentifier in its enclosing [Await] context — only a function
+ * expression's name is parsed with the expression's own — and of an import or
+ * export specifier only the exported side is a ModuleExportName, so `class
+ * await {}`, `function await() {}`, `import { x as await }` and `export
+ * { await }` are errors exactly where that context reserves the word. The
+ * IdentifierName positions stay open — `o.await`, `{ await: 1 }`, `class C
+ * { await() {} }`, and the namespace `export * as await from "./m"` — as do
+ * the labels' identifier slots only where [Await] is false and the goal is
+ * Script (`await: for (;;) break await;` is legal in sloppy script code, and
+ * a Syntax Error inside an async function or anywhere in module code). */
 function checkAwaitIdentifier(
   node: ts.Node,
   diags: ScrDiagnostic[],
@@ -761,15 +791,25 @@ function checkAwaitIdentifier(
     diags,
     AWAIT_IS_RESERVED,
     node,
-    "'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword",
+    "'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere",
   );
 }
 
-/** The [Await] parameter of the context `node` sits in. */
+/** Whether `await` is a ReservedWord at `node`: the Module goal reserves it
+ * in every position an Identifier reaches, and the Script goal only where
+ * [Await] is passed down. */
 function awaitIsReservedAt(node: ts.Node, isModuleCode: (sf: ts.SourceFile) => boolean): boolean {
+  // Under the Module goal symbol `await` is a ReservedWord in every position
+  // an Identifier reaches: 13.1.1 makes the Identifier phrase, and the
+  // `await` spellings of IdentifierReference and BindingIdentifier, a Syntax
+  // Error whenever the goal symbol is Module, so a scope that resets [Await]
+  // does not make it an identifier: Node refuses
+  // `function f() { var await = 1; }` in a module. The [Await] walk below is
+  // therefore the Script goal's answer, and module code answers here.
+  if (isModuleCode(ts.getSourceFileOfNode(node))) return true;
   let child: ts.Node = node;
   for (let n: ts.Node | undefined = node.parent; n !== undefined; child = n, n = n.parent) {
-    if (ts.isSourceFile(n)) return isModuleCode(n);
+    if (ts.isSourceFile(n)) return false;
     if (ts.isClassStaticBlockDeclaration(n)) return true;
     if (ts.isPropertyDeclaration(n)) {
       // A field initializer is its own function-like scope with Await=false;
@@ -790,6 +830,12 @@ function awaitIsReservedAt(node: ts.Node, isModuleCode: (sf: ts.SourceFile) => b
       // to the name that puts the member on the object or class.
       const name = (n as { name?: ts.PropertyName }).name;
       if (name !== undefined && ts.isComputedPropertyName(name) && isWithin(name, child)) continue;
+      // A function DECLARATION's name is a BindingIdentifier in the enclosing
+      // [Await] context (BindingIdentifier[?Yield, ?Await]); a function
+      // EXPRESSION's name is parsed with the expression's own
+      // (BindingIdentifier[~Yield, +Await] when the expression is async), so
+      // only that one answers with the function itself.
+      if (name === child && !ts.isFunctionExpression(n)) continue;
       return isAsyncFunction(n);
     }
     if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) continue;
@@ -815,13 +861,22 @@ function isAsyncFunction(node: ts.Node): boolean {
 
 /** The positions whose identifier slot is an IdentifierName or a keyword the
  * grammar spells out, never a ReservedWord-checked Identifier: property
- * names, member names, labels, specifier names, and type references. */
+ * names, member names, labels, the exported side of a specifier, and type
+ * references. */
 function isIdentifierNamePosition(node: ts.Identifier): boolean {
   const parent = node.parent;
   if (parent === undefined) return false;
   if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
   if (ts.isQualifiedName(parent) && parent.right === node) return true;
-  if (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return true;
+  // An import's ModuleExportName is an IdentifierName; its local binding is
+  // not. `import { await as x }` names the export, `import { await }` and
+  // `import { x as await }` bind a BindingIdentifier.
+  if (ts.isImportSpecifier(parent)) return parent.propertyName === node;
+  if (ts.isExportSpecifier(parent)) return exportSpecifierIsIdentifierName(parent, node);
+  // `export * as await from "./m"` spells the re-exported namespace with a
+  // ModuleExportName, an IdentifierName, so the module goal leaves it open
+  // even though the same position accepts no binding.
+  if (ts.isNamespaceExport(parent) && parent.name === node) return true;
   // A destructuring rename's property name is an IdentifierName; its binding
   // name (`{ await: x }` vs `{ await }`) is a BindingIdentifier and is not.
   if (ts.isBindingElement(parent) && parent.propertyName === node) return true;
@@ -837,15 +892,33 @@ function isIdentifierNamePosition(node: ts.Identifier): boolean {
       ts.isGetAccessorDeclaration(parent) ||
       ts.isSetAccessorDeclaration(parent) ||
       ts.isEnumMember(parent) ||
-      ts.isModuleDeclaration(parent) ||
-      ts.isClassDeclaration(parent) ||
-      ts.isClassExpression(parent) ||
-      ts.isFunctionDeclaration(parent) ||
-      ts.isFunctionExpression(parent)
+      ts.isModuleDeclaration(parent)
     )
       return true;
   }
   return false;
+}
+
+/** Whether the specifier's spelling of `await` is the exported name — a
+ * ModuleExportName — rather than a reference to a binding. `export { x as
+ * await }` exports under that name; `export { await }` and `export { await as
+ * x }` reference the module's binding, and only a re-export clause makes the
+ * referenced name the other module's export. */
+function exportSpecifierIsIdentifierName(parent: ts.ExportSpecifier, node: ts.Identifier): boolean {
+  const reExport = isReExportSpecifier(parent);
+  if (parent.name === node) return parent.propertyName !== undefined || reExport;
+  return parent.propertyName === node && reExport;
+}
+
+function isReExportSpecifier(specifier: ts.ExportSpecifier): boolean {
+  const clause = specifier.parent;
+  if (clause === undefined || !ts.isNamedExports(clause)) return false;
+  const declaration = clause.parent;
+  return (
+    declaration !== undefined &&
+    ts.isExportDeclaration(declaration) &&
+    declaration.moduleSpecifier !== undefined
+  );
 }
 
 /* ── SC0012: ContainsArguments in a class field initializer ─────────────

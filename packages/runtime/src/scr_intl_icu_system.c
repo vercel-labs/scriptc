@@ -14,7 +14,7 @@
  gets a named refusal, never a format from another release's data. */
 #include "scr_intl_icu.h"
 
-#if defined(__APPLE__)
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -49,6 +49,7 @@ __typeof__(&ubrk_next) scr_icu_ubrk_next;
 __typeof__(&ubrk_open) scr_icu_ubrk_open;
 __typeof__(&ucal_clone) scr_icu_ucal_clone;
 __typeof__(&ucal_close) scr_icu_ucal_close;
+__typeof__(&ucal_getDefaultTimeZone) scr_icu_ucal_getDefaultTimeZone;
 __typeof__(&ucal_openTimeZones) scr_icu_ucal_openTimeZones;
 __typeof__(&ucal_setGregorianChange) scr_icu_ucal_setGregorianChange;
 __typeof__(&ucfpos_close) scr_icu_ucfpos_close;
@@ -92,8 +93,12 @@ __typeof__(&ufieldpositer_open) scr_icu_ufieldpositer_open;
 __typeof__(&ufmtval_getString) scr_icu_ufmtval_getString;
 __typeof__(&ufmtval_nextPosition) scr_icu_ufmtval_nextPosition;
 __typeof__(&ulistfmt_close) scr_icu_ulistfmt_close;
+__typeof__(&ulistfmt_closeResult) scr_icu_ulistfmt_closeResult;
 __typeof__(&ulistfmt_format) scr_icu_ulistfmt_format;
+__typeof__(&ulistfmt_formatStringsToResult) scr_icu_ulistfmt_formatStringsToResult;
 __typeof__(&ulistfmt_openForType) scr_icu_ulistfmt_openForType;
+__typeof__(&ulistfmt_openResult) scr_icu_ulistfmt_openResult;
+__typeof__(&ulistfmt_resultAsValue) scr_icu_ulistfmt_resultAsValue;
 __typeof__(&uloc_addLikelySubtags) scr_icu_uloc_addLikelySubtags;
 __typeof__(&uloc_forLanguageTag) scr_icu_uloc_forLanguageTag;
 __typeof__(&uloc_getCountry) scr_icu_uloc_getCountry;
@@ -182,6 +187,7 @@ bool scr_intl_icu_open(void) {
     { "ubrk_open", (void **)&scr_icu_ubrk_open },
     { "ucal_clone", (void **)&scr_icu_ucal_clone },
     { "ucal_close", (void **)&scr_icu_ucal_close },
+    { "ucal_getDefaultTimeZone", (void **)&scr_icu_ucal_getDefaultTimeZone },
     { "ucal_openTimeZones", (void **)&scr_icu_ucal_openTimeZones },
     { "ucal_setGregorianChange", (void **)&scr_icu_ucal_setGregorianChange },
     { "ucfpos_close", (void **)&scr_icu_ucfpos_close },
@@ -225,8 +231,12 @@ bool scr_intl_icu_open(void) {
     { "ufmtval_getString", (void **)&scr_icu_ufmtval_getString },
     { "ufmtval_nextPosition", (void **)&scr_icu_ufmtval_nextPosition },
     { "ulistfmt_close", (void **)&scr_icu_ulistfmt_close },
+    { "ulistfmt_closeResult", (void **)&scr_icu_ulistfmt_closeResult },
     { "ulistfmt_format", (void **)&scr_icu_ulistfmt_format },
+    { "ulistfmt_formatStringsToResult", (void **)&scr_icu_ulistfmt_formatStringsToResult },
     { "ulistfmt_openForType", (void **)&scr_icu_ulistfmt_openForType },
+    { "ulistfmt_openResult", (void **)&scr_icu_ulistfmt_openResult },
+    { "ulistfmt_resultAsValue", (void **)&scr_icu_ulistfmt_resultAsValue },
     { "uloc_addLikelySubtags", (void **)&scr_icu_uloc_addLikelySubtags },
     { "uloc_forLanguageTag", (void **)&scr_icu_uloc_forLanguageTag },
     { "uloc_getCountry", (void **)&scr_icu_uloc_getCountry },
@@ -311,4 +321,4 @@ bool scr_intl_icu_data(const char *path) {
  * Intl instead of reaching for its system icu.dll. */
 typedef int scr_intl_icu_system_unused;
 
-#endif /* __APPLE__ */
+#endif /* SCR_INTL_ICU_SYSTEM_LIBRARY */

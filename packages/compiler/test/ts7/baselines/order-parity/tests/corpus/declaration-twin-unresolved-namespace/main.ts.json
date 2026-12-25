@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/declaration-twin-unresolved-namespace/lib.d.ts",
+  "<repo>/tests/corpus/declaration-twin-unresolved-namespace/main.ts"
+ ],
+ "diags": []
+}

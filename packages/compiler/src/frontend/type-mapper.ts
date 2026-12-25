@@ -109,12 +109,12 @@ export function jsTypeHoldsClassval(
   unions: UnionRegistry,
   seenShapes = new Set<string>(),
   seenUnions = new Set<string>(),
+  state: { hits: number } = { hits: 0 },
 ): boolean {
-  const fresh = seenShapes.size === 0 && seenUnions.size === 0;
   const cacheKey =
-    fresh && type.kind === "record"
+    type.kind === "record"
       ? `s:${type.shapeId}`
-      : fresh && type.kind === "union"
+      : type.kind === "union"
         ? `u:${type.unionId}`
         : null;
   let answers: Map<string, boolean> | null = null;
@@ -138,43 +138,51 @@ export function jsTypeHoldsClassval(
     const cached = answers.get(cacheKey);
     if (cached !== undefined) return cached;
   }
-  const keep = (answer: boolean): boolean => {
-    if (cacheKey !== null && answers !== null) answers.set(cacheKey, answer);
-    return answer;
-  };
+  const fresh = seenShapes.size === 0 && seenUnions.size === 0;
   switch (type.kind) {
     case "classval":
       return true;
     case "array":
-      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions);
+      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions, state);
     case "map":
       return (
-        jsTypeHoldsClassval(type.key, shapes, unions, seenShapes, seenUnions) ||
-        jsTypeHoldsClassval(type.value, shapes, unions, seenShapes, seenUnions)
+        jsTypeHoldsClassval(type.key, shapes, unions, seenShapes, seenUnions, state) ||
+        jsTypeHoldsClassval(type.value, shapes, unions, seenShapes, seenUnions, state)
       );
     case "set":
-      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions);
+      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions, state);
     case "union": {
-      if (seenUnions.has(type.unionId)) return false;
+      if (seenUnions.has(type.unionId)) {
+        state.hits++;
+        return false;
+      }
+      const before = state.hits;
       seenUnions.add(type.unionId);
-      return keep(
+      const result =
         unions
           .get(type.unionId)
-          ?.arms.some((arm) => jsTypeHoldsClassval(arm, shapes, unions, seenShapes, seenUnions)) ===
-          true,
-      );
+          ?.arms.some((arm) =>
+            jsTypeHoldsClassval(arm, shapes, unions, seenShapes, seenUnions, state),
+          ) === true;
+      if (result || fresh || state.hits === before) answers?.set(cacheKey!, result);
+      return result;
     }
     case "record": {
-      if (seenShapes.has(type.shapeId)) return false;
+      if (seenShapes.has(type.shapeId)) {
+        state.hits++;
+        return false;
+      }
+      const before = state.hits;
       seenShapes.add(type.shapeId);
       const shape = shapes.get(type.shapeId);
-      return keep(
+      const result =
         shape?.fields.some((field) =>
-          jsTypeHoldsClassval(field.type, shapes, unions, seenShapes, seenUnions),
+          jsTypeHoldsClassval(field.type, shapes, unions, seenShapes, seenUnions, state),
         ) === true ||
-          (shape?.indexValue !== undefined &&
-            jsTypeHoldsClassval(shape.indexValue, shapes, unions, seenShapes, seenUnions)),
-      );
+        (shape?.indexValue !== undefined &&
+          jsTypeHoldsClassval(shape.indexValue, shapes, unions, seenShapes, seenUnions, state));
+      if (result || fresh || state.hits === before) answers?.set(cacheKey!, result);
+      return result;
     }
     default:
       return false;

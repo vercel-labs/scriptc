@@ -277,6 +277,18 @@ export function isProcessEnv(lowerer: Lowerer, node: ts.Expression): boolean {
   );
 }
 
+/** Whether `node` is the `Object.defineProperty(process.env, …)` call whose
+ * result IS the environment object: Node answers the target, so a value
+ * taken from it aliases the live table exactly as `process.env` does. */
+function envDefineResult(lowerer: Lowerer, node: ts.Expression): boolean {
+  if (!ts.isCallExpression(node) || node.arguments.nodes.length !== 3) return false;
+  const callee = withoutParenthesesTypeWrappers(node.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  if (lowerer.stdlibGlobalMember(callee, "Object") !== "defineProperty") return false;
+  const target = node.arguments.nodes[0];
+  return target !== undefined && isAmbientProcessEnv(lowerer, target);
+}
+
 /** Whether `node` is a value HELD from `process.env` through a chain of
  * bindings: `const env = process.env`, `const alias = env`, or the
  * destructured `const { env } = process`. Node's held value IS the
@@ -311,6 +323,7 @@ export function holdsEnvSnapshot(
   // At depth 0 this IS the ambient object, not a value held from it; as a
   // binding's initializer (depth >= 1) it is the hold's source.
   if (isProcessEnv(lowerer, inner)) return depth > 0;
+  if (envDefineResult(lowerer, inner)) return true;
   if (!ts.isIdentifier(inner) || depth >= 4) return false;
   // `import { env } from "node:process"` (or its CommonJS destructuring
   // twin) binds the same environment object Node exports, so it is a hold

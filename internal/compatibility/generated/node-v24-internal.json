@@ -30713,7 +30713,8 @@
           "tests/corpus/http2-server-file-error-channel.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
           "tests/corpus/http2-stream-diagnostics-channels.ts",
-          "tests/corpus/http2-stream-start-reentry.ts"
+          "tests/corpus/http2-stream-start-reentry.ts",
+          "tests/corpus/process-execve-diagnostics-channel.cjs"
         ]
       },
       "anchorSource": "chapter"
@@ -32300,8 +32301,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'process.execve'",
+        "tests": [
+          "tests/corpus/process-execve-diagnostics-channel.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -35313,6 +35317,7 @@
           "tests/corpus/fs-dir-listing.ts",
           "tests/corpus/fs-promises-watch-overflow.cjs",
           "tests/corpus/fs-read-file-too-large.mjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts",
           "tests/corpus/fs-utf8-stream.cjs",
           "tests/corpus/http-global-proxy-connect-refused.ts",
           "tests/corpus/http-global-proxy-invalid-config.ts",
@@ -37759,8 +37764,11 @@
       "anchor": "err_feature_unavailable_on_platform",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+        "tests": [
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -56732,6 +56740,9 @@
           "tests/corpus/compat-web-globals.ts",
           "tests/corpus/compat-web-stream-members.mjs",
           "tests/corpus/compat-web-stream-members.ts",
+          "tests/corpus/compression-stream-instanceof-prototypes.ts",
+          "tests/corpus/compression-streams-identity.mjs",
+          "tests/corpus/compression-streams-roundtrip.mjs",
           "tests/corpus/fetch-headers-copy-cache.ts",
           "tests/corpus/fetch-headers-set-cookie-iteration.ts",
           "tests/corpus/globals-navigator-language-lowercase-tag.mjs",
@@ -57223,8 +57234,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:globals"
+        "status": "supported",
+        "evidence": "compiler-feature:globals.CompressionStream",
+        "tests": [
+          "tests/corpus/compression-streams-roundtrip.mjs",
+          "tests/corpus/compression-streams-identity.mjs",
+          "tests/corpus/compression-stream-instanceof-prototypes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -57361,8 +57377,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:globals"
+        "status": "supported",
+        "evidence": "compiler-feature:globals.DecompressionStream",
+        "tests": [
+          "tests/corpus/compression-streams-roundtrip.mjs",
+          "tests/corpus/compression-streams-identity.mjs",
+          "tests/corpus/compression-stream-instanceof-prototypes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -124008,6 +124029,10 @@
           "tests/corpus/compat-web-globals.ts",
           "tests/corpus/compat-web-stream-members.mjs",
           "tests/corpus/compat-web-stream-members.ts",
+          "tests/corpus/compression-stream-instanceof-prototypes.ts",
+          "tests/corpus/compression-streams-identity.mjs",
+          "tests/corpus/compression-streams-roundtrip.mjs",
+          "tests/corpus/compression-streams-unsupported-method.mjs",
           "tests/corpus/globals-byob-classes.mjs",
           "tests/corpus/stream-consumers.ts",
           "tests/corpus/stream-web-readable.ts",
@@ -124028,7 +124053,6 @@
           "tests/corpus/webstream-queuing-strategies.ts",
           "tests/corpus/webstream-text-codecs-js.mjs",
           "tests/corpus/webstream-text-codecs.ts",
-          "tests/diagnostics/compat-absent-web-globals.ts",
           "tests/fixtures/fetch/static-stream-values/main.mts",
           "tests/harness/fetch-conformance.test.ts"
         ]
@@ -126480,10 +126504,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "supported",
         "evidence": "compiler-feature:webstreams.CompressionStream",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/compression-streams-roundtrip.mjs",
+          "tests/corpus/compression-streams-identity.mjs",
+          "tests/corpus/compression-stream-instanceof-prototypes.ts",
+          "tests/corpus/compression-streams-unsupported-method.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126552,10 +126579,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "supported",
         "evidence": "compiler-feature:webstreams.DecompressionStream",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/compression-streams-roundtrip.mjs",
+          "tests/corpus/compression-streams-identity.mjs",
+          "tests/corpus/compression-stream-instanceof-prototypes.ts",
+          "tests/corpus/compression-streams-unsupported-method.mjs"
         ]
       },
       "anchorSource": "exact"

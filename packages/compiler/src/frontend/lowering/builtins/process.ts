@@ -2251,7 +2251,27 @@ export function lowerProcessEnvDefineProperty(
       "Object.defineProperty on process.env with a descriptor built at run time (spell it at the call: { value, writable: true, enumerable: true, configurable: true })",
     );
   const thrown = (code: string, message: string): IrExpr => {
-    const stmts = [keyNode, ...fields.effects].map((node) => lowerer.lowerExprStatement(node));
+    const key = lowerer.declareHiddenLocal("%envDefineKey", DYN);
+    const stmts: IrStmt[] = [
+      {
+        kind: "varDecl",
+        localId: key.id,
+        init: lowerer.lowerExprExpecting(keyNode, DYN),
+        loc: locOf(keyNode),
+      },
+      ...fields.effects.map((node) => lowerer.lowerExprStatement(node)),
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "dyn.propertyKey",
+          args: [varRef(key.id, DYN, locOf(keyNode))],
+          type: DYN,
+          loc: locOf(keyNode),
+        },
+        loc: locOf(keyNode),
+      },
+    ];
     return {
       kind: "seqExpr",
       stmts,

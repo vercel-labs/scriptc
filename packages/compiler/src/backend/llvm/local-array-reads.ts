@@ -692,6 +692,9 @@ export function emitBorrowedArrayRead(
   slot: string,
 ): void {
   const B = host.B;
+  // The element type the array's own name reads: a shared array conversion
+  // (arrayRetype) checks the arm of each element read through it.
+  const elem = read.arr.type.kind === "array" ? read.arr.type.elem : read.type;
   // An element of an inline array field, borrowed from the instance.
   if (read.arr.kind === "fieldGet" && read.arr.type.kind === "array") {
     const tail = inlineFieldTail(host, read.arr.className, read.arr.field);
@@ -707,6 +710,7 @@ export function emitBorrowedArrayRead(
         read.arr.type.elem,
         false,
       );
+      host.guardRetargetedElem(value, elem);
       B.line(`store ptr ${value}, ptr ${slot}`);
       return;
     }
@@ -735,12 +739,14 @@ export function emitBorrowedArrayRead(
       B.line(`${ref} = load i32, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
       for (const line of compactRefLoadLines(host.compactRefBase, ref, value, `${value}.r`))
         B.line(line.trimStart());
+      host.guardRetargetedElem(value, elem);
       B.line(`store ptr ${value}, ptr ${slot}`);
       return;
     }
     B.line(`${valuePtr} = getelementptr inbounds i64, ptr ${data}, ${host.sizeType} ${loopIndex}`);
     host.markMemoryPointer(valuePtr, "array:elements");
     B.line(`${value} = load ptr, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
+    host.guardRetargetedElem(value, elem);
     B.line(`store ptr ${value}, ptr ${slot}`);
     return;
   }
@@ -758,7 +764,10 @@ export function emitBorrowedArrayRead(
     index,
     integerIndex,
     loopIndex !== null,
-    (value) => B.line(`store ptr ${value}, ptr ${slot}`),
+    (value) => {
+      host.guardRetargetedElem(value, elem);
+      B.line(`store ptr ${value}, ptr ${slot}`);
+    },
     slow,
     slow,
     join,
@@ -772,9 +781,35 @@ export function emitBorrowedArrayRead(
   B.line(
     `${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})${READ_FALLBACK}`,
   );
+  host.guardRetargetedElem(value, elem);
   B.line(`store ptr ${value}, ptr ${slot}`);
   B.br(join);
   B.startBlock(join);
+}
+
+/** The slow read of a slot of a shared array (arrayRetype): the slot's
+ * state decides presence, branching to `present` (where `store` receives
+ * the borrowed slot, NULL included) or to `missing`. */
+function emitPresentSlotRead(
+  host: LlvmEmitterContext,
+  array: string,
+  index: string,
+  present: string,
+  missing: string,
+  store: (value: string) => void,
+): void {
+  const B = host.B;
+  host.declare(`declare double @scr_arr_state(ptr, double)`);
+  host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
+  const state = B.tmp(),
+    found = B.tmp(),
+    value = B.tmp();
+  B.line(`${state} = call double @scr_arr_state(ptr ${array}, double ${index})${READ_FALLBACK}`);
+  B.line(`${found} = fcmp oeq double ${state}, 1.0`);
+  B.condBr(found, present, missing);
+  B.startBlock(present);
+  B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array}, double ${index})`);
+  store(value);
 }
 
 /** A private stack box keeps the ordinary tag/projection ABI. Its payload
@@ -796,6 +831,11 @@ export function emitLocalArrayRead(
   const integerIndex =
     loopIndex ?? (inline && host.sizeType === "i64" ? indexInteger(host, index, read.index) : null);
   const nullable = read.type.kind === "union" ? host.nullableUnions.get(read.type.unionId) : null;
+  // The element type the array's own name reads (`element` is the read's
+  // present arm, which a union array's slots hold as one of its arms): a
+  // shared array conversion (arrayRetype) checks the arm of each element
+  // read through the narrow name.
+  const arrayElem = read.array.type.kind === "array" ? read.array.type.elem : read.element;
   if (nullable) {
     // A nullable union is the element pointer itself: borrowed from an
     // array proven to keep it alive, or one owned reference the caller
@@ -823,6 +863,9 @@ export function emitLocalArrayRead(
     // A slot of a nullable-union array may hold NULL even when present.
     const owned = read.nullableElement || read.retype ? read.type : read.element;
     const store = (value: string): void => {
+      // A present element of a shared array (arrayRetype) may be another
+      // arm of the union view: checked before it becomes the narrow arm.
+      if (!read.retype) host.guardRetargetedElem(value, arrayElem);
       const converted = convert(value);
       B.line(
         `store ptr ${
@@ -862,6 +905,11 @@ export function emitLocalArrayRead(
       host.declare("declare ptr @scr_arr_borrow_ref(ptr, double)");
       B.line(`${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})`);
       store(value);
+    } else if (host.retargetedView(arrayElem) !== undefined) {
+      // A shared array's present slot may hold NULL (a unit arm a union
+      // view stored): the slot's state decides presence, and the element
+      // check rejects the NULL instead of reading it as missing.
+      emitPresentSlotRead(host, array.name, index.name, present, no, store);
     } else {
       host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
       const value = B.tmp(),
@@ -910,6 +958,7 @@ export function emitLocalArrayRead(
       }
       B.line(`store i64 ${bits}, ptr ${payload}`);
     } else {
+      host.guardRetargetedElem(value, arrayElem);
       B.line(
         `store ptr ${read.borrow ? value : host.retainFrame(value, read.element)}, ptr ${payload}`,
       );
@@ -1028,6 +1077,8 @@ export function emitLocalArrayRead(
     if (element) B.line(`store i32 ${bits}, ptr ${element}`);
     else B.line(`store i64 ${bits}, ptr ${payload}`);
     B.line(`store i32 ${read.presentTag}, ptr ${tag}`);
+  } else if (host.retargetedView(arrayElem) !== undefined) {
+    emitPresentSlotRead(host, array.name, index.name, slowValue, no, storeValue);
   } else {
     const value = B.tmp(),
       present = B.tmp();

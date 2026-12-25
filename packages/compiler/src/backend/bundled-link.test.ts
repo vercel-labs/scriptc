@@ -98,6 +98,17 @@ describe("bundled ELF link plans", () => {
     expect(dev.args).not.toContain("--strip-debug");
   });
 
+  test("a Node-API program keeps the addon ABI in the dynamic symbol table", () => {
+    const plan = bundledLinkPlan(options({ napi: true }));
+    expect(plan.args).toContain("--export-dynamic-symbol=napi_*");
+    expect(plan.args).toContain("--export-dynamic-symbol=node_api_*");
+    // A musl link is static and refuses Node-API addons before it gets here, so it exports nothing.
+    const staticPlan = bundledLinkPlan(
+      options({ target: LINUX_X64_MUSL_TARGET, sysroot: muslSysroot, systemLibraries: ["m"], napi: true }),
+    );
+    expect(staticPlan.args.some((arg) => arg.startsWith("--export-dynamic-symbol="))).toBe(false);
+  });
+
   test("huge text, strip and profile layout keep the driver's flags", () => {
     const plan = bundledLinkPlan(options({ hugeText: true, strip: true, profileLayout: true }));
     expect(plan.args).toContain("-z");

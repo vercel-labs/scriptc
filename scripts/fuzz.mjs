@@ -30,7 +30,15 @@ import {
 import { availableParallelism } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { alive, requestCase, responseCase, responseServer, sendRequest } from "./fuzz-http.mjs";
+import {
+  alive,
+  aliveHttp2,
+  http2Case,
+  requestCase,
+  responseCase,
+  responseServer,
+  sendRequest,
+} from "./fuzz-http.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const fuzzDirectory = join(root, "tests", "fuzz");
@@ -38,8 +46,8 @@ const fuzzDirectory = join(root, "tests", "fuzz");
 const program = join(fuzzDirectory, "main.ts");
 
 /**
- * Every target of the fuzz program. `process` targets generate and run their cases inside the program; `server`
- * and `client` are its HTTP server and client, which this script drives over sockets.
+ * Every target of the fuzz program. `process` targets generate and run their cases inside the program; `server`,
+ * `client` and `h2` are its HTTP/1 server, HTTP/1 client and HTTP/2 server, which this script drives over sockets.
  * tests/harness/fuzz-targets.test.ts keeps this table, the program and the case directories in step.
  */
 export const targets = [
@@ -52,6 +60,7 @@ export const targets = [
   { name: "zlib", kind: "process" },
   { name: "http-server", kind: "server" },
   { name: "http-client", kind: "client" },
+  { name: "http2", kind: "h2" },
 ];
 
 /**
@@ -321,14 +330,14 @@ class Session {
     return ok ? server : null;
   }
 
-  async fuzzServer(target, deadline, regressions) {
+  async fuzzServer(target, deadline, regressions, caseOf = requestCase, probe = alive) {
     const server = await this.startServer(this.binary, [target.name, "0"]);
     if (server === null) {
       this.fail(target.name, "the server did not start", "");
       return 0;
     }
     const seeds = caseFiles(seedDirectory(target.name)).map(readCase);
-    const dead = async () => !(await alive(server.port)) && !(await alive(server.port));
+    const dead = async () => !(await probe(server.port)) && !(await probe(server.port));
     let cases = 0;
     let recent = [];
     try {
@@ -341,7 +350,7 @@ class Session {
       }
       for (let index = 0; Date.now() < deadline;) {
         const batch = [];
-        for (let k = 0; k < 16; k++) batch.push(requestCase(this.options.seed, index++, seeds));
+        for (let k = 0; k < 16; k++) batch.push(caseOf(this.options.seed, index++, seeds));
         await Promise.all(batch.map((c) => sendRequest(server.port, c, { linger: 8 })));
         recent = [...recent.slice(-16), ...batch];
         if (await dead()) {
@@ -496,6 +505,8 @@ class Session {
           cases = await this.fuzzProcess(target, deadline);
       } else if (target.kind === "server")
         cases = await this.fuzzServer(target, deadline, regressions);
+      else if (target.kind === "h2")
+        cases = await this.fuzzServer(target, deadline, regressions, http2Case, aliveHttp2);
       else cases = await this.fuzzClient(target, deadline, regressions);
       this.rows.push({
         target: target.name,

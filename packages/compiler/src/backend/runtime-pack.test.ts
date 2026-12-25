@@ -6,6 +6,7 @@ import { describe, expect, test, vi } from "vitest";
 import { compilerReleaseVersion } from "../library/sidecar.js";
 import { snapshotNativeArtifactDependencies } from "./native-toolchain.js";
 import { nativeArtifactDependenciesStillMatch } from "./native/artifact-stamps.js";
+import { libraryArchiveFeatures } from "./library-pack.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { noLinkFeatures } from "./native-link-info-core.js";
 import {
@@ -138,7 +139,7 @@ async function fixture(
       object_format: target.objectFormat,
       minimum_os: target.minimumOs,
     },
-    runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
+    runtime_abi: { version: 55, marker: "scr_runtime_abi_v55" },
     compiler: {
       command: "clang",
       identity: "fixture clang",
@@ -405,6 +406,65 @@ describe("runtime pack manifests", () => {
     // A program without the object model links neither variant.
     const plain = selectRuntimePackArtifacts(pack, BASE, "release");
     expect(plain.runtime.map((variant) => variant.path)).not.toContain("artifacts/dynInvoke.o");
+  });
+
+  test("a promise inspection links the promise unit and its map build", async () => {
+    // A host-loop library whose only checked-dynamic promise work is a
+    // promise inspection reads a rejected promise's reason through
+    // scr_async_dyn.c (scr_inspect.c), and the archive's link features carry
+    // the fact. The unit's predicate names inspPromise, and the map keys a
+    // boxed promise by the identity cell the unit's adapters share, so the
+    // program needs the SCR_DYN_PROMISE_KEYS build of scr_map.c even with no
+    // dynAsync or dynInvoke fact of its own.
+    const features = libraryArchiveFeatures({
+      cPath: "program.ll",
+      outPath: "library.lib.a",
+      hostLoop: true,
+      inspPromise: true,
+    });
+    expect(features.inspPromise).toBe(true);
+    // An archive that inspects nothing keeps both off.
+    const nothing = libraryArchiveFeatures({ cPath: "program.ll", outPath: "library.lib.a" });
+    expect(nothing.inspPromise).toBeUndefined();
+    const { manifest } = await fixture();
+    const release = manifest.flavors.release;
+    if (release === undefined) throw new Error("fixture has no release flavor");
+    const pack: RuntimePackManifest = {
+      ...manifest,
+      flavors: {
+        ...manifest.flavors,
+        release: {
+          ...release,
+          runtime_units: [
+            ...release.runtime_units,
+            {
+              source: "scr_async_dyn.c",
+              predicate: { any: ["dynAsync", "dynInvoke", "inspPromise"] },
+              variants: [
+                {
+                  id: "default",
+                  when: {},
+                  defines: [],
+                  path: "artifacts/asyncDyn.o",
+                  sha256: "asyncDyn",
+                  size: 1,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const inspected = selectRuntimePackArtifacts(
+      pack,
+      effectiveRuntimeFeatures(features),
+      "release",
+    );
+    expect(inspected.runtime.map((variant) => variant.path)).toContain("artifacts/asyncDyn.o");
+    expect(effectiveRuntimeFeatures(features).dynPromiseKeys).toBe(true);
+    const plain = selectRuntimePackArtifacts(pack, effectiveRuntimeFeatures(nothing), "release");
+    expect(plain.runtime.map((variant) => variant.path)).not.toContain("artifacts/asyncDyn.o");
+    expect(effectiveRuntimeFeatures(nothing).dynPromiseKeys).toBe(false);
   });
 
   test("the tty color tables serve the stream methods and the console unit", () => {

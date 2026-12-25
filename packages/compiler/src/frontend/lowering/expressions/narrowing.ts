@@ -1,5 +1,6 @@
 /* Type narrowing of lowered values, conditional and as-expressions, and runtime-optional receiver reads. */
 import { heritageArmReaches } from "./relational.js";
+import { isProxyIdentitySource, isRevocablePairSource } from "./proxy-sources.js";
 import { consoleInto, isConsoleObjectRead, isConsoleTyped } from "../coercions/console-records.js";
 import { declBoundaryOrigin } from "../../decl-projection.js";
 import { ORIGIN_SEPARATOR } from "../decl-origin.js";
@@ -16,6 +17,7 @@ import {
   BOOL,
   CAUGHT,
   DYN,
+  F64,
   type IrExpr,
   type IrLocal,
   type IrType,
@@ -52,6 +54,7 @@ import {
   isTerminalStreamMember,
   isOptionalProcessVersionsRead,
 } from "../builtins/process.js";
+import { isPlatformDependentFsConstantsRead } from "../builtins/constants.js";
 import { requestGeneralStreamSurface } from "../general-streams.js";
 import { builtRecordResultType } from "../built-record-results.js";
 import { dynamicArrayOperand } from "./array-literals.js";
@@ -898,6 +901,12 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
     // A process.versions entry declared as a string can be absent here.
     if (isOptionalProcessVersionsRead(lowerer, node))
       return lowerer.coerceToExpected(expr, lowerer.withUndefinedArm(STRING));
+    // An fs.constants member is built from the target's libc macros, so a
+    // name this platform lacks reads as undefined although the
+    // declarations type every name as a number. The read keeps the
+    // undefined arm, as an os.constants member does.
+    if (isPlatformDependentFsConstantsRead(lowerer, node))
+      return lowerer.coerceToExpected(expr, lowerer.withUndefinedArm(F64));
     // A web stream member in JavaScript (a reader's closed promise, a read
     // result's value) keeps the checked-dynamic value its handle answered.
     if (ts.isPropertyAccessExpression(node) && isWebStreamMemberInJavaScript(lowerer, node))
@@ -3025,6 +3034,16 @@ function checkedDynCast(
   target: IrType,
   originId?: number,
 ): IrExpr {
+  // A cast of a live Proxy (or of the record Proxy.revocable returned)
+  // keeps the checked-dynamic value: an adopted record view would copy the
+  // target, so writes would reach the copy and the traps would stop
+  // answering. Class-typed slots keep their own conversion and diagnostic.
+  if (
+    target.kind === "record" &&
+    (isProxyIdentitySource(lowerer, expr.expression) ||
+      isRevocablePairSource(lowerer, expr.expression))
+  )
+    return inner;
   if (
     holdsReference(lowerer, target) &&
     !freshDynSource(lowerer, expr, inner) &&

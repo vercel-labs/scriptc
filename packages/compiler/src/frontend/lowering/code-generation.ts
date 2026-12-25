@@ -24,6 +24,7 @@ import {
 import { dynUndefinedExpr, nodeThrowExpr, strLit, varRef } from "../../ir/build.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { v8CalleeText } from "./expressions/narrowing.js";
+import { lowerGlobalObjectValue } from "./lower-global-value.js";
 import { dynArgumentPack, lowerSpreadArgsCall } from "./call-arguments.js";
 import { checkedClassConstruction, checkedClassConstructionPacked } from "./class-construction.js";
 import { ambientUndefReadType, contextualUndefReadType } from "./lower-namespaces.js";
@@ -202,6 +203,70 @@ export function lowerCodeGenerationCall(
   const type = useSiteType(lowerer, expr);
   const refusal = nodeThrowExpr(6, "", CODE_GENERATION_DISALLOWED, type, loc);
   return stmts.length === 0 ? refusal : { kind: "seqExpr", stmts, result: refusal, type, loc };
+}
+
+/** The arguments of a `return this` probe: exactly one string literal (or a
+ * template literal with no substitutions) whose body is `return this`, which
+ * Node parses as a sloppy-mode function returning its receiver. The V8 idiom
+ * every bundler's glue uses to reach the global object, and the one Function
+ * body whose answer is a value rather than generated code. */
+function isReturnThisBody(argNodes: readonly ts.Expression[]): boolean {
+  if (argNodes.length !== 1) return false;
+  const only = argNodes[0]!;
+  const text = ts.isStringLiteral(only)
+    ? only.text
+    : ts.isNoSubstitutionTemplateLiteral(only)
+      ? only.text
+      : null;
+  if (text === null) return false;
+  const body = text.trim().replace(/;$/, "").trim();
+  return body === "return this";
+}
+
+/** The one Function-probe use scriptc answers as a value: the receiver-free
+ * immediate call `Function("return this")()` (and its `new` spelling), which
+ * every bundler's glue writes to reach the global object. Node answers the
+ * global object there, and the body names no code to generate, so the call
+ * lowers to the global object itself.
+ *
+ * Every other use keeps the refusal: a probe whose result escapes (stored,
+ * passed, put in an object) is a function value scriptc has no representation
+ * for, and a caller's own receiver is the one answer that differs from the
+ * global object, so those stay Node's EvalError under
+ * --disallow-code-generation-from-strings rather than a wrong value. Null for
+ * those uses and for every body that is not the probe.
+ *
+ * The callee has to be the global `Function` itself, spelled as a name or a
+ * member read. A `<function>.constructor` spelling reaches the same
+ * constructor through a receiver the program can give its own `constructor`
+ * and through a read that can run a getter, so that spelling keeps the
+ * ordinary code-generation lowering, which evaluates the receiver and reads
+ * the property at run time; a computed callee such as
+ * `(typeof process === "object" ? Function : Object)` is a call of whatever
+ * the program computed, and keeps the refusal too. */
+export function lowerReturnThisProbeCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
+  let callee: ts.Expression = expr.expression;
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  const probe = ts.isCallExpression(callee) || ts.isNewExpression(callee) ? callee : null;
+  if (probe === null) return null;
+  let spelling: ts.Expression = probe.expression;
+  while (ts.isParenthesizedExpression(spelling)) spelling = spelling.expression;
+  if (!ts.isIdentifier(spelling) && !ts.isPropertyAccessExpression(spelling)) return null;
+  if (stdlibGlobalNameOf(lowerer, spelling) !== "Function") return null;
+  if (!isReturnThisBody(probe.arguments?.nodes ?? [])) return null;
+  // A spread argument hands the whole call to the ordinary spread lowering,
+  // which refuses it. Decide that before lowering any argument: the probe's
+  // own lowering is discarded when it declines, so lowering first and asking
+  // later would lower every argument twice.
+  if (expr.arguments.nodes.some((arg) => ts.isSpreadElement(arg))) return null;
+  const loc = locOf(expr);
+  // The probe function ignores its arguments, but Node evaluates them before
+  // it answers, so they keep their effects and their order.
+  const stmts: IrStmt[] = expr.arguments.nodes.map((arg) => lowerer.lowerExprStatement(arg));
+  const value = lowerGlobalObjectValue(lowerer, expr, loc);
+  return stmts.length === 0
+    ? value
+    : { kind: "seqExpr", stmts, result: value, type: value.type, loc };
 }
 
 /** `<function>.constructor(...)` and `new <function>.constructor(...)` on a

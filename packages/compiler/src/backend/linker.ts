@@ -43,7 +43,14 @@ import {
   type RuntimePackSelection,
 } from "./runtime-pack.js";
 import type { NativeLinkPlan } from "./link-plan.js";
-import { inputsWithoutLld, lldLinkerArgs, resolveCommandFile, resolvedLldFile } from "./lld.js";
+import {
+  inputsWithoutLld,
+  lldFailureLine,
+  lldFallbackWarning,
+  lldLinkerArgs,
+  resolveCommandFile,
+  resolvedLldFile,
+} from "./lld.js";
 import {
   bundledLinkPlan,
   bundledLinkRefusal,
@@ -54,6 +61,7 @@ import {
 import { resolveNativeHelperExecutable } from "./native-codegen.js";
 import { hugeTextLinkerArgs, rewriteHugeTextExecutable } from "./huge-text.js";
 import { systemLibraryLinkerArgs } from "./link-plan-core.js";
+import { wrapWasiComponent } from "./wasi-component.js";
 import {
   createDarwinDebugSymbols,
   installDarwinDebugSymbols,
@@ -851,6 +859,18 @@ async function linkBundled(
   await installRuntimeDataFiles(plan.runtimePack, plan.outputPath);
 }
 
+/** Whether the process already warned that a link fell back from lld. One
+ * warning per build is enough to make the size cost visible. */
+let warnedAboutLldFallback = false;
+
+/** Warns once that a link used the driver's default linker instead of lld,
+ * which produces much larger executables. */
+function warnLldFallback(reason: string): void {
+  if (warnedAboutLldFallback) return;
+  warnedAboutLldFallback = true;
+  process.stderr.write(lldFallbackWarning(reason));
+}
+
 export async function linkNativeExecutable(
   plan: NativeLinkPlan,
   options: {
@@ -1020,6 +1040,7 @@ export async function linkNativeExecutable(
       // A driver the host cannot start is not retried, since the same command
       // cannot succeed.
       if (lld.length === 0 || error instanceof CcCompileError) throw error;
+      warnLldFallback(`ld.lld failed (${lldFailureLine(subprocessFailureDetail(error))})`);
       await link(false);
       linkedWithDefaultLinker = true;
       // The ordering file named only lld's layout; this link did not use it.
@@ -1038,6 +1059,16 @@ export async function linkNativeExecutable(
     if (writesLinkMap) {
       const refusal = staticExecutableRefusal(plan.target, true, await readFile(linkMap, "utf8"));
       if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
+    }
+    // A component target links exactly like its core target, then wraps the
+    // linked module before anything observes or caches the output, so the
+    // executable cache stores the component rather than the core module.
+    if (plan.wasiComponent !== undefined) {
+      await wrapWasiComponent({
+        pack: plan.runtimePack,
+        kind: plan.wasiComponent,
+        modulePath: privateOut,
+      });
     }
     if (plan.darwinDebugSymbols) {
       try {

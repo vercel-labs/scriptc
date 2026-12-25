@@ -5,6 +5,11 @@ import { join } from "node:path";
 import { runCli } from "../cli/command.js";
 import type { NativeCacheWarmProfile } from "../cli/host.js";
 import {
+  wasmtimeCommand,
+  wasmtimeComponentRun,
+  wasmtimeMissingMessage,
+} from "../cli/wasmtime-run.js";
+import {
   selectNativeRuntimePack,
   stageNativeRuntimeSelection,
 } from "../backend/runtime-pack-native.js";
@@ -210,15 +215,28 @@ async function main(): Promise<number> {
     run: async (binary) => {
       const toolchain = getCompiler().toolchain;
       let executable = binary;
-      const args: string[] = [];
+      let args: string[] = [];
+      let wasmtime: string | null = null;
+      let guestEnv: NodeJS.ProcessEnv | undefined;
       if (toolchain.target.platform === "wasi") {
-        if (toolchain.wasiNodeRunner === undefined)
-          throw new Error("the WASI runner is missing from this installation");
-        executable = "node";
-        args.push("--no-warnings", toolchain.wasiNodeRunner, binary);
+        if (toolchain.target.wasmComponent === true) {
+          wasmtime = wasmtimeCommand();
+          executable = wasmtime;
+          const component = wasmtimeComponentRun(binary);
+          args = component.args;
+          guestEnv = component.env;
+        } else {
+          if (toolchain.wasiNodeRunner === undefined)
+            throw new Error("the WASI runner is missing from this installation");
+          executable = "node";
+          args.push("--no-warnings", toolchain.wasiNodeRunner, binary);
+        }
       }
-      const result = spawnSync(executable, args, { stdio: "inherit" });
+      const result = spawnSync(executable, args, { stdio: "inherit", env: guestEnv });
       if (result.error) {
+        if (wasmtime !== null) {
+          throw new Error(`${wasmtimeMissingMessage(wasmtime)} (${result.error.message})`);
+        }
         if (toolchain.target.platform === "wasi") {
           throw new Error(
             `could not start the Node.js WASI host: ${result.error.message}; running WASI modules requires Node.js 24 or newer on PATH; use scriptc build to compile without Node`,

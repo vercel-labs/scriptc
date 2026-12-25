@@ -1615,10 +1615,21 @@ static ScrCycType scr_arr_cyc_cref_type;
  * scr_arr_trace_v and skip the untraced slots. */
 static inline __attribute__((always_inline)) const ScrCycType *scr_arr_cyc_desc(
     ScrElemKind elem, const ScrArrOps *ops) {
-  if (elem == SCR_ELEM_ARR) return &scr_arr_cyc_type;
-  if (elem == SCR_ELEM_REF && ops != NULL && ops->trace != NULL) return &scr_arr_cyc_type;
-  if (elem == SCR_ELEM_CREF && ops != NULL && ops->trace != NULL && !scr_arr_ops_release_nothing_flag(ops))
+  if (elem == SCR_ELEM_ARR) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_ARRAY] == NULL, 0))
+      scr_cyc_install_array_walks();
+    return &scr_arr_cyc_type;
+  }
+  if (elem == SCR_ELEM_REF && ops != NULL && ops->trace != NULL) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_ARRAY] == NULL, 0))
+      scr_cyc_install_array_walks();
+    return &scr_arr_cyc_type;
+  }
+  if (elem == SCR_ELEM_CREF && ops != NULL && ops->trace != NULL && !scr_arr_ops_release_nothing_flag(ops)) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_CREF_ARRAY] == NULL, 0))
+      scr_cyc_install_cref_array_walks();
     return &scr_arr_cyc_cref_type;
+  }
   return &scr_arr_cyc_valued_type;
 }
 
@@ -4047,6 +4058,14 @@ uint8_t scr_arr_shift_state(ScrArr *a, uint64_t *slot_out) {
     uint8_t state = scr_arr_dense_state(a, 0);
     if (slot_out && (state == SCR_ARR_VALUE || state == SCR_ARR_FOREIGN))
       *slot_out = scr_arr_dense_get(a, 0);
+    /* A narrowed array's foreign element owns its out-of-line token: the
+     * payload moves out with the slot, but the token stays marked used
+     * unless it is freed here, so a queue that shifts its way through many
+     * dynamic elements would grow the vector by one entry per shift. Resolve
+     * the payload first (scr_arr_dense_get, above): freeing the token clears
+     * the vector's entry. */
+    if (state == SCR_ARR_FOREIGN && a->elem == SCR_ELEM_CREF)
+      scr_arr_foreign_drop(a, ((const uint32_t *)a->data)[0]);
     /* The first slot becomes head room; the tail stays where it is. */
     if (scr_arr_drop_front(a, 1)) return state;
     /* The prefix slides down with the tail. */

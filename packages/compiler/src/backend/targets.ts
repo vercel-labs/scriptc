@@ -16,9 +16,11 @@ export type NativeTargetName =
   | "linux-x64-gnu"
   | "linux-arm64-gnu"
   | "windows-x64-msvc"
+  | "windows-arm64-msvc"
   | "linux-x64-musl"
   | "linux-arm64-musl"
   | "wasm32-wasi"
+  | "wasm32-wasip2"
   | "ios-arm64"
   | "ios-simulator-arm64"
   | "android-arm64";
@@ -282,6 +284,16 @@ export interface NativeTargetSpec {
   llvmBackend: NativeHelperSpec["backend"];
   hostHelpers?: Partial<Record<NativeHelperHost, NativeHelperSpec>>;
   runtimePackPackage: string;
+  /** Whether the runtime pack can host a program that calls into Node.js
+   * (@scriptc/node). Its island units include an assembly context switch, so
+   * a pack for a target without one carries no island runtime. */
+  nodeIslands: boolean;
+  /** The manifest target a shared runtime pack names, when it differs from the
+   * scriptc target name (a component target links the core target's pack). */
+  runtimePackTargetName?: NativeTargetName;
+  /** The linked core module is wrapped into a WASI 0.2 component
+   * (wasi-component.ts). */
+  wasmComponent?: boolean;
 }
 
 export type NativeHelperHost =
@@ -305,6 +317,11 @@ const ARM64_ELF_LAYOUT =
   "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32";
 const X64_COFF_LAYOUT =
   "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+// AArch64 Windows shares the AArch64 layout and only changes the object
+// format's mangling (w = COFF); the helper reports it for a
+// aarch64-pc-windows-msvc target machine.
+const ARM64_COFF_LAYOUT =
+  "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32";
 const WASI_LAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
 
 /** The data layout of an LLVM target triple's target, for a build naming a
@@ -391,6 +408,7 @@ export const MACOS_ARM64_TARGET: NativeTargetSpec = {
   helper: DARWIN_ARM64_HELPER,
   llvmBackend: "AArch64",
   runtimePackPackage: "@scriptc/runtime-darwin-arm64",
+  nodeIslands: true,
 };
 
 export const MACOS_X64_TARGET: NativeTargetSpec = {
@@ -420,6 +438,7 @@ export const MACOS_X64_TARGET: NativeTargetSpec = {
   helper: DARWIN_X64_HELPER,
   llvmBackend: "X86",
   runtimePackPackage: "@scriptc/runtime-darwin-x64",
+  nodeIslands: true,
 };
 
 export const LINUX_X64_GNU_TARGET: NativeTargetSpec = {
@@ -455,6 +474,7 @@ export const LINUX_X64_GNU_TARGET: NativeTargetSpec = {
   helper: LINUX_X64_HELPER,
   llvmBackend: "X86",
   runtimePackPackage: "@scriptc/runtime-linux-x64-gnu",
+  nodeIslands: true,
 };
 
 export const LINUX_ARM64_GNU_TARGET: NativeTargetSpec = {
@@ -490,6 +510,7 @@ export const LINUX_ARM64_GNU_TARGET: NativeTargetSpec = {
   helper: LINUX_ARM64_HELPER,
   llvmBackend: "AArch64",
   runtimePackPackage: "@scriptc/runtime-linux-arm64-gnu",
+  nodeIslands: true,
 };
 
 export const WINDOWS_X64_MSVC_TARGET: NativeTargetSpec = {
@@ -521,6 +542,44 @@ export const WINDOWS_X64_MSVC_TARGET: NativeTargetSpec = {
   helper: WINDOWS_X64_HELPER,
   llvmBackend: "X86",
   runtimePackPackage: "@scriptc/runtime-win32-x64-msvc",
+  nodeIslands: true,
+};
+
+export const WINDOWS_ARM64_MSVC_TARGET: NativeTargetSpec = {
+  // Windows ARM64 has one C ABI, so the helper's MSVC-flavored object and
+  // the Zig-built GNU runtime pack link together as they do on x64.
+  name: "windows-arm64-msvc",
+  llvmTriple: "aarch64-pc-windows-msvc",
+  dataLayout: ARM64_COFF_LAYOUT,
+  cpu: "generic",
+  features: "",
+  pointerBits: 64,
+  endianness: "little",
+  objectFormat: "coff",
+  relocationModel: "pic",
+  codeModel: "small",
+  minimumOs: "Windows 10",
+  helperMinimumOs: "Windows 10",
+  architecture: "arm64",
+  platform: "win32",
+  outputSuffixes: { asm: ".asm", obj: ".obj", exe: ".exe" },
+  executableLinkerArgs: ["-target", "aarch64-windows-gnu", "-Wl,--gc-sections"],
+  defaultLinker: "zig",
+  defaultLinkerArgs: ["cc"],
+  runtimeSystemLibraries: ["advapi32", "iphlpapi", "ws2_32"],
+  linkerTargetTriple: "aarch64-windows-gnu",
+  runtimeCompileDefines: [],
+  // Native FFI library mode combines COFF objects with an x64-only localizer
+  // (object-localize.ts); the executable target this pack serves needs none.
+  supports: { asm: true, obj: true, exe: true, library: false },
+  helperPackage: WINDOWS_X64_HELPER.packageName,
+  helper: WINDOWS_X64_HELPER,
+  llvmBackend: "AArch64",
+  runtimePackPackage: "@scriptc/runtime-win32-arm64-msvc",
+  // No island runtime: scr_node_island.c's context switch is x64 assembly,
+  // and the pack omits it. The compiler refuses @scriptc/node for this
+  // target with SC3002 instead of failing the link.
+  nodeIslands: false,
 };
 
 export const LINUX_X64_MUSL_TARGET: NativeTargetSpec = {
@@ -591,6 +650,21 @@ export const WASM32_WASI_TARGET: NativeTargetSpec = {
     "win32-x64": WINDOWS_X64_HELPER,
   },
   runtimePackPackage: "@scriptc/runtime-wasm32-wasi",
+  nodeIslands: true,
+};
+
+/** WASI 0.2 (the component model) is the same preview1 core module as
+ * wasm32-wasi, wrapped after linking into a component with the pinned
+ * preview1 adapter (wasi-component.ts). Emission, linking, and the runtime
+ * pack are identical; only the post-link wrap differs. */
+export const WASM32_WASIP2_TARGET: NativeTargetSpec = {
+  ...WASM32_WASI_TARGET,
+  name: "wasm32-wasip2",
+  // The packed runtime objects are the preview1 core's, so the pack identity
+  // (minimumOs included) stays the core target's; only the post-link wrap
+  // makes the output a WASI 0.2 component.
+  runtimePackTargetName: "wasm32-wasi",
+  wasmComponent: true,
 };
 
 export const IOS_ARM64_TARGET: NativeTargetSpec = {
@@ -629,9 +703,11 @@ export const NATIVE_TARGETS = [
   LINUX_X64_GNU_TARGET,
   LINUX_ARM64_GNU_TARGET,
   WINDOWS_X64_MSVC_TARGET,
+  WINDOWS_ARM64_MSVC_TARGET,
   LINUX_X64_MUSL_TARGET,
   LINUX_ARM64_MUSL_TARGET,
   WASM32_WASI_TARGET,
+  WASM32_WASIP2_TARGET,
   IOS_ARM64_TARGET,
   IOS_SIMULATOR_ARM64_TARGET,
   ANDROID_ARM64_TARGET,
@@ -746,9 +822,14 @@ function requestedTarget(
     case "wasm32-wasi":
     case "wasm32-unknown-wasi":
       return WASM32_WASI_TARGET;
+    case "wasm32-wasip2":
+      return WASM32_WASIP2_TARGET;
     case "x86_64-windows-gnu":
     case "x86_64-pc-windows-msvc":
       return WINDOWS_X64_MSVC_TARGET;
+    case "aarch64-windows-gnu":
+    case "aarch64-pc-windows-msvc":
+      return WINDOWS_ARM64_MSVC_TARGET;
     case "aarch64-apple-ios":
       return hostPlatform === "darwin" ? IOS_ARM64_TARGET : null;
     case "aarch64-apple-ios-simulator":
@@ -829,7 +910,7 @@ export function nativeCodegenTargetRefusal(
     return null;
   const requested = env["SCRIPTC_TARGET"] ?? "";
   if (requested !== "") {
-    return `native assembly/object emission does not support SCRIPTC_TARGET=${requested} on this ${hostPlatform} ${hostArch} host; supported hosts are macOS arm64/x64, Linux x64/arm64, and Windows x64 (with wasm32-wasi on each)`;
+    return `native assembly/object emission does not support SCRIPTC_TARGET=${requested} on this ${hostPlatform} ${hostArch} host; supported hosts are macOS arm64/x64, Linux x64/arm64, and Windows x64 (with wasm32-wasi and wasm32-wasip2 on each)`;
   }
   if (hostPlatform === "darwin" && (hostArch === "arm64" || hostArch === "x64")) {
     const major = Number.parseInt(hostRelease.split(".", 1)[0] ?? "", 10);

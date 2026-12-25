@@ -528,6 +528,7 @@ async function build() {
                 ...baseVariant.defines,
               ],
             };
+            const unitSource = variant.source ?? unit.source;
             // The exception ABI's unwinder and the island diagnostic
             // report's backtrace keep their tables; every other runtime
             // unit drops them in the release and speed flavors.
@@ -619,7 +620,7 @@ async function build() {
                     ...(unitProfiles ? ["-Xclang", "-disable-llvm-passes"] : []),
                     "-emit-llvm",
                     "-c",
-                    join(runtimeSrc, unit.source),
+                    join(runtimeSrc, unitSource),
                     "-o",
                     optimized,
                   ]),
@@ -643,7 +644,7 @@ async function build() {
               if (unitBuild.profile !== undefined) profileMatches.push(unitBuild.profile);
               for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
             } else {
-              await compile(join(runtimeSrc, unit.source), output, unitFlags, unitUnwindTables);
+              await compile(join(runtimeSrc, unitSource), output, unitFlags, unitUnwindTables);
               if (unitDropUnwindTables) await stripUnwindTables(output);
             }
             const built = {
@@ -1006,7 +1007,7 @@ async function build() {
       version: packageManifest.version,
       built_from: packProvenance(repoRoot),
       target: matrix.target,
-      runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
+      runtime_abi: { version: 55, marker: "scr_runtime_abi_v55" },
       compiler: {
         command: compiler,
         identity: compilerVersion,

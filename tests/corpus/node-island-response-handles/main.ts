@@ -53,7 +53,8 @@ console.log("request", request.method, request.url, request.headers.get("x-b"));
 
 const server = createServer((req, res) => {
   res.setHeader("x-trace", "seen");
-  res.end(req.headers["x-trace"] ?? "none");
+  const trace = req.headers["x-trace"];
+  res.end(typeof trace === "string" ? trace : "none");
 });
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 const port = (server.address() as AddressInfo).port;

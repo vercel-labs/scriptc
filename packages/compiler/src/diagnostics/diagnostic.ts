@@ -1951,19 +1951,20 @@ export function stdlibSnapshotValueUseDiag(
 }
 
 /** A REACHED use of a part of the WebAssembly API scriptc does not
- * implement yet (SC2020): the streaming functions, Tag and Exception, the
- * classes as values. compile, instantiate, validate, the Module, Instance,
- * Memory, Table and Global constructors, Module.imports/exports/
+ * implement yet (SC2020): Tag and Exception, the classes and the streaming
+ * functions as values, prototype methods. compile, compileStreaming,
+ * instantiate, instantiateStreaming, validate, the Module, Instance, Memory,
+ * Table, Global, Tag and Exception constructors, Module.imports/exports/
  * customSections and the error classes lower (builtins/webassembly.ts).
  * `surface` names what was used ('WebAssembly.compileStreaming',
  * 'WebAssembly.Memory'). */
 export function webAssemblyDiag(surface: string, loc: SrcLoc): ScrDiagnostic {
   return {
     code: "SC2020",
-    message: `'${surface}' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, and the error classes over modules translated at build time, but not this part of the API`,
+    message: `'${surface}' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API`,
     loc,
     milestone: "later",
-    hint: "the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)",
+    hint: "the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)",
   };
 }
 
@@ -2467,6 +2468,23 @@ export function libAsyncSurfaceDiag(surface: string, loc: SrcLoc): ScrDiagnostic
     hint:
       "v1 library artifacts link no event loop, install no signal handlers, and create no threads — remove the surface from " +
       "everything the entry module reaches",
+  };
+}
+
+/** SC4027 — host-loop profile/API misuse: the host-loop surface belongs in
+ * a profile_format 3 profile with a `host_loop` object; top-level await in a
+ * host-loop library; `hostOperation` outside one, with a non-literal or
+ * undeclared operation name; `setHostOperationHandler` in compiled code.
+ * Separate from SC4001 (malformed profile JSON shape) because the misuse is
+ * a semantic/host contract question, not a typo. */
+export function libHostLoopDiag(detail: string, loc: SrcLoc): ScrDiagnostic {
+  return {
+    code: "SC4027",
+    message: detail,
+    loc,
+    hint:
+      'the host-loop pump is opt-in: set "profile_format": 3 and declare a "host_loop" object; ' +
+      "async exports must return Promise<void>, top-level await and `setHostOperationHandler` stay out of compiled code",
   };
 }
 

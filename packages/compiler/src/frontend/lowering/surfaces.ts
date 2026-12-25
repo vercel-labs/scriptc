@@ -2626,6 +2626,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.debounce",
         params: [DYN, DYN, DYN],
         result: DYN,
+        valueLength: 2,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2636,6 +2637,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.throttle",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2707,6 +2709,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.deprecate",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "required", type: DYN },
           { mode: "required", type: DYN },
@@ -2817,6 +2820,17 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     },
     process: {
       loadEnvFile: { fn: "process.loadEnvFile", params: [DYN], result: VOID },
+      execve: {
+        fn: "process.execve",
+        params: [DYN, DYN, DYN],
+        result: VOID,
+        valueParams: [
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        valueLength: 1,
+      },
       // Every spelling of process.cwd as a value is this one function, which
       // reads the directory when it is called. Node's main thread wraps it
       // under the name "wrappedCwd"; a worker sees the unwrapped function,
@@ -3283,6 +3297,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.readFdEncoded",
       "fs.readFdSync",
       "fs.readFdSyncBytes",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
       // The runtime encoding's check before a URL path converts
       // (fs-paths.ts).
       "fs.checkReadEncoding",
@@ -3312,6 +3328,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.writeFileOptionsDynModeSync",
       "fs.writeFileBytesOptionsDynModeSync",
       "fs.writeFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The data forms (bytes, and the checked argument whose type the call
     // site did not pin down) and the { encoding, mode, flag } option-record
@@ -3325,6 +3343,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.appendFileOptionsDynModeSync",
       "fs.appendFileBytesOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The fs stream members (bytesRead/bytesWritten, pending, path, close),
     // and the constructor's spelling for options that can hold a signal.
@@ -3631,6 +3651,13 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       fns: ["fs.callbackValue", "fs.callbackCall", "fs.callbackGlob"],
       note: "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions",
     },
+    {
+      id: "node-builtin.fs.streamTest",
+      kind: "node-builtin",
+      name: "fs stream class tests",
+      fns: ["fs.streamIs", "fs.streamIsDyn"],
+      note: "instanceof and class tests over the runtime's stdio and file stream handles",
+    },
     // fs.Utf8Stream lowers in lowerUtf8StreamNew, ahead of the module
     // table (the ambient declaration's constructor value).
     {
@@ -3677,6 +3704,92 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "mkdtempResult.dispose",
       ],
       note: "the created temp directory plus its path, remove() and disposal hooks; the path is a string, so only the utf8 encoding is accepted",
+    },
+    // @scriptc/fs-dir lowers in lowerFsDirCall: descriptor-relative opens,
+    // listings and kind reads behind an internal module whose Node body never
+    // runs, so the surface is the four runtime calls themselves.
+    {
+      id: "node-builtin.fs.promisesOptions",
+      kind: "node-builtin",
+      name: "fs/promises option and flag forms",
+      fns: [
+        "fsp.globError",
+        "fsp.watch",
+        "fsp.lchmodChk",
+        "fsp.copyFileFlags",
+        "fsp.mkdirMode",
+        "fsp.mkdirRecursive",
+        "fsp.mkdirRecursiveMode",
+        "fsp.realpathDyn",
+        "fsp.statOpts",
+        "fsp.lstatOpts",
+      ],
+      note: "the option-bearing and deferred fs/promises spellings: open, watch, glob, chmod and truncate ladders, mkdir modes, realpath with a resolver, and the stat/lstat option forms",
+    },
+    {
+      id: "node-builtin.timers.hostClock",
+      kind: "node-builtin",
+      name: "timers (host-clock scheduling)",
+      fns: [
+        "timers.setTimeout",
+        "timers.userDelay",
+        "timers.thisCallback",
+        "timers.setInterval",
+        "timers.clearInterval",
+        "timers.setTimeoutHandle",
+        "timers.clearTimeout",
+        "timers.close",
+        "timers.immediateClose",
+        "timers.dispose",
+        "timers.immediateDispose",
+        "timers.unref",
+        "timers.ref",
+        "timers.hasRef",
+        "timers.refresh",
+        "timers.setImmediate",
+        "timers.queueMicrotask",
+        "timers.queueMicrotaskDyn",
+        "timers.checkCallback",
+        "timers.clearImmediate",
+        "timers.immediateUnref",
+        "timers.immediateRef",
+        "timers.immediateHasRef",
+        "timers.clearNoop",
+        "timers.setImmediateFnValue",
+        "timers.immediatePromise",
+      ],
+      note: "the node:timers surface the host loop owns: timeout and interval registration, clearing, ref/unref, disposal and the immediate handles",
+    },
+    {
+      id: "node-builtin.timers.promises.hostClock",
+      kind: "node-builtin",
+      name: "timers/promises (host-clock scheduling)",
+      fns: [
+        "tp.setTimeout",
+        "tp.schedulerWait",
+        "tp.setImmediate",
+        "tp.setTimeoutValue",
+        "tp.setImmediateValue",
+        "tp.setTimeoutSignal",
+        "tp.setImmediateSignal",
+        "tp.schedulerWaitValue",
+        "tp.schedulerWaitSignal",
+      ],
+      note: "the node:timers/promises surface: delay-only setTimeout, setImmediate and scheduler.wait/yield, with their value and signal forms",
+    },
+    {
+      id: "node-builtin.process.nextTickScheduling",
+      kind: "node-builtin",
+      name: "process.nextTick (scheduling)",
+      fns: ["process.nextTick"],
+      note: "process.nextTick resumption",
+    },
+    {
+      id: "node-builtin.fs.dirDescriptors",
+      kind: "node-builtin",
+      name: "@scriptc/fs-dir descriptor operations",
+      fns: ["fs.dirOpenNoFollow", "fs.dirOpenChild", "fs.dirNames", "fs.dirChildKind"],
+      note: "descriptor-relative open, child open, name listing and entry-kind read",
     },
     // ── the Date slice (lowerDateCall/lowerNew): statics, construction,
     // stored read-only values, calendar getters, and ISO formatting.
@@ -3953,6 +4066,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.resourceMark",
         "perf.resourceClear",
         "perf.resourceBufferSize",
+        "perf.addListener",
+        "perf.onHandlerSet",
         "perf.entryResourceNum",
         "perf.entryResourceHas",
         "perf.entryResourceStr",
@@ -3964,7 +4079,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.entryKeep",
         "perf.entryRef",
       ],
-      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize; the resource fields and toJSON",
+      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize, and the resourcetimingbufferfull event with the listeners addEventListener and onresourcetimingbufferfull give it; the resource fields and toJSON",
     },
     {
       id: "node-builtin.perf_hooks.performance.eventLoopUtilization",
@@ -4132,7 +4247,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       kind: "node-builtin",
       name: "process.features",
       fns: ["process.features"],
-      note: "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
+      note: "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
     },
     {
       id: "node-builtin.process.chdir",
@@ -4995,9 +5110,10 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
       "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
       "toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the " +
       "default locale, or one string tag validated and negotiated as Node does), " +
-      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter with grapheme or word " +
-      "granularity; sentence segmentation, DateTimeFormat/ListFormat resolvedOptions, " +
-      "locale lists, and the remaining Intl constructors remain unsupported";
+      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter over a locale list or " +
+      "options (grapheme, word and sentence granularity, with resolvedOptions()); " +
+      "DateTimeFormat/ListFormat resolvedOptions, supportedLocalesOf and the remaining Intl " +
+      "constructors remain unsupported";
   } else if (container === "Object" && member === "assign") {
     hint =
       "spread instead: { ...a, ...b } builds the merged record; what lowers: the empty-target " +

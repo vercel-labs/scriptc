@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/namespace-typed-local-member/main.ts"
+ ],
+ "diags": []
+}

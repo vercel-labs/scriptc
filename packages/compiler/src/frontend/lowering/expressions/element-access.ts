@@ -4,6 +4,7 @@ import { lowerUnionTupleRead } from "./union-fields.js";
 import { keptLayoutTypeOf, refuseCopiedStore } from "../structural-instances.js";
 import { constituentTypes } from "../../ts7/checker.js";
 import { withoutParenthesesAssertionsSatisfies } from "../../outer-expressions.js";
+import { knownDictionaryWrite, lowerKnownDictionaryWrite } from "../dict-writes.js";
 import * as ts from "../../ts7/adapter.js";
 import { declaredTupleRestStart } from "../tuple-rest.js";
 import {
@@ -2116,6 +2117,85 @@ function lowerGuardedRecordWrite(
   };
 }
 
+/** `instance[k] = v` where the receiver value may hold an absence (an
+ * element the store cannot prove present, a stored optional value the
+ * checker renamed through an assertion): JavaScript evaluates the receiver,
+ * then the key, then the value, and only then does the member write on an
+ * absent receiver throw its TypeError. A receiver the store cannot prove
+ * present carries that check inside the setter's receiver argument, which
+ * would throw before the value runs, so the value evaluates into a hidden
+ * local and the check becomes a statement after it. Null for every other
+ * receiver (a single arm, no class payload, several non-unit arms): those
+ * keep their own lowering. */
+function lowerAbsentInstanceWrite(
+  lowerer: Lowerer,
+  expr: ts.BinaryExpression,
+  target: ts.ElementAccessExpression,
+  receiver: IrExpr,
+  key: string,
+  loc: SrcLoc,
+): IrStmt | null {
+  if (receiver.type.kind !== "union" || !hasClassPayload(lowerer, receiver.type)) return null;
+  const unionId = receiver.type.unionId;
+  const arms = lowerer.unions.get(unionId)?.arms;
+  if (arms?.length !== 2) return null;
+  const unitTag = arms.findIndex(isUnitType);
+  if (unitTag < 0) return null;
+  const present = arms[1 - unitTag]!;
+  if (isUnitType(present)) return null;
+  const stmts: IrStmt[] = [];
+  // JavaScript evaluates the receiver before the key and the value, and the
+  // store keeps the object it named: an RHS that rebinds the variable or the
+  // field the receiver was read from must not redirect the write. A repeatable
+  // read is still a live one, so the receiver goes into its own local here.
+  const receiverLocal = lowerer.declareHiddenLocal("%writeReceiver", receiver.type);
+  stmts.push({ kind: "varDecl", localId: receiverLocal.id, init: receiver, loc: receiver.loc });
+  const held = varRef(receiverLocal.id, receiver.type, receiver.loc);
+  const narrowed: IrExpr = {
+    kind: "unionNarrow",
+    unionId,
+    tag: 1 - unitTag,
+    value: held,
+    type: present,
+    loc,
+  };
+  const value = stabilized(lowerer, lowerer.lowerExpr(expr.right), "%writeValue", stmts);
+  // The write re-enters the element-write lowering with the narrowed
+  // receiver and the held value, so no check is fused into the receiver it
+  // stores and the value is never lowered twice.
+  const write = lowerer.withExpressionOverride(target.expression, narrowed, () =>
+    lowerer.withExpressionOverride(expr.right, value, () => lowerer.lowerElementWrite(expr)),
+  );
+  stmts.push({
+    kind: "if",
+    cond: {
+      kind: "unionIsTag",
+      unionId,
+      tag: unitTag,
+      negated: false,
+      value: held,
+      type: BOOL,
+      loc,
+    },
+    then: [
+      {
+        kind: "exprStmt",
+        expr: undefinedReceiverThrow(
+          { kind: "strLit", value: key, type: STRING, loc },
+          "set",
+          VOID,
+          loc,
+          arms[unitTag]!.kind === "nullT" ? "null" : "undefined",
+        ),
+        loc,
+      },
+    ],
+    else_: [write],
+    loc,
+  });
+  return { kind: "block", body: stmts, loc };
+}
+
 /** `b[i] = v` where the checker's flow type of `b` is a typed array but
  * its storage is wider. A hoisted JavaScript `var` (or a field written
  * after construction) holds `bytes | undefined`: the receiver, index and
@@ -3651,10 +3731,19 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
     }
   }
   // `C["x"] = v` on a static accessor: the bracket spelling of the dot
-  // write — the setter runs with the class as `this`.
+  // write — the setter runs with the class as `this`. A union receiver joins
+  // the path through a class arm, and an arm that holds an ABSENCE does not:
+  // a maybe-missing element must throw Node's TypeError before any setter
+  // runs, which the member write below answers (structural-class-properties).
+  const accessorArms =
+    checkedReceiver?.type.kind === "union"
+      ? lowerer.unions.get(checkedReceiver.type.unionId)?.arms
+      : undefined;
   if (
     checkedReceiver?.type.kind === "classval" ||
-    (checkedReceiver?.type.kind === "union" && hasClassPayload(lowerer, checkedReceiver.type))
+    (checkedReceiver?.type.kind === "union" &&
+      hasClassPayload(lowerer, checkedReceiver.type) &&
+      accessorArms?.some(isUnitType) !== true)
   ) {
     const loc = locOf(expr);
     const receiver = checkedReceiver ?? lowerer.lowerExpr(target.expression);
@@ -3707,6 +3796,20 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
     const obj = lowerer.lowerExpr(target.expression);
     if (obj.type.kind === "dyn") {
       const loc = locOf(expr);
+      const literalName = recordKeyLiteralText(target.argumentExpression);
+      if (literalName !== null && knownDictionaryWrite(lowerer, target.expression, expr.right))
+        return {
+          kind: "exprStmt",
+          expr: lowerKnownDictionaryWrite(
+            lowerer,
+            target.expression,
+            obj,
+            literalName,
+            expr.right,
+            loc,
+          ),
+          loc,
+        };
       const key = lowerRecordPropertyKey(
         lowerer,
         lowerer.lowerExpr(target.argumentExpression),
@@ -3740,6 +3843,12 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
       recordKeyTypeLiteralText(lowerer, target.argumentExpression);
     if (key !== null) {
       const receiver = lowerer.lowerExpr(target.expression);
+      // Node runs the receiver and the key, then the value, and only then
+      // does a member write on an absent receiver throw. A receiver the
+      // store cannot prove present takes the guarded write, which evaluates
+      // the value before its check throws.
+      const absent = lowerAbsentInstanceWrite(lowerer, expr, target, receiver, key, locOf(expr));
+      if (absent) return absent;
       const field = representedClassFieldTarget(lowerer, target.expression, key, receiver);
       if (field) {
         const value = lowerer.lowerExprExpecting(expr.right, field.fieldType);

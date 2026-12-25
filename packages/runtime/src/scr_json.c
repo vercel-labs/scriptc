@@ -4960,17 +4960,35 @@ static void scr_dyn_perf_entry_init(void) {
       scr_dyn_new_func(scr_closure_new(NULL, 0), scr_dyn_perf_node_timing_to_json, 0,
                        "native:PerformanceNodeTiming", "toJSON"));
   scr_error_prototype_hide(node_timing, "toJSON", 6);
-  ScrDyn *entry_protos[4] = {base, mark, measure, resource};
-  for (size_t i = 0; i < 4; i++) {
+  ScrDyn *entry_protos[5] = {base, mark, measure, resource, node_entry};
+  for (size_t i = 0; i < 5; i++) {
     scr_dyn_obj_set(entry_protos[i], "toJSON", 6,
         scr_dyn_new_func(scr_closure_new(NULL, 0), scr_dyn_perf_entry_to_json, 0,
                          "native:PerformanceEntry", "toJSON"));
     scr_error_prototype_hide(entry_protos[i], "toJSON", 6);
   }
+  static const char *const entry_fields[] = {"name", "entryType", "startTime", "duration"};
+  for (size_t i = 0; i < 4; i++) {
+    ScrClosure *closure = scr_closure_new(NULL, 1);
+    closure->caps[0] = scr_box_new(SCR_BOX_F64);
+    scr_box_set_f64(closure->caps[0], (double)i);
+    ScrDyn *getter = scr_dyn_new_func(closure, scr_dyn_perf_entry_get, 0,
+                                      "native:PerformanceEntry", entry_fields[i]);
+    scr_dyn_obj_set_accessor(base, entry_fields[i], strlen(entry_fields[i]), getter, NULL);
+  }
+  ScrClosure *detail_caps = scr_closure_new(NULL, 1);
+  detail_caps->caps[0] = scr_box_new(SCR_BOX_F64);
+  scr_box_set_f64(detail_caps->caps[0], 4);
+  ScrDyn *detail_getter = scr_dyn_new_func(detail_caps, scr_dyn_perf_entry_get, 0,
+                                           "native:PerformanceNodeEntry", "detail");
+  scr_dyn_obj_set_accessor(node_entry, "detail", 6, detail_getter, NULL);
+  scr_dyn_obj_set_attrs_at(node_entry, scr_dyn_obj_count(node_entry) - 1, false, false, true);
+  scr_atexit(scr_perf_meta_cleanup);
   scr_dyn_perf_entry_base_proto = base;
   scr_dyn_perf_mark_proto = mark;
   scr_dyn_perf_measure_proto = measure;
   scr_dyn_perf_node_timing_proto = node_timing;
+  scr_dyn_perf_node_entry_proto = node_entry;
   scr_dyn_perf_resource_proto = resource;
   /* The registry's references are the ones that outlive the program; the
    * statics borrow them. The creation references drop here, or the three
@@ -4980,6 +4998,7 @@ static void scr_dyn_perf_entry_init(void) {
   scr_dyn_release(mark);
   scr_dyn_release(measure);
   scr_dyn_release(resource);
+  scr_dyn_release(node_entry);
   scr_dyn_release(node_timing);
   scr_dyn_release(base);
 }
@@ -9573,6 +9592,9 @@ ScrDyn *scr_dyn_typed_ref_bag_method(const ScrDyn *d, const char *key, size_t ke
 }
 
 static const ScrDynTypedClassOps *scr_typed_ref_class_ops(const ScrDyn *d) {
+  /* `exact` is a thunk on the instance: a capsule whose referent does not
+   * exist has no class table to ask, so nothing dereferences it or calls the
+   * thunk for one. */
   if (!d->v.typed_ref.klass || !d->v.typed_ref.ptr) return NULL;
   const ScrDynTypedClassOps *ops = (const ScrDynTypedClassOps *)(const void *)d->v.typed_ref.array;
   return ops->exact ? ops->exact(d->v.typed_ref.ptr) : ops;
@@ -25155,14 +25177,21 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
   if (recv->kind == SCR_DYN_TYPED_REF && recv->v.typed_ref.commit &&
       (!strncmp(recv->v.typed_ref.type_key, "record:", 7) ||
        !strncmp(recv->v.typed_ref.type_key, "object:", 7))) {
+    /* A class instance's extra leaves its bag (and the cached view) without
+     * building the view, and a delete of a key nothing holds stops here. */
     const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(recv, key->data, key->len);
     if (extras && scr_class_extra_key_delete(recv, extras, key->data, key->len, key, strict))
       return;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
+    /* A tuple's view is an array, whose own entries the general delete below
+     * already handles; only an object view answers this question without one,
+     * and a layout-mode object answers it without leaving layout mode. */
     bool has_own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
                    (scr_dyn_is_layout(materialized)
                         ? scr_dyn_layout_slot(materialized, key->data, key->len) != NULL
                         : scr_dyn_entry(materialized, key) != NULL);
+    /* Nothing changed, so the native value needs no commit either. An
+     * Error's slot names keep theirs. */
     if (!scr_exc_pending() && materialized->kind == SCR_DYN_OBJ && !has_own &&
         !scr_error_slot_name_bytes(key->data, key->len)) {
       scr_dyn_release(materialized);

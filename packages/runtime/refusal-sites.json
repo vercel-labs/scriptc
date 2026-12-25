@@ -290,6 +290,12 @@
  {
   "file": "scr_console_native.c",
   "function": "scr_console_inst_invoke",
+  "message": "Calling console.%s through a stored value has no lowering; call it directly",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_console_native.c",
+  "function": "scr_console_inst_invoke",
   "message": "Format strings through dynamic Console calls have no lowering",
   "code": "SC2020"
  },

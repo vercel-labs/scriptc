@@ -1,0 +1,6 @@
+map-subclass-runtime-override.ts:11:13 - error SC1090: an inherited Map.get call through 'Base' while a subclass declares 'get' (the runtime class decides which method runs, so the receiver's class must decide here; call it on a value typed as the class that declares 'get') is not supported yet
+
+  10 | const view: Base = new Sub();
+  11 | console.log(view.get('a'));
+     |             ^~~~~~~~
+  12 | 

@@ -4,15 +4,21 @@ import { strictUndeclaredGlobalTarget } from "../strict-undeclared-writes.js";
 import { lowerSloppyGlobalReceiver } from "../lower-global-value.js";
 import { lowerCjsExportsObjectWrite } from "../cjs-exports-object-value.js";
 import {
-  fenceConsoleMutation,
   isConsoleExpression,
   isConsoleObjectRead,
   refuseConsoleRecordComparison,
   soleRecordArm,
 } from "../coercions/console-records.js";
+import { consoleMemberWriteExpr, isConsoleMemberTarget } from "../console-overrides.js";
 import { lowerStaticPrivateAssignment } from "../private-statics.js";
 import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
+import { nodeGlobalObjectOf } from "../node-value-reads.js";
+import {
+  PROCESS_EMIT,
+  PROCESS_REALLY_EXIT,
+  processOverrideWriteValue,
+} from "../process-overrides.js";
 import { withoutParentheses } from "../../outer-expressions.js";
 import { bindingNeverReassigned } from "../../binding-writes.js";
 import { stdlibGlobalNameOf } from "../surfaces.js";
@@ -1188,6 +1194,34 @@ export function lowerNativeFunctionAssignment(
     target.questionDotToken
   )
     return null;
+  // `process.emit = fn` / `process.reallyExit = fn`: the replaceable process
+  // function slots (process-overrides.ts). The assignment's value is the
+  // right-hand side, and the write stores it in the replacement slot.
+  if (
+    ts.isPropertyAccessExpression(target) &&
+    (target.name.text === PROCESS_EMIT || target.name.text === PROCESS_REALLY_EXIT) &&
+    nodeGlobalObjectOf(lowerer, target.expression) === "process"
+  ) {
+    const loc = locOf(expr);
+    const value = lowerer.lowerExprExpecting(expr.right, DYN);
+    const local = lowerer.declareHiddenLocal("%processOverrideValue", value.type);
+    const reference = varRef(local.id, value.type, loc);
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: local.id, init: value, loc },
+        processOverrideWriteValue(
+          lowerer,
+          target.name.text as typeof PROCESS_EMIT | typeof PROCESS_REALLY_EXIT,
+          reference,
+          loc,
+        ),
+      ],
+      result: reference,
+      type: value.type,
+      loc,
+    };
+  }
   // Checked constructors share the callable's live property descriptors.
   const classType = storedClassValueType(lowerer, target.expression);
   const staticClass =
@@ -2106,7 +2140,6 @@ function lowerOptionalStringCompare(
 }
 
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {
-  fenceConsoleMutation(lowerer, expr);
   const loc = locOf(expr);
   const op = expr.operatorToken.kind;
 
@@ -2125,6 +2158,13 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     const urlWrite = lowerUrlAssignment(lowerer, expr);
     if (urlWrite) return urlWrite;
     if (op === ts.SyntaxKind.EqualsToken) {
+      // `console.log = replacement` in value position: the override map
+      // write, yielding the right-hand side (console-overrides.ts).
+      if (
+        (ts.isPropertyAccessExpression(expr.left) || ts.isElementAccessExpression(expr.left)) &&
+        isConsoleMemberTarget(lowerer, expr.left)
+      )
+        return consoleMemberWriteExpr(lowerer, expr.left, expr.right, loc);
       const prototypeWrite = lowerClassPrototypeComputedAssignment(lowerer, expr);
       if (prototypeWrite) return prototypeWrite;
       const staticPrivateWrite = lowerStaticPrivateAssignment(lowerer, expr);

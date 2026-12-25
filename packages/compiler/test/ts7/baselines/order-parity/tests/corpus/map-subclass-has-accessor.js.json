@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/map-subclass-has-accessor.js"
+ ],
+ "diags": []
+}

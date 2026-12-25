@@ -103,86 +103,179 @@ const classvalAnswers = new WeakMap<
   }
 >();
 
-export function jsTypeHoldsClassval(
-  type: IrType,
-  shapes: ShapeRegistry,
-  unions: UnionRegistry,
-  seenShapes = new Set<string>(),
-  seenUnions = new Set<string>(),
-  state: { hits: number } = { hits: 0 },
-): boolean {
-  const cacheKey =
-    type.kind === "record"
-      ? `s:${type.shapeId}`
-      : type.kind === "union"
-        ? `u:${type.unionId}`
-        : null;
-  let answers: Map<string, boolean> | null = null;
-  if (cacheKey !== null) {
-    let cache = classvalAnswers.get(shapes);
-    if (
-      cache === undefined ||
-      cache.shapesRevision !== shapes.revision ||
-      cache.unionsRevision !== unions.revision ||
-      cache.unions !== unions
-    ) {
-      cache = {
-        shapesRevision: shapes.revision,
-        unionsRevision: unions.revision,
-        unions,
-        answers: new Map(),
-      };
-      classvalAnswers.set(shapes, cache);
-    }
-    answers = cache.answers;
-    const cached = answers.get(cacheKey);
-    if (cached !== undefined) return cached;
+function classvalNodeKey(type: IrType): string | null {
+  if (type.kind === "record") return `s:${type.shapeId}`;
+  if (type.kind === "union") return `u:${type.unionId}`;
+  return null;
+}
+
+function classvalAnswerCache(shapes: ShapeRegistry, unions: UnionRegistry): Map<string, boolean> {
+  let cache = classvalAnswers.get(shapes);
+  if (
+    cache === undefined ||
+    cache.shapesRevision !== shapes.revision ||
+    cache.unionsRevision !== unions.revision ||
+    cache.unions !== unions
+  ) {
+    cache = {
+      shapesRevision: shapes.revision,
+      unionsRevision: unions.revision,
+      unions,
+      answers: new Map(),
+    };
+    classvalAnswers.set(shapes, cache);
   }
-  const fresh = seenShapes.size === 0 && seenUnions.size === 0;
+  return cache.answers;
+}
+
+function classvalKnown(type: IrType, answers: Map<string, boolean>): boolean | null {
   switch (type.kind) {
     case "classval":
       return true;
     case "array":
-      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions, state);
+    case "set":
+      return classvalKnown(type.elem, answers);
+    case "map": {
+      const key = classvalKnown(type.key, answers);
+      return key !== false ? key : classvalKnown(type.value, answers);
+    }
+    case "record":
+    case "union": {
+      const key = classvalNodeKey(type)!;
+      const answer = answers.get(key);
+      return answer === undefined ? null : answer;
+    }
+    default:
+      return false;
+  }
+}
+
+export function jsTypeHoldsClassval(
+  type: IrType,
+  shapes: ShapeRegistry,
+  unions: UnionRegistry,
+): boolean {
+  switch (type.kind) {
+    case "classval":
+      return true;
+    case "array":
+      return jsTypeHoldsClassval(type.elem, shapes, unions);
     case "map":
       return (
-        jsTypeHoldsClassval(type.key, shapes, unions, seenShapes, seenUnions, state) ||
-        jsTypeHoldsClassval(type.value, shapes, unions, seenShapes, seenUnions, state)
+        jsTypeHoldsClassval(type.key, shapes, unions) ||
+        jsTypeHoldsClassval(type.value, shapes, unions)
       );
     case "set":
-      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions, state);
+      return jsTypeHoldsClassval(type.elem, shapes, unions);
+    case "record":
     case "union": {
-      if (seenUnions.has(type.unionId)) {
-        state.hits++;
-        return false;
+      const answers = classvalAnswerCache(shapes, unions);
+      const rootKey = classvalNodeKey(type)!;
+      const cached = answers.get(rootKey);
+      if (cached !== undefined) return cached;
+      let fast: boolean | null = false;
+      if (type.kind === "record") {
+        const shape = shapes.get(type.shapeId);
+        for (const field of shape?.fields ?? []) {
+          const part = classvalKnown(field.type, answers);
+          if (part === null) {
+            fast = null;
+            break;
+          }
+          if (part) {
+            fast = true;
+            break;
+          }
+        }
+        if (fast === false && shape?.indexValue !== undefined) {
+          const part = classvalKnown(shape.indexValue, answers);
+          if (part === null) fast = null;
+          else if (part) fast = true;
+        }
+      } else {
+        for (const arm of unions.get(type.unionId)?.arms ?? []) {
+          const part = classvalKnown(arm, answers);
+          if (part === null) {
+            fast = null;
+            break;
+          }
+          if (part) {
+            fast = true;
+            break;
+          }
+        }
       }
-      const before = state.hits;
-      seenUnions.add(type.unionId);
-      const result =
-        unions
-          .get(type.unionId)
-          ?.arms.some((arm) =>
-            jsTypeHoldsClassval(arm, shapes, unions, seenShapes, seenUnions, state),
-          ) === true;
-      if (result || fresh || state.hits === before) answers?.set(cacheKey!, result);
-      return result;
-    }
-    case "record": {
-      if (seenShapes.has(type.shapeId)) {
-        state.hits++;
-        return false;
+      if (fast !== null) {
+        answers.set(rootKey, fast);
+        return fast;
       }
-      const before = state.hits;
-      seenShapes.add(type.shapeId);
-      const shape = shapes.get(type.shapeId);
-      const result =
-        shape?.fields.some((field) =>
-          jsTypeHoldsClassval(field.type, shapes, unions, seenShapes, seenUnions, state),
-        ) === true ||
-        (shape?.indexValue !== undefined &&
-          jsTypeHoldsClassval(shape.indexValue, shapes, unions, seenShapes, seenUnions, state));
-      if (result || fresh || state.hits === before) answers?.set(cacheKey!, result);
-      return result;
+      const nodes = new Map<string, { type: IrType; edges: string[]; direct: boolean }>();
+      const queue: string[] = [];
+      const add = (nodeType: IrType): string => {
+        const key = classvalNodeKey(nodeType)!;
+        if (!nodes.has(key)) {
+          nodes.set(key, { type: nodeType, edges: [], direct: false });
+          queue.push(key);
+        }
+        return key;
+      };
+      const scan = (nodeType: IrType, node: { edges: string[]; direct: boolean }): void => {
+        switch (nodeType.kind) {
+          case "classval":
+            node.direct = true;
+            return;
+          case "array":
+          case "set":
+            scan(nodeType.elem, node);
+            return;
+          case "map":
+            scan(nodeType.key, node);
+            scan(nodeType.value, node);
+            return;
+          case "record":
+          case "union": {
+            const key = classvalNodeKey(nodeType)!;
+            const known = answers.get(key);
+            if (known === undefined) node.edges.push(add(nodeType));
+            else if (known) node.direct = true;
+            return;
+          }
+          default:
+            return;
+        }
+      };
+      add(type);
+      for (let i = 0; i < queue.length; i++) {
+        const node = nodes.get(queue[i]!)!;
+        if (node.type.kind === "record") {
+          const shape = shapes.get(node.type.shapeId);
+          for (const field of shape?.fields ?? []) scan(field.type, node);
+          if (shape?.indexValue !== undefined) scan(shape.indexValue, node);
+        } else if (node.type.kind === "union") {
+          for (const arm of unions.get(node.type.unionId)?.arms ?? []) scan(arm, node);
+        }
+      }
+      const reverse = new Map<string, string[]>();
+      const reaches = new Set<string>();
+      for (const [key, node] of nodes) {
+        if (node.direct) reaches.add(key);
+        for (const edge of node.edges) {
+          if (!nodes.has(edge)) continue;
+          const from = reverse.get(edge);
+          if (from === undefined) reverse.set(edge, [key]);
+          else from.push(key);
+        }
+      }
+      const pending = [...reaches];
+      for (let i = 0; i < pending.length; i++) {
+        for (const previous of reverse.get(pending[i]!) ?? []) {
+          if (reaches.has(previous)) continue;
+          reaches.add(previous);
+          pending.push(previous);
+        }
+      }
+      for (const key of nodes.keys()) answers.set(key, reaches.has(key));
+      return reaches.has(rootKey);
     }
     default:
       return false;

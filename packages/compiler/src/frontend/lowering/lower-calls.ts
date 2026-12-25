@@ -15453,6 +15453,24 @@ export function lowerObjectMethodCall(
     : applyDeferredArrayClassCheck(lowerer, result, check);
 }
 
+/** Whether a surplus argument (one past the declared parameters) can run
+ * code: a literal or a plain read is evaluated and dropped with nothing
+ * observable, everything else (a call, a member read, an assignment) is
+ * JavaScript order the direct lanes cannot express. */
+function surplusArgumentHasEffect(argument: ts.Expression): boolean {
+  let e: ts.Expression = argument;
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e))
+    e = e.expression;
+  return !(
+    ts.isNumericLiteral(e) ||
+    ts.isStringLiteralLike(e) ||
+    ts.isIdentifier(e) ||
+    e.kind === ts.SyntaxKind.TrueKeyword ||
+    e.kind === ts.SyntaxKind.FalseKeyword ||
+    e.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
 function lowerObjectMethodCallOn(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -15800,27 +15818,50 @@ function lowerObjectMethodCallOn(
       !(found.declarer.decl && isJsSourceFile(ts.getSourceFileOfNode(found.declarer.decl)))
         ? widened
         : null;
-    const args = lowerer.completeArgs(
-      call.arguments.nodes,
-      own?.params ?? found.sig.params,
-      loc,
-      call,
-    );
+    const params = own?.params ?? found.sig.params;
+    // A surplus argument with an effect must still run, in source order,
+    // after the fixed arguments; only the dynamic call lowers the whole
+    // argument list left to right. A call with one keeps that lane and
+    // takes none of the direct ones, which would drop or reorder it.
+    const effectfulSurplus = call.arguments.nodes
+      .slice(params.length)
+      .some((argument) => surplusArgumentHasEffect(argument));
+    const surplusPrelude: IrStmt[] = [];
+    const args = lowerer.completeArgs(call.arguments.nodes, params, loc, call, surplusPrelude);
     if (virtual) lowerer.noteVirtualEdge(info, method);
     else lowerer.noteEdge(`%${found.declarer.def.name}.${method}`);
+    /* The direct call's arguments are (receiver, fixed...). A surplus
+     * argument with an effect runs after the last of them and before the
+     * call: the last argument evaluates into a hidden local, the surplus
+     * expressions run, and the call reads the local. */
+    const orderSurplus = (receiverArg: IrExpr, callArgs: readonly IrExpr[]): IrExpr[] => {
+      const list: IrExpr[] = [receiverArg, ...callArgs];
+      if (surplusPrelude.length === 0) return list;
+      const last = list[list.length - 1]!;
+      const slot = lowerer.declareHiddenLocal("%surplusAfter", last.type);
+      slot.mutable = true;
+      list[list.length - 1] = {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: slot.id, init: last, loc }, ...surplusPrelude],
+        result: varRef(slot.id, last.type, loc),
+        type: last.type,
+        loc,
+      };
+      return list;
+    };
     const fallback: IrExpr = virtual
       ? {
           kind: "virtualCall",
           className: info.def.name,
           method,
-          args: [lowerer.upcastTo(value, info.def.name), ...args],
+          args: orderSurplus(lowerer.upcastTo(value, info.def.name), args),
           type: found.sig.ret,
           loc,
         }
       : {
           kind: "call",
           callee: `%${found.declarer.def.name}.${method}${own ? "$own" : ""}`,
-          args: [lowerer.upcastTo(value, found.declarer.def.name), ...args],
+          args: orderSurplus(lowerer.upcastTo(value, found.declarer.def.name), args),
           type: own?.ret ?? found.sig.ret,
           loc,
         };
@@ -15833,6 +15874,7 @@ function lowerObjectMethodCallOn(
     const declarerFile = found.declarer.decl ? ts.getSourceFileOfNode(found.declarer.decl) : null;
     const original =
       virtual ||
+      effectfulSurplus ||
       call.arguments.nodes.some(ts.isSpreadElement) ||
       !declarerFile ||
       (isJsSourceFile(declarerFile) && !lowerer.checkedJsFile(declarerFile))
@@ -15841,19 +15883,24 @@ function lowerObjectMethodCallOn(
             originalId: (): string | undefined => found.declarer.prototypeOriginals?.get(method),
             directCall: (): IrExpr => fallback,
           };
+    // Effect-free surplus arguments are dropped at compile time; one with
+    // an effect runs after the direct call's last argument (orderSurplus),
+    // so both lanes evaluate every argument in source order.
+    const directLane: IrExpr = fallback;
     const result = classCallbackCall(
       lowerer,
       value,
       method,
       call.arguments.nodes,
-      fallback,
+      directLane,
       loc,
       ts.getTextOfNode(access),
       original,
       // The declared dispatch answers while nothing is replaced, for the
       // calls whose dynamic form is not chosen for another reason (a spread
       // argument, an inferred JavaScript result).
-      call.arguments.nodes.some(ts.isSpreadElement) ||
+      effectfulSurplus ||
+        call.arguments.nodes.some(ts.isSpreadElement) ||
         !declarerFile ||
         (isJsSourceFile(declarerFile) && !lowerer.checkedJsFile(declarerFile))
         ? undefined

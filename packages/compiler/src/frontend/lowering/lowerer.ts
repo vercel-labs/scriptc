@@ -288,6 +288,7 @@ import {
   checkedNativeCallableValue,
   pathModuleValue,
   settleLoaderShareEnv,
+  settleLoaderSpeculation,
   utilTypesModuleValue,
 } from "./lower-builtin-values.js";
 import { devirtualizeVirtualCalls } from "./devirtualize.js";
@@ -6848,6 +6849,27 @@ export class Lowerer {
   /** node-value-reads.ts's answer per global object (`process`,
    * `performance`): whether a JavaScript source reads it as a value. */
   readonly nodeObjectValueReads = new Map<string, boolean>();
+  /** node-value-reads.ts's answer per global object: whether the program
+   * indexes a value holding it by a key that can name the builtin loader, or
+   * lets such a value escape. */
+  readonly nodeObjectIndexes = new Map<string, boolean>();
+  /** node-value-reads.ts's record: the Node global objects the program
+   * stores as values (`let held = globalThis.process`, an argument, a
+   * return, a value read off something that can be the global object). A
+   * stored object can name a member by a key only the run time knows, so the
+   * loader its census keeps holds its build-time diagnostics
+   * (lower-builtin-values.ts's settleLoaderSpeculation). */
+  readonly nodeObjectsStored = new Set<string>();
+  /** lower-builtin-values.ts's record: whether the program asked for the
+   * builtin module loader outside a Node object's census, which makes it a
+   * program that may use workers once the loader is known to be reachable
+   * (settleLoaderSpeculation). */
+  loaderWorkers = false;
+  /** node-value-reads.ts's record: the helpers that answer a Node global
+   * object's census (`%builtin.object.process`). A reference to the builtin
+   * loader from one of them is retention, not the program naming it
+   * (lower-builtin-values.ts's settleLoaderSpeculation). */
+  readonly nodeObjectTables = new Set<string>();
   /** web-streams-dyn.ts's answer: whether a JavaScript source names a web
    * stream class; undefined until asked. */
   namesWebStreamClass: boolean | undefined = undefined;
@@ -7244,6 +7266,11 @@ export class Lowerer {
       mapTable("assertHelpers", this.assertHelpers),
       mapTable("inspectHelpers", this.inspectHelpers),
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
+      // Which Node global objects the program stores as values, and the
+      // census tables it built: what settleLoaderSpeculation decides the
+      // builtin loader's module table from.
+      setTable("nodeObjectsStored", this.nodeObjectsStored),
+      setTable("nodeObjectTables", this.nodeObjectTables),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
       setTable("callReceiverFreeFunctions", this.callReceiverFreeFunctions),
       setTable("receiverFreeGlobalBindings", this.receiverFreeGlobalBindings),
@@ -7901,6 +7928,10 @@ export class Lowerer {
     "storedGlobalReadNames",
     "globalLookupNames",
     "nodeObjectValueReads",
+    // node-value-reads.ts's walk for a member read of a held Node global
+    // object by a key that can name the builtin loader: a pure function of
+    // the sources, recomputed when asked.
+    "nodeObjectIndexes",
     "namesWebStreamClass",
     "namesUrlPattern",
     "typedWebStreams",
@@ -8142,6 +8173,14 @@ export class Lowerer {
         "usesWorkers",
         () => this.usesWorkers,
         () => (this.usesWorkers = true),
+      ),
+      // A loader a unit spelled, held until the whole program says whether a
+      // fenced site left it unreachable (settleLoaderSpeculation in
+      // lower-builtin-values.ts).
+      flag(
+        "loaderWorkers",
+        () => this.loaderWorkers,
+        () => (this.loaderWorkers = true),
       ),
       flag(
         "workerThreads",
@@ -17697,6 +17736,10 @@ export class Lowerer {
     // that looks for a rare kind: they skip a function that cannot hold one
     // instead of walking it.
     const census = new FunctionCensus();
+    // Whether the builtin module loader serves its table or keeps it a
+    // build-time diagnostic, and whether the program reaches it, is decided
+    // by what the program spelled.
+    this.timedPass("settleLoaderSpeculation", () => settleLoaderSpeculation(this, functions));
     // Whether the program uses workers is final now.
     this.timedPass("settleLoaderShareEnv", () => settleLoaderShareEnv(this, functions));
     // Every instance of every generic value is known now (the

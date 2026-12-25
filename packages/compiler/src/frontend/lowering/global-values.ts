@@ -479,8 +479,9 @@ function globalValueOf(lowerer: Lowerer, spelling: ts.Node): ts.Node {
  * decide, an operand that can be a logical expression's result). It ends,
  * and is not stored, as the receiver of a member or element read, the
  * operand of `typeof`, `void`, `delete`, `!` or a comparison, a condition,
- * a statement, or the initializer of a `const` the compiler follows. */
-function storedAt(value: ts.Node): boolean {
+ * a statement, or the initializer of a `const` the compiler follows.
+ * node-value-reads.ts asks it of a read of a Node global object. */
+export function storedAt(value: ts.Node): boolean {
   const parent = value.parent;
   if (parent === undefined) return false;
   if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) return false;

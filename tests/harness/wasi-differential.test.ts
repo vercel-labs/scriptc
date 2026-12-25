@@ -5,7 +5,7 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -640,5 +640,136 @@ ${[0, 1, 2]
     const node = await execFileAsync(process.execPath, [entry]);
     expect(result.stdout).toBe(node.stdout);
     expect(result.stderr).toBe(node.stderr);
+  });
+
+  /* A JavaScript module that holds a Node global object as a value keeps the
+   * object's census as a table, and a target that cannot host one of those
+   * members keeps that member as a runtime refusal, because nothing in the
+   * census is reached unless the source names it. Issue #5649: a module that
+   * reads `globalThis.process` and its members by name refused every
+   * wasm32-wasi build over `os.freemem`, a member it never reaches. A program
+   * that hands the loader a module id, or that spells the loader itself,
+   * keeps the build-time refusal. */
+  async function compileFixture(name: string, source: string) {
+    const dir = await mkdtemp("/tmp/scriptc-wasi-held-object-");
+    const entry = join(dir, name);
+    await writeFile(entry, source);
+    const outPath = join(dir, "program.wasm");
+    return { entry, outPath, result: await compile(entry, { outDir: dir, outPath }) };
+  }
+
+  test("a program that holds the process object compiles and runs", async () => {
+    const { entry, outPath, result } = await compileFixture(
+      "held.js",
+      `const held = globalThis.process;
+const parts = [typeof held, typeof held.cwd, held === globalThis.process];
+console.log(parts.join(" "));
+`,
+    );
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    expect(result.backend).toBe("llvm");
+    const node = await run(process.execPath, ["--no-warnings", entry]);
+    const wasm = await run(process.execPath, [
+      "--no-warnings",
+      "--experimental-wasi-unstable-preview1",
+      "-e",
+      WASI_RUNNER,
+      outPath,
+    ]);
+    expect(wasm).toEqual(node);
+  });
+
+  test.each([
+    [
+      "a module id taken from the held object",
+      `function load(host, key) {
+  return host[key]("node:os").freemem() > 0;
+}
+console.log(load(globalThis.process, "getBuiltinModule"));
+`,
+    ],
+    [
+      "the spelled loader",
+      `const load = process.getBuiltinModule;
+console.log(load("node:os").freemem() > 0);
+`,
+    ],
+    [
+      "the loader under a literal key",
+      `const held = globalThis.process;
+if (typeof held === "object" && held !== null) console.log(held["getBuiltinModule"]("node:os").freemem() > 0);
+`,
+    ],
+    [
+      "the loader under a key the compiler cannot resolve",
+      `const held = globalThis.process;
+const key = "getBuiltinModule";
+if (typeof held === "object" && held !== null) console.log(held[key]("node:os").freemem() > 0);
+`,
+    ],
+    [
+      "a process value that escapes its holder",
+      `function load(host) {
+  return host["getBuiltinModule"]("node:os").freemem() > 0;
+}
+const held = globalThis.process;
+console.log(load(held));
+`,
+    ],
+  ])("a program that calls a loader member keeps SC3002: %s", async (_name, source) => {
+    const { result } = await compileFixture("loader.js", source);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.diagnostics).toHaveLength(1);
+    expect(result.diagnostics[0]?.code).toBe("SC3002");
+    expect(result.diagnostics[0]?.message).toMatch(/system memory statistics/);
+  });
+
+  /* A settled await takes the coroutine hop instead of parking, and the hop
+   * is a helper both lowerings share (packages/runtime/src/scr_async.c): a
+   * definition inside the native-only branch leaves a WASI link without
+   * scr_coro_hop_push, which failed with SC3004 on every program that awaited
+   * a settled promise (issue #5649's repro traded its SC3002 for it). */
+  test("a program that awaits settled promises links and runs", async () => {
+    const { entry, outPath, result } = await compileFixture(
+      "settled-await.ts",
+      `async function settled(): Promise<number> {
+  const value = await Promise.resolve(7);
+  return value + 1;
+}
+async function deferred(): Promise<string> {
+  return await new Promise<string>((resolve) => resolve("deferred"));
+}
+settled().then((value) => console.log("settled", value));
+deferred().then((text) => console.log("deferred", text));
+`,
+    );
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    expect(result.backend).toBe("llvm");
+    const node = await run(process.execPath, ["--no-warnings", entry]);
+    const wasm = await run(process.execPath, [
+      "--no-warnings",
+      "--experimental-wasi-unstable-preview1",
+      "-e",
+      WASI_RUNNER,
+      outPath,
+    ]);
+    expect(wasm).toEqual(node);
+  });
+
+  test("a direct import keeps SC3002 beside a held process object", async () => {
+    const { result } = await compileFixture(
+      "both.mjs",
+      `import { freemem } from "node:os";
+const held = globalThis.process;
+console.log(typeof held.cwd, freemem() > 0);
+`,
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.diagnostics.map((d) => d.code)).toEqual(["SC3002"]);
+    expect(result.diagnostics[0]?.message).toMatch(/system memory statistics/);
   });
 });

@@ -794,6 +794,58 @@ function moduleMemberUnsupported(module: string, key: IrExpr, loc: SrcLoc): IrEx
   };
 }
 
+/** The loader's module table keeps its build-time diagnostics, or serves the
+ * target as a runtime refusal.
+ *
+ * The table below `process.getBuiltinModule` names every module an id can be
+ * at run time, and with each of them the member values a target may not
+ * host. A target that cannot host one keeps it as a runtime refusal instead
+ * of refusing the program (backend/target-diagnostics.ts), which is what a
+ * module that keeps `globalThis.process` in a table, as effect's Redactable
+ * does through the global lookup, needs: nothing there reaches `os.freemem`.
+ *
+ * The table stays a build-time refusal where the program names the loader
+ * itself: a spelled `process.getBuiltinModule` read as a value or called
+ * (`const load = process.getBuiltinModule`, `load(id)`), and a `process`
+ * object the program stores as a value, whose holder can index it and call
+ * the loader through it. Those sites hand the loader a module id the
+ * compiler does not resolve, so every unhostable member is a diagnostic
+ * again. The census table of `process` (node-value-reads.ts) is the one place
+ * a reference to the loader is not the program naming it. */
+export function settleLoaderSpeculation(lowerer: Lowerer, functions: IrFunction[]): void {
+  const loader = functions.find((fn) => fn.name === LOADER_FN);
+  if (loader === undefined) return;
+  if (lowerer.nodeObjectsStored.has("process") || loaderIsNamed(lowerer, loader, functions)) {
+    delete loader.speculativeDispatch;
+    // A program that reaches the loader can be handed worker_threads by it:
+    // it is compiled as one that may use workers, and the loader's module
+    // object answers SHARE_ENV (settleLoaderShareEnv).
+    if (lowerer.loaderWorkers) {
+      lowerer.usesWorkers = true;
+      lowerer.workerThreads = true;
+    }
+  }
+}
+
+/** Whether the program itself names the loader: a reference from a function
+ * that is not one of the Node object census tables (node-value-reads.ts).
+ * A read the compiler fenced leaves no such reference. */
+function loaderIsNamed(lowerer: Lowerer, loader: IrFunction, functions: IrFunction[]): boolean {
+  for (const fn of functions) {
+    if (fn === loader || lowerer.nodeObjectTables.has(fn.name)) continue;
+    let names = false;
+    everyStmtList(fn.body, {
+      stmt: () => !names,
+      expr: (expr) => {
+        if (expr.kind === "closure" && expr.fnName === LOADER_FN) names = true;
+        return !names;
+      },
+    });
+    if (names) return true;
+  }
+  return false;
+}
+
 const SHARE_ENV = "SHARE_ENV";
 const WORKER_THREADS_GETTER = "%builtin.module.get.worker_threads";
 
@@ -898,20 +950,24 @@ export function lowerObjectAssignValue(lowerer: Lowerer, loc: SrcLoc): IrExpr {
   };
 }
 
+const LOADER_FN = "%builtin.process.getBuiltinModule";
+
 export function lowerBuiltinLoaderValue(lowerer: Lowerer, loc: SrcLoc, held = false): IrExpr {
   // Spelled in the program's source (`process.getBuiltinModule` read or
   // called), the loader can be handed any module id at run time,
-  // `worker_threads` among them, so the program is compiled as one that may
-  // use workers and the module object answers SHARE_ENV. `held` is the same
-  // function as a member of a stored process object (node-value-reads.ts):
-  // the program asked for `process`, not for the loader, and holding it
-  // decides nothing (settleLoaderShareEnv).
-  if (!held) lowerer.usesWorkers = true;
-  // Spelled, the loader can hand the program worker_threads at run time and
-  // it can construct a Worker through it: compiled code can then run on
-  // another thread.
-  if (!held) lowerer.workerThreads = true;
-  const cacheKey = "%builtin.process.getBuiltinModule";
+  // `worker_threads` among them, so a program that reaches it is compiled as
+  // one that may use workers and the module object answers SHARE_ENV. `held`
+  // is the same function as a member of a stored process object
+  // (node-value-reads.ts): the program asked for `process`, not for the
+  // loader, and holding it decides nothing (settleLoaderShareEnv).
+  //
+  // Which of the two this program is comes from where its loader use landed:
+  // a read the compiler fences (a JavaScript value read, which throws where
+  // it happens) leaves no reachable loader, and settling the table later
+  // decides that (settleLoaderSpeculation), so the request is recorded here
+  // and applied there.
+  if (!held) lowerer.loaderWorkers = true;
+  const cacheKey = LOADER_FN;
   let name = lowerer.builtinCallableValueFns.get(cacheKey);
   if (!name) {
     name = cacheKey;
@@ -973,6 +1029,13 @@ export function lowerBuiltinLoaderValue(lowerer: Lowerer, loc: SrcLoc, held = fa
         { id: "id", name: "module", type: STRING, mutable: false },
       ],
       body,
+      // The table below names every module the id can be at run time: its
+      // member values are speculative source edges until the program is known
+      // to reach the loader with an id the compiler cannot resolve, so a
+      // target that cannot host one member keeps it as a runtime refusal
+      // rather than refusing the program (backend/target-diagnostics.ts).
+      // settleLoaderSpeculation decides that once lowering is done.
+      speculativeDispatch: true,
       loc,
     });
   }

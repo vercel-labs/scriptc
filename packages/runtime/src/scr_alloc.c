@@ -2743,7 +2743,10 @@ static inline bool scr_sa_window_required(void) {
  * (group arenas): they take it from the window when the program requires it. */
 bool scr_sa_refs_required(void) { return scr_sa_window_required(); }
 
-#if SCR_SMALL_ALLOC
+/* Android's allocator tags the top byte of its pointers, which a jsval's
+ * 48-bit payload drops, and frees only a pointer with its tag: there every
+ * small block comes from the window, whose pointers carry no tag. */
+#if SCR_SMALL_ALLOC && !defined(__ANDROID__)
 /* Small blocks a program may take from the system allocator before the
  * window is reserved (scr_sa_slow). A program whose allocations are only
  * its startup objects (process.argv and the strings and arrays around it)
@@ -2776,7 +2779,7 @@ static _Noreturn void scr_sa_window_limit(void) {
  * blocks the fast path does not serve. */
 __attribute__((cold, noinline)) void *scr_sa_slow(size_t n, bool zero) {
   bool scratch = false;
-#if SCR_SMALL_ALLOC
+#if SCR_SMALL_ALLOC && !defined(__ANDROID__)
   /* See scr_sa_scratch_take. The window is process-wide and its reservation
    * is what a program's startup set avoids: once it exists, every thread
    * takes its arena as before. */

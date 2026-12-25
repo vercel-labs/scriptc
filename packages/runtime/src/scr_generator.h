@@ -144,6 +144,21 @@ ScrPromise *scr_async_gen_return_ref(ScrGen *g, void *value,
                                      void (*release)(void *));
 ScrPromise *scr_async_gen_throw(ScrGen *g);
 
+/* AsyncGeneratorYield's return path awaits the `.return(v)` argument, so a
+ * promise or thenable argument settles the request instead of becoming the
+ * result's value. Native promises need nothing here; a checked-dynamic value
+ * is answered by the gated async-dyn unit, which boxes promises and adopts
+ * thenables and installs this table at startup (scr_async_dyn.c). A program
+ * without that unit has no dynamic promise or thenable to await. */
+typedef struct ScrAsyncGenDynAwait {
+  /* +1: the promise whose fulfilment is the awaited argument, or NULL when
+   * the value is neither a promise box nor a thenable. */
+  ScrPromise *(*promise)(ScrDyn *value);
+  /* +1: a settled promise's fulfilment as the dynamic value it stands for. */
+  ScrDyn *(*value)(ScrPromise *settled);
+} ScrAsyncGenDynAwait;
+extern const ScrAsyncGenDynAwait *scr_async_gen_dyn_await;
+
 /* IN slot (consumer stores before resume; body takes after the yield). */
 void scr_gen_in_f64(ScrGen *g, double v);
 void scr_gen_in_bool(ScrGen *g, bool v);

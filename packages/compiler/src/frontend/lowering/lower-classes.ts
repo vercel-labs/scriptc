@@ -20,6 +20,7 @@ import {
 import type { FieldTarget } from "./lower-exprs.js";
 import { predeclareForwardClass } from "./lower-stmts.js";
 import { classInitFlagStore } from "./cycle-initialization.js";
+import { bindingNeverReassigned } from "../binding-writes.js";
 import {
   arrayClassBase,
   arrayClassFieldsFn,
@@ -10226,6 +10227,162 @@ export function classValueIsExactlyOwn(
   return exactClassOfReceiver(lowerer, recv) === info || info.subclasses.length === 0;
 }
 
+/** True when a static CALL through the class value `recv` can only ever
+ * run with `info`'s own class object in the binding, so it answers
+ * `info`'s own declaration whatever a subclass redeclares. Only the static
+ * call fences ask this: it is not an identity proof (classValueIsExactlyOwn
+ * is) but an initialization proof as well, and the call keeps no receiver
+ * check of its own.
+ *
+ * `recv` must name a top-level `var`, `let` or `const` binding, the first
+ * of its declaration list, whose initializer is `info`'s class expression
+ * and which nothing writes again. Its class is pinned from the moment the
+ * initializer completes; before that the slot is still `undefined` (a
+ * `var`, where Node's call throws a TypeError) or in its dead zone (`let`
+ * and `const`, a ReferenceError). So the binding must also be provably
+ * initialized before any code that could reach the call runs:
+ * - no statement ahead of the declaration can run code (only a directive
+ *   prologue, imports, and function, interface and type declarations);
+ * - evaluating the class expression itself runs no code: no decorator, no
+ *   computed member name, no static block, no static field initializer
+ *   other than a literal or a function, and at most a plain identifier
+ *   after `extends`;
+ * - no module this file imports can import it back and call into it first:
+ *   every value import and re-export names a `node:` builtin. */
+function staticCallReceiverIsInitializedClass(
+  lowerer: Lowerer,
+  recv: ts.Expression,
+  info: ClassInfo,
+): boolean {
+  if (!ts.isIdentifier(recv)) return false;
+  const symbol = lowerer.resolveValueSymbol(recv);
+  const decl = symbol?.valueDeclaration;
+  if (
+    !symbol ||
+    !decl ||
+    symbol.declarations?.length !== 1 ||
+    !ts.isVariableDeclaration(decl) ||
+    decl.initializer === undefined ||
+    !ts.isVariableDeclarationList(decl.parent) ||
+    decl.parent.declarations.nodes[0] !== decl
+  ) {
+    return false;
+  }
+  let init: ts.Expression = decl.initializer;
+  while (ts.isParenthesizedExpression(init)) init = init.expression;
+  if (!ts.isClassExpression(init)) return false;
+  if (lowerer.exprClassInfoByName.get(lowerer.classNamer(init)) !== info) return false;
+  if (!classEvaluationRunsNoCode(init)) return false;
+  const isConst = (decl.parent.flags & ts.NodeFlags.Const) !== 0;
+  if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) return false;
+  return nothingRunsBeforeBinding(decl);
+}
+
+/** True when evaluating `cls` cannot call user code: nothing in its
+ * heritage, member names, decorators or static initialization does more
+ * than read a name, make a function, or produce a literal. */
+function classEvaluationRunsNoCode(cls: ts.ClassExpression): boolean {
+  const hasDecorator = (node: ts.Node): boolean => decoratorNodesOf(node).length > 0;
+  if (hasDecorator(cls)) return false;
+  for (const clause of cls.heritageClauses?.nodes ?? []) {
+    if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+    for (const type of clause.types.nodes) {
+      if (!ts.isIdentifier(type.expression)) return false;
+    }
+  }
+  for (const member of cls.members.nodes) {
+    if (ts.isClassStaticBlockDeclaration(member)) return false;
+    if (hasDecorator(member)) return false;
+    if (member.name !== undefined && ts.isComputedPropertyName(member.name)) return false;
+    if (ts.isConstructorDeclaration(member)) {
+      for (const param of member.parameters.nodes) if (hasDecorator(param)) return false;
+    }
+    if (
+      ts.isPropertyDeclaration(member) &&
+      member.initializer !== undefined &&
+      ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) ===
+        true &&
+      !initializerRunsNoCode(member.initializer)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** A static field initializer that runs no user code when it is evaluated. */
+function initializerRunsNoCode(expr: ts.Expression): boolean {
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  return (
+    ts.isStringLiteral(expr) ||
+    ts.isNumericLiteral(expr) ||
+    ts.isBigIntLiteral(expr) ||
+    ts.isNoSubstitutionTemplateLiteral(expr) ||
+    ts.isArrowFunction(expr) ||
+    ts.isFunctionExpression(expr) ||
+    expr.kind === ts.SyntaxKind.TrueKeyword ||
+    expr.kind === ts.SyntaxKind.FalseKeyword ||
+    expr.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isPrefixUnaryExpression(expr) &&
+      expr.operator === ts.SyntaxKind.MinusToken &&
+      (ts.isNumericLiteral(expr.operand) || ts.isBigIntLiteral(expr.operand)))
+  );
+}
+
+/** True when nothing that can run code precedes `decl`'s statement in its
+ * file's top-level statements, so no user code can reach a function that
+ * reads the binding before its initializer has assigned it. A leading
+ * directive prologue (`"use strict"`), imports, and function, interface
+ * and type declarations run nothing; any other statement (`try { read() }
+ * catch`, a call, an assignment, a class declaration) blocks the proof.
+ * Imports and re-exports are evaluated before the file's body wherever
+ * they stand, so each one, anywhere in the file, must be type-only or name
+ * a `node:` builtin: a user module could import this file back and call
+ * one of its functions before the declaration runs. */
+function nothingRunsBeforeBinding(decl: ts.VariableDeclaration): boolean {
+  const list = decl.parent;
+  const statement = list === undefined ? undefined : list.parent;
+  const file = ts.getSourceFileOfNode(decl);
+  if (statement === undefined || statement.parent !== file) return false;
+  const statements = file.statements.nodes;
+  const builtinOrTypeOnly = (
+    specifier: ts.Expression | undefined,
+    typeOnly: boolean | undefined,
+  ): boolean =>
+    typeOnly === true ||
+    (specifier !== undefined &&
+      ts.isStringLiteral(specifier) &&
+      specifier.text.startsWith("node:"));
+  for (const each of statements) {
+    if (
+      ts.isImportDeclaration(each) &&
+      !builtinOrTypeOnly(each.moduleSpecifier, each.importClause?.isTypeOnly)
+    )
+      return false;
+    if (
+      ts.isExportDeclaration(each) &&
+      each.moduleSpecifier !== undefined &&
+      !builtinOrTypeOnly(each.moduleSpecifier, each.isTypeOnly)
+    )
+      return false;
+  }
+  let prologue = true;
+  for (const earlier of statements) {
+    if (earlier === statement) return true;
+    if (prologue && ts.isExpressionStatement(earlier) && ts.isStringLiteral(earlier.expression))
+      continue;
+    prologue = false;
+    if (
+      !ts.isImportDeclaration(earlier) &&
+      !ts.isFunctionDeclaration(earlier) &&
+      !ts.isInterfaceDeclaration(earlier) &&
+      !ts.isTypeAliasDeclaration(earlier)
+    )
+      return false;
+  }
+  return false;
+}
+
 function staticCallOn(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -10302,7 +10459,11 @@ function staticCallOn(
     // through-a-VALUE shadowing fence as plain statics.
     const gfound = findGenericStaticOn(lowerer, info, access.name.text);
     if (!gfound) return classConstructorCall(lowerer, call, access, info);
-    if (throughValue && staticShadowBelow(info, access.name.text)) {
+    if (
+      throughValue &&
+      staticShadowBelow(info, access.name.text) &&
+      !staticCallReceiverIsInitializedClass(lowerer, access.expression, info)
+    ) {
       lowerer.unsupported(
         "SC1090",
         call,
@@ -10317,7 +10478,14 @@ function staticCallOn(
     const args = lowerer.completeArgs(call.arguments.nodes, instance.params, loc, call);
     return { kind: "call", callee: instance.name, args, type: instance.returnType, loc };
   }
-  if (throughValue && staticShadowBelow(info, access.name.text)) {
+  // A call through a class VALUE whose receiver can only be this class
+  // object is that class's own method, whatever a subclass redeclares:
+  // the shadow fence is for a slot that could hold a descendant.
+  if (
+    throughValue &&
+    staticShadowBelow(info, access.name.text) &&
+    !staticCallReceiverIsInitializedClass(lowerer, access.expression, info)
+  ) {
     lowerer.unsupported(
       "SC1090",
       call,

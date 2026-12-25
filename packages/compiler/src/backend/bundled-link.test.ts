@@ -104,7 +104,12 @@ describe("bundled ELF link plans", () => {
     expect(plan.args).toContain("--export-dynamic-symbol=node_api_*");
     // A musl link is static and refuses Node-API addons before it gets here, so it exports nothing.
     const staticPlan = bundledLinkPlan(
-      options({ target: LINUX_X64_MUSL_TARGET, sysroot: muslSysroot, systemLibraries: ["m"], napi: true }),
+      options({
+        target: LINUX_X64_MUSL_TARGET,
+        sysroot: muslSysroot,
+        systemLibraries: ["m"],
+        napi: true,
+      }),
     );
     expect(staticPlan.args.some((arg) => arg.startsWith("--export-dynamic-symbol="))).toBe(false);
   });

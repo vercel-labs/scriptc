@@ -810,6 +810,9 @@ function bundledPlanFor(
           systemLibraries: plan.systemLibraries,
           frameworks,
         });
+  // The plan's driver flags carry the Node-API export request (`-Wl,--export-dynamic-symbol=napi_*`),
+  // which a bundled link has to honour because it builds its own argument list.
+  const napi = plan.driverFlags.some((flag) => flag.includes("export-dynamic-symbol=napi_"));
   const decision = useBundledLinker({ env: process.env, driverFound, refusal });
   if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
   if (!decision.bundled || stagedSysroot === undefined) return null;
@@ -827,6 +830,7 @@ function bundledPlanFor(
     systemLibraries: plan.systemLibraries,
     frameworks,
     ...(symbolOrderingFile === null ? {} : { symbolOrderingFile }),
+    ...(napi ? { napi: true } : {}),
   });
 }
 

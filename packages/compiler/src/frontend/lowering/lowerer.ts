@@ -4389,6 +4389,22 @@ export class Lowerer {
    * needed). Only then are the inline option callbacks lowered a second
    * time as their readable shadows. */
   streamHookShadowsNeeded: boolean | null = null;
+  /** The names of the classes whose statics live in a table reflection
+   * mutates (class-runtime-statics.ts reflectiveStaticClassNames). */
+  reflectiveStaticClassNames: Set<string> | null = null;
+  /** The classes whose subtree holds one of those: the class itself, every
+   * base above it, and every generic family those belong to. A static read
+   * or call asks this set instead of walking the class graph per question
+   * (class-runtime-statics.ts reflectiveSubclassOwners). */
+  reflectiveStaticSubtree: Set<string> | null = null;
+  /** The class values some statement in the program passes to `Object.assign`,
+   * `Object.defineProperty(ies)` or `Reflect.deleteProperty`, by resolved type
+   * and symbol (lower-classes.ts reflectedClassTargets). */
+  reflectedClassTargets: {
+    types: Set<ts.Type>;
+    symbols: Set<ts.Symbol>;
+    unjudged: boolean;
+  } | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method
@@ -7664,6 +7680,16 @@ export class Lowerer {
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
+    // The names of the classes whose statics a table reflection mutates and
+    // the classes above them (class-runtime-statics.ts reflectiveStaticNames
+    // and reflectiveSubclassOwners): memos of the class graph, recomputed when
+    // asked and never part of a unit's emission.
+    "reflectiveStaticClassNames",
+    "reflectiveStaticSubtree",
+    // The class values the program reflects on (lower-classes.ts
+    // reflectedClassTargets): a memo of the whole program, recomputed when
+    // asked and never part of a unit's emission.
+    "reflectedClassTargets",
     // A memo of each island module graph's top-level-await member
     // (node-islands/tla-graph.ts): a pure answer about files that ship
     // beside the program, recomputed when asked and never part of a unit's

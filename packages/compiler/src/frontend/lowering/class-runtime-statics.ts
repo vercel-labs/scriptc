@@ -103,7 +103,6 @@ export function initializeRuntimeStatics(
       });
       computedKeys.set(member, varRef(key.id, DYN, locOf(member.name)));
     }
-    lowerer.ctx.thisLocal = local;
     // Methods and accessors exist before any static initializer executes.
     const definitions = members.filter(
       (member) => ts.isMethodDeclaration(member) || ts.isAccessor(member),
@@ -111,12 +110,12 @@ export function initializeRuntimeStatics(
     const initializers = members.filter(
       (member) => !ts.isMethodDeclaration(member) && !ts.isAccessor(member),
     );
-    for (const member of [...definitions, ...initializers]) {
+    const defineMember = (member: (typeof members)[number]): void => {
       if (ts.isClassStaticBlockDeclaration(member)) {
         statements.push(...lowerer.lowerStmts(member.body.statements.nodes));
-        continue;
+        return;
       }
-      if (!member.name) continue;
+      if (!member.name) return;
       const memberLoc = locOf(member);
       // A private static field: its native global, assigned in order.
       if (ts.isPrivateIdentifier(member.name)) {
@@ -131,7 +130,7 @@ export function initializeRuntimeStatics(
           value: lowerer.lowerExprExpecting(member.initializer!, field.type),
           loc: memberLoc,
         });
-        continue;
+        return;
       }
       const key: IrExpr = ts.isComputedPropertyName(member.name)
         ? computedKeys.get(member)!
@@ -170,7 +169,7 @@ export function initializeRuntimeStatics(
       if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) {
         fields.push({
           key: ts.isGetAccessorDeclaration(member) ? "get" : "set",
-          value: lowerer.coerceToExpected(lowerer.lowerLambda(member), DYN),
+          value: lowerer.coerceToExpected(lowerer.lowerLambda(member, true), DYN),
         });
       } else if (ts.isMethodDeclaration(member) || ts.isPropertyDeclaration(member)) {
         fields.push({
@@ -183,7 +182,7 @@ export function initializeRuntimeStatics(
         fields.push({
           key: "value",
           value: ts.isMethodDeclaration(member)
-            ? lowerer.coerceToExpected(lowerer.lowerLambda(member), DYN)
+            ? lowerer.coerceToExpected(lowerer.lowerLambda(member, true), DYN)
             : member.initializer
               ? lowerer.lowerExprExpecting(member.initializer, DYN)
               : dynUndefinedExpr(memberLoc),
@@ -215,9 +214,77 @@ export function initializeRuntimeStatics(
         },
         loc: memberLoc,
       });
+    };
+    // A method or accessor reads `this` from its call, not from this class:
+    // an inherited static method then answers for the class it was called on,
+    // as Node's does, so a subclass's own static field is what the body reads.
+    // No lexical receiver is handed in at all (`null`): a class made inside a
+    // function is lowered there, and the enclosing method's `this` is the
+    // factory instance, never a receiver of the static method. A field
+    // initializer, an arrow field's included, runs in the class's own context
+    // and keeps the class value as its `this`.
+    for (const member of definitions) {
+      lowerer.ctx.thisLocal = null;
+      defineMember(member);
     }
+    lowerer.ctx.thisLocal = local;
+    for (const member of initializers) defineMember(member);
   } finally {
     lowerer.ctx.thisLocal = previousThis;
   }
   return { kind: "seqExpr", stmts: statements, result: receiver, type: receiver.type, loc };
+}
+
+/** Whether reflection can replace or add the static `name` on the class
+ * object `info` reads through: some class from `info` up to the collected
+ * declarer (inclusive) keeps a live table because reflection mutates it
+ * (`reflectiveStatics`, lower-classes definedThroughReflection). A call or
+ * read must then ask the class value's table, which resolves the name
+ * through the same chain Node does. */
+export function reflectiveStaticPath(info: ClassInfo, declarer: ClassInfo | null): boolean {
+  for (let current: ClassInfo | null = info; current; current = current.base) {
+    if (current.reflectiveStatics) return true;
+    if (current === declarer) break;
+  }
+  return false;
+}
+
+/** The classes that hold a reflective class in their subtree: the reflective
+ * class itself, every base above it, and every generic family those belong
+ * to — exactly the classes `isSubclassOf` would answer yes for. Built once per
+ * lowering pass by walking up from each reflective class, so a read or call
+ * answers with one set lookup instead of a walk of the whole class graph per
+ * question, which made a program of N reflective subclasses and N reads cost
+ * N² walks. Empty in a program that reflects on no class's statics. */
+function reflectiveSubclassOwners(lowerer: Lowerer): ReadonlySet<string> {
+  if (lowerer.reflectiveStaticSubtree !== null) return lowerer.reflectiveStaticSubtree;
+  const names = new Set<string>();
+  for (const [name, info] of lowerer.classes) {
+    if (!info.reflectiveStatics) continue;
+    for (
+      let current: ClassInfo | undefined = lowerer.classes.get(name);
+      current;
+      current = current.base ?? undefined
+    ) {
+      names.add(current.def.name);
+      for (let family = current.genericInstance?.family; family; family = family.base ?? undefined)
+        names.add(family.def.name);
+    }
+  }
+  lowerer.reflectiveStaticSubtree = names;
+  return names;
+}
+
+/** Whether a read (or call) of a static on a class value the checker types
+ * `info` answers from a table rather than the field's storage: the class, a
+ * class between it and the field's declarer, or a subclass of `info` keeps a
+ * table because reflection mutates it. The slot holds any subclass, so the
+ * subclass's table, which Node's prototype chain reads first, decides. */
+export function classValueStaticReadsLiveTable(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  declarer: ClassInfo | null,
+): boolean {
+  if (reflectiveStaticPath(info, declarer)) return true;
+  return reflectiveSubclassOwners(lowerer).has(info.def.name);
 }

@@ -9890,6 +9890,209 @@ interface PreflightGate {
   jsTriageRefusals: readonly { diag: ScrDiagnostic; file: string }[];
 }
 
+/** The symbol- or string-keyed computed property names of each source file, in
+ * source order. A TS1166 vote asks about one offset, and a file with many
+ * symbol-keyed fields used to walk the whole file once per diagnostic. */
+const computedClassFieldNames = new WeakMap<ts.SourceFile, readonly ts.ComputedPropertyName[]>();
+
+function computedClassFieldNamesOf(sf: ts.SourceFile): readonly ts.ComputedPropertyName[] {
+  const cached = computedClassFieldNames.get(sf);
+  if (cached !== undefined) return cached;
+  const found: ts.ComputedPropertyName[] = [];
+  ts.walkPreorder(sf, (node) => {
+    if (ts.isComputedPropertyName(node) && ts.isPropertyDeclaration(node.parent)) found.push(node);
+    return undefined;
+  });
+  computedClassFieldNames.set(sf, found);
+  return found;
+}
+
+/** A JavaScript class field's computed name that folds to a symbol the
+ * class-field lowering can key: `Symbol.for(<constant>)`, `Symbol(<constant>)`,
+ * or a module-level `const` holding one. TS1166 rejects the form TypeScript
+ * requires (`unique symbol`), but Node evaluates the key at class-definition
+ * time and the lowering keys the field by the same value. */
+export function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): boolean {
+  if (d.fileName === undefined || d.pos === undefined) return false;
+  const sf = program.getSourceFile(d.fileName);
+  if (sf === undefined) return false;
+  const names = computedClassFieldNamesOf(sf);
+  /* The innermost computed name that contains the diagnostic's offset. Names
+   * are in source order, so a binary search finds the last one that begins at
+   * or before it: a file whose class fields make many of these diagnostics
+   * asked once per field before this, and that made the whole file quadratic. */
+  let low = 0;
+  let high = names.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (names[middle]!.pos > d.pos) high = middle - 1;
+    else {
+      found = middle;
+      low = middle + 1;
+    }
+  }
+  if (found < 0) return false;
+  const node = names[found]!;
+  if (d.pos > node.end) return false;
+  /* One fold per key per file: the same key spelled on many fields is one
+   * answer, not one walk of the const chain per diagnostic. */
+  let verdicts = jsSymbolKeyVerdicts.get(sf);
+  if (verdicts === undefined) {
+    verdicts = new Map();
+    jsSymbolKeyVerdicts.set(sf, verdicts);
+  }
+  const known = verdicts.get(node);
+  if (known !== undefined) return known;
+  jsSymbolKeyVerdictsComputed++;
+  const answer = jsSymbolKeyVerdict(program, sf, node);
+  verdicts.set(node, answer);
+  return answer;
+}
+
+/** The verdicts `jsSymbolKeyedClassName` has worked out, per file and per
+ * computed field name. */
+const jsSymbolKeyVerdicts = new WeakMap<ts.SourceFile, Map<ts.ComputedPropertyName, boolean>>();
+
+/** The verdicts worked out from scratch since the last read: one per computed
+ * field name, however many diagnostics land on it. A scaling test reads it. */
+let jsSymbolKeyVerdictsComputed = 0;
+
+/** The symbol-key verdicts computed since the last read. */
+export function takeJsSymbolKeyVerdicts(): number {
+  const count = jsSymbolKeyVerdictsComputed;
+  jsSymbolKeyVerdictsComputed = 0;
+  return count;
+}
+
+/** The folds a file's verdicts share: a const chain, or a template of
+ * literals, is worked out once however many keys spell it. */
+const jsSymbolKeyFolds = new WeakMap<ts.SourceFile, Map<ts.Node, boolean>>();
+
+/** Whether `node`'s expression is a symbol key the class-field lowering can
+ * key. One budget bounds the work a single key may spend. */
+function jsSymbolKeyVerdict(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  node: ts.ComputedPropertyName,
+): boolean {
+  const checker = program.getTypeChecker();
+  /** Answers already worked out for this file, and the expressions being
+   * worked out now: a chain of consts that each repeat the one before resolves
+   * in linear time, and a cycle answers false instead of recursing. */
+  let folded = jsSymbolKeyFolds.get(sf);
+  if (folded === undefined) {
+    folded = new Map();
+    jsSymbolKeyFolds.set(sf, folded);
+  }
+  const folding = new Set<ts.Node>();
+  /** The work one diagnostic may spend: a key that needs more is not the
+   * constant spelling this admits, so tsc keeps its own opinion. */
+  let work = 2048;
+  /** Wraps a fold: memoized by node, false while the node is in progress,
+   * false once the budget is spent. */
+  const fold = (node: ts.Node, answer: () => boolean): boolean => {
+    const memo = folded.get(node);
+    if (memo !== undefined) return memo;
+    if (folding.has(node) || work <= 0) return false;
+    folding.add(node);
+    work--;
+    const result = answer();
+    folding.delete(node);
+    folded.set(node, result);
+    return result;
+  };
+  /** A string argument a Symbol() call can fold: a literal, a template of
+   * literals, or a `+` of those. */
+  const constantString = (e: ts.Expression): boolean => {
+    let node = e;
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    const expression = node;
+    return fold(expression, () => {
+      if (ts.isStringLiteralLike(expression)) return true;
+      if (ts.isTemplateExpression(expression))
+        return expression.templateSpans.nodes.every((span) => constantString(span.expression));
+      if (
+        ts.isBinaryExpression(expression) &&
+        expression.operatorToken.kind === ts.SyntaxKind.PlusToken
+      )
+        return constantString(expression.left) && constantString(expression.right);
+      if (ts.isIdentifier(expression) || ts.isPropertyAccessExpression(expression)) {
+        const name = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
+        if (!ts.isIdentifier(name)) return false;
+        const symbol = checker.getSymbolAtLocation(name);
+        if (symbol === undefined) return false;
+        const decl = symbol.valueDeclaration;
+        return (
+          decl !== undefined &&
+          ts.isVariableDeclaration(decl) &&
+          decl.initializer !== undefined &&
+          (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 &&
+          ts.isVariableStatement(decl.parent?.parent) &&
+          ts.isSourceFile(decl.parent?.parent?.parent) &&
+          constantString(decl.initializer)
+        );
+      }
+      return false;
+    });
+  };
+  /** An expression whose value is a symbol: a literal Symbol() call, or a
+   * module-level const holding one. A string key is NOT a symbol key and
+   * keeps tsc's TS1166. */
+  const symbolKey = (e: ts.Expression): boolean => {
+    let node = e;
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    const expression = node;
+    return fold(expression, () => {
+      if (ts.isCallExpression(expression)) {
+        const callee = expression.expression;
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          !callee.questionDotToken &&
+          ts.isIdentifier(callee.expression) &&
+          callee.expression.text === "Symbol" &&
+          callee.name.text === "for"
+        )
+          return (
+            expression.arguments.nodes.length === 1 &&
+            constantString(expression.arguments.nodes[0]!)
+          );
+        if (ts.isIdentifier(callee) && callee.text === "Symbol")
+          return (
+            expression.arguments.nodes.length === 0 ||
+            (expression.arguments.nodes.length === 1 &&
+              constantString(expression.arguments.nodes[0]!))
+          );
+        return false;
+      }
+      const name = ts.isPropertyAccessExpression(expression)
+        ? expression.name
+        : ts.isIdentifier(expression)
+          ? expression
+          : undefined;
+      if (name === undefined || !ts.isIdentifier(name)) return false;
+      const symbol = checker.getSymbolAtLocation(name);
+      if (symbol === undefined) return false;
+      const decl = symbol.valueDeclaration;
+      if (
+        decl === undefined ||
+        !ts.isVariableDeclaration(decl) ||
+        decl.initializer === undefined ||
+        !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)
+      )
+        return false;
+      // Module level only: a fresh symbol per call would give the field a
+      // different key each evaluation, which the class layout cannot carry.
+      return (
+        ts.isVariableStatement(decl.parent?.parent) &&
+        ts.isSourceFile(decl.parent?.parent?.parent) &&
+        symbolKey(decl.initializer)
+      );
+    });
+  };
+  return symbolKey(node.expression);
+}
+
 function preflightGate7(load: LoadResult): PreflightGate {
   const { program, entry } = load;
   const diags: ScrDiagnostic[] = [];
@@ -9902,6 +10105,16 @@ function preflightGate7(load: LoadResult): PreflightGate {
     const file = d.fileName ?? entry.fileName;
     const start = d.fileName !== undefined ? d.pos : 0;
     const end = d.fileName !== undefined ? d.end : 0;
+    // A JavaScript class field keyed by a stable symbol: Node defines the
+    // property, the lowering keys it by the same symbol, and only tsc's
+    // `unique symbol` opinion rejects the spelling.
+    if (
+      d.code === 1166 &&
+      d.fileName !== undefined &&
+      isJsSourceFileName(d.fileName) &&
+      jsSymbolKeyedClassName(program, d)
+    )
+      return null;
     // A JavaScript class may redeclare an inherited field without an
     // initializer: Node defines the own property again as undefined at this
     // class's field position. TypeScript's TS2612 asks for an initializer;

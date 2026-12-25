@@ -1158,10 +1158,10 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "the subclasses of one class; the text test skips files without `extends`",
   ),
   scan(
-    "frontend/lowering/lower-classes.ts#definedThroughReflection",
+    "frontend/lowering/lower-classes.ts#reflectedClassTargets",
     1,
     "closed-world",
-    "whether one class's members are defined by reflection in its own file",
+    "every class value the program hands to `Object.assign`, `Object.defineProperty`, `Object.defineProperties` or `Reflect.deleteProperty`, through a comma, conditional or logical answer included: the walk iterates the program's source files once, decides each call from its syntax (a dot or a string-literal bracket on the standard global) and then from the checker's symbol for the value it names, so only a class a reflection call names changes how it compiles",
   ),
   scan(
     "frontend/lowering/lower-event-emitter.ts#emitterEvents",

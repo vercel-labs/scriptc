@@ -45,6 +45,90 @@ static ScrDyn *view_materialize(void *value) {
   return view;
 }
 
+/* A refresh that keeps the view's accessor must not leak the accessor the
+ * rebuilt entry carried: the cached pair replaces it, and the fresh getter's
+ * closures — and everything they captured — are freed with the entry's own.
+ * The getter here owns an object, so a leaked pair shows up as live dyns. */
+static ScrDyn *accessor_view_materialize(void *value) {
+  (void)value;
+  ScrDyn *view = scr_dyn_new_obj();
+  /* The storage defines an accessor of its own for `value`. */
+  scr_dyn_obj_set_accessor(view, "value", 5, scr_dyn_new_obj(), scr_dyn_new_obj());
+  return view;
+}
+
+static void typed_view_accessor_refresh_frees_the_fresh_accessor(void) {
+  ScrStr *source = S("native identity");
+  ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release,
+      "test", 4, accessor_view_materialize, NULL);
+  ScrDyn *first = scr_dyn_typed_ref_materialize(capsule);
+  check(first->kind == SCR_DYN_OBJ, "accessor view begins valid");
+  ScrDyn *storedGetter = scr_dyn_obj_accessor_fn(first, "value", 5, false);
+  check(storedGetter->kind != SCR_DYN_UNDEF, "the storage's accessor reaches the view");
+  scr_dyn_release(storedGetter);
+  long before = scr_dyn_live_count();
+  for (int i = 0; i < 4; i++) {
+    ScrDyn *next = scr_dyn_typed_ref_materialize(capsule);
+    check(next == first, "accessor refresh keeps the view's identity");
+    scr_dyn_release(next);
+  }
+  check(scr_dyn_live_count() == before,
+      "a refresh frees the accessor the rebuilt entry carried");
+  scr_dyn_release(first);
+  scr_dyn_release(capsule);
+  scr_str_release(source);
+}
+
+/* A program installs a configurable getter over a native symbol field through
+ * defineProperty. The refresh rebuilds the native data entry; the program's
+ * accessor must keep its slot (its marker says a program defined it) and the
+ * replaced pair must not leak. */
+static ScrDyn *symbol_field_view_materialize(void *value) {
+  (void)value;
+  ScrDyn *view = scr_dyn_new_obj();
+  scr_dyn_obj_set(view, "value", 5, scr_dyn_new_num(7));
+  return view;
+}
+
+static ScrDyn *program_accessor_get(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return scr_dyn_new_num(1);
+}
+
+static void typed_view_keeps_a_program_accessor_over_a_native_field(void) {
+  ScrStr *source = S("native identity");
+  ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release, "test", 4,
+                                          symbol_field_view_materialize, NULL);
+  ScrDyn *first = scr_dyn_typed_ref_materialize(capsule);
+  check(first->kind == SCR_DYN_OBJ, "the symbol-field view begins valid");
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  /* A getter must be callable: defineProperty throws on a plain object here,
+   * which left the suite with a pending exception and the pair leaked. */
+  scr_dyn_obj_set(descriptor, "get", 3,
+                  scr_dyn_new_func(scr_closure_new(NULL, 0), program_accessor_get, 0, "", "get"));
+  ScrStr *name = scr_str_new("value", 5);
+  ScrDyn *key = scr_dyn_new_str(name);
+  scr_dyn_release(scr_dyn_define_property(first, key, descriptor));
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+  for (int i = 0; i < 3; i++) {
+    ScrDyn *next = scr_dyn_typed_ref_materialize(capsule);
+    check(next == first, "the symbol-field refresh keeps the view's identity");
+    scr_dyn_release(next);
+    ScrDyn *kept = scr_dyn_obj_accessor_fn(first, "value", 5, false);
+    check(kept->kind != SCR_DYN_UNDEF,
+          "a refresh keeps the accessor the program defined over the native field");
+    scr_dyn_release(kept);
+  }
+  scr_str_release(name);
+  scr_dyn_release(first);
+  scr_dyn_release(capsule);
+  scr_str_release(source);
+}
+
 static void typed_view_failure_tests(void) {
   ScrStr *source = S("native identity");
   ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release,
@@ -1345,6 +1429,81 @@ static void test_object_accessor_reads(void) {
   option_getter_this = NULL;
 }
 
+/* A symbol property a program defined on a capsule's view keeps its
+ * descriptor across the native refresh: the merge that carries cached-only
+ * symbols must define them from their full descriptor, not assign their
+ * values (which would make locked, hidden symbols writable and enumerable). */
+static char locked_mark;
+static void locked_mark_release(ScrSym *symbol) { (void)symbol; }
+static ScrStr *locked_mark_text(ScrSym *symbol) {
+  (void)symbol;
+  return scr_str_new("locked", 6);
+}
+
+static void symbol_view_descriptor_refresh_tests(void) {
+  LiveRecord *rec = calloc(1, sizeof *rec);
+  rec->rc = 1;
+  rec->x = 1;
+  ScrStr *x = S("x");
+  ScrStr *names[] = { x };
+  const ScrDynTypedRecordOps ops = { 1, names, live_record_has, live_record_get };
+  ScrDyn *capsule = scr_dyn_new_typed_ref(rec, live_record_retain, live_record_release,
+      "record:t", 8, live_record_materialize, NULL);
+  scr_dyn_typed_ref_bind_record(capsule, &ops);
+  ScrDyn *first = scr_dyn_typed_ref_materialize(capsule);
+  scr_dyn_release(first);
+  ScrDyn *key = scr_dyn_symbol_ref((ScrSym *)&locked_mark, locked_mark_release,
+      locked_mark_text, locked_mark_text);
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num(7));
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(false));
+  ScrDyn *defined = scr_dyn_define_property(capsule, key, descriptor);
+  check(defined != NULL && !scr_exc_pending(), "a locked symbol is defined on the view");
+  scr_dyn_release(defined);
+  scr_dyn_release(descriptor);
+
+  /* A native change refreshes the cached view through the merge. */
+  rec->x = 2;
+  ScrDyn *fresh = scr_dyn_typed_ref_materialize(capsule);
+  scr_dyn_release(fresh);
+
+  ScrDyn *after = scr_dyn_get_own_property_descriptor(capsule, key);
+  check(after != NULL && after->kind == SCR_DYN_OBJ, "the refreshed view describes its own symbol");
+  if (after != NULL && after->kind == SCR_DYN_OBJ) {
+    ScrDyn *value = scr_dyn_obj_read(after, "value", 5);
+    ScrDyn *writable = scr_dyn_obj_read(after, "writable", 8);
+    ScrDyn *enumerable = scr_dyn_obj_read(after, "enumerable", 10);
+    ScrDyn *configurable = scr_dyn_obj_read(after, "configurable", 12);
+    check(value != NULL && value->kind == SCR_DYN_NUM && value->v.num == 7,
+        "a symbol's value survives the refresh");
+    check(writable != NULL && writable->kind == SCR_DYN_BOOL && !writable->v.b,
+        "a non-writable symbol stays non-writable after the refresh");
+    check(enumerable != NULL && enumerable->kind == SCR_DYN_BOOL && !enumerable->v.b,
+        "a non-enumerable symbol stays non-enumerable after the refresh");
+    check(configurable != NULL && configurable->kind == SCR_DYN_BOOL && !configurable->v.b,
+        "a non-configurable symbol stays non-configurable after the refresh");
+    scr_dyn_release(value);
+    scr_dyn_release(writable);
+    scr_dyn_release(enumerable);
+    scr_dyn_release(configurable);
+  }
+  scr_dyn_release(after);
+
+  /* The lock is real: an assignment the descriptor forbids raises. */
+  ScrDyn *attempt = scr_dyn_new_num(9);
+  scr_dyn_symbol_key_set(capsule, key, attempt);
+  check(scr_exc_pending(), "a locked symbol refuses assignment after the refresh");
+  scr_exc_clear();
+  scr_dyn_release(attempt);
+
+  scr_dyn_release(key);
+  scr_dyn_release(capsule);
+  live_record_release(rec);
+  scr_str_release(x);
+}
+
 /* Whether the pending exception's text is `want`; consumes it. */
 static bool take_exception_text(const char *want) {
   if (!scr_exc_pending()) return false;
@@ -1721,8 +1880,11 @@ int main(void) {
 
   json_callback_tests();
   typed_view_failure_tests();
+  typed_view_accessor_refresh_frees_the_fresh_accessor();
+  typed_view_keeps_a_program_accessor_over_a_native_field();
   live_array_ref_tests();
   live_record_ref_tests();
+  symbol_view_descriptor_refresh_tests();
   record_reflects_static_tests();
   instance_prototype_release_tests();
 

@@ -89,7 +89,7 @@ import {
   observedPrototypeMethod,
   reflectClassPrototype,
 } from "./class-prototypes.js";
-import { runtimeStaticDefines } from "./class-runtime-statics.js";
+import { reflectiveStaticPath, runtimeStaticDefines } from "./class-runtime-statics.js";
 import {
   classStaticsRepresentable,
   insertClassStaticsInstall,
@@ -6068,6 +6068,11 @@ export class ClassDynamicDispatch {
           if (info && runtimeStaticDefines(lowerer, info, dispatch.name)) continue;
           const found = info && findStaticOn(lowerer, info, dispatch.name);
           const field = found?.field;
+          // A reflective class's table is live: a value reflection adds or
+          // replaces must win over the field's native storage. The class
+          // itself answers this way, and so does a subclass that inherits the
+          // field through one.
+          if (info && reflectiveStaticPath(info, found?.declarer ?? null)) continue;
           const key = `constructor:${name}`;
           if (
             !info ||
@@ -6094,16 +6099,12 @@ export class ClassDynamicDispatch {
             continue;
           dispatch.classes.add(key);
           const value = varRef("p.0", DYN, loc);
-          const type: IrType = { kind: "classval", className: name };
+          // The class object itself, not a subclass of it: a subclass that
+          // took another value on by reflection answers from its own table
+          // below, and a subclass that declares the field has its own arm.
           dispatch.fn.body.unshift({
             kind: "if",
-            cond: {
-              kind: "libCall",
-              fn: "dyn.classIs",
-              args: [value, { kind: "strLit", value: typeKey(type), type: STRING, loc }],
-              type: BOOL,
-              loc,
-            },
+            cond: classValueIdentity(value, name, name, loc),
             then: [{ kind: "return", value: lowerer.coerceToExpected(result, DYN), loc }],
             else_: null,
             loc,
@@ -6124,7 +6125,12 @@ export class ClassDynamicDispatch {
             const key = `constructor:${name}:${actual}`;
             if (dispatch.classes.has(key)) continue;
             const actualInfo = lowerer.classes.get(actual);
-            const field = actualInfo && findStaticOn(lowerer, actualInfo, dispatch.name)?.field;
+            const actualFound = actualInfo && findStaticOn(lowerer, actualInfo, dispatch.name);
+            // A reflective class on the way to the field's declarer answers
+            // from its own table, so this subclass must not take the arm.
+            if (actualFound && reflectiveStaticPath(actualInfo, actualFound.declarer ?? null))
+              continue;
+            const field = actualFound?.field;
             if (!field || field.globalId === general?.globalId) continue;
             dispatch.classes.add(key);
             const loc = dispatch.fn.loc;

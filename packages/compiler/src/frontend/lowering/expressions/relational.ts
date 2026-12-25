@@ -1407,6 +1407,22 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
+    // A class value the checker types `any` (`{} instanceof (A as any)`):
+    // Node tests the run-time constructor, and the class value boxes to
+    // the checked-dynamic one the same test reads.
+    if (
+      constructor?.type.kind === "classval" &&
+      (lowerer.typeOf(expr.right).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+    ) {
+      const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
+      return checkedClassInstanceOf(
+        lowerer,
+        value,
+        lowerer.coerceToExpected(constructor, DYN),
+        dynInstanceOfRefusal(lowerer, expr),
+        loc,
+      );
+    }
     // `value instanceof F` for a function value (a typed function
     // declaration or expression included): Node's OrdinaryHasInstance over
     // the function's CURRENT `prototype` — a writable slot a program may

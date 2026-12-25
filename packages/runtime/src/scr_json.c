@@ -9255,8 +9255,34 @@ static void scr_dyn_typed_ref_preserve_children(
   if (cached->kind == SCR_DYN_OBJ) {
     for (size_t i = 0; i < fresh->v.obj.len; i++) {
       ScrDynEntry *entry = &scr_dyn_obj_dict_entries(fresh)[i];
-      ScrDyn *cached_child = scr_dyn_obj_get(
-          cached, entry->key, entry->key_len);
+      ScrDynEntry *was = scr_dyn_find_entry(cached, entry->key, entry->key_len);
+      if (was != NULL && was->accessor) {
+        /* The native source holds a data field, but the program may have
+         * defined an accessor for that key through the view — a computed
+         * authorization getter on a symbol-keyed static. The refresh writes
+         * the field's value into the fresh view; what a read answers is the
+         * accessor, so the whole descriptor stays, not a cached flag beside a
+         * stale value. The fresh entry may carry an accessor of its own (a
+         * storage that defines one): retain the cached pair first — it may be
+         * the same objects — then release what the fresh entry owned, or its
+         * closures and everything they captured are never freed. */
+        ScrDyn *keepGetter = was->getter != NULL ? scr_dyn_retain(was->getter) : NULL;
+        ScrDyn *keepSetter = was->setter != NULL ? scr_dyn_retain(was->setter) : NULL;
+        if (entry->accessor) {
+          scr_dyn_release(entry->getter);
+          scr_dyn_release(entry->setter);
+        }
+        scr_dyn_release(entry->value);
+        entry->value = scr_dyn_retain(scr_dyn_undefined());
+        entry->accessor = true;
+        entry->getter = keepGetter;
+        entry->setter = keepSetter;
+        entry->writable = was->writable;
+        entry->enumerable = was->enumerable;
+        entry->configurable = was->configurable;
+        continue;
+      }
+      ScrDyn *cached_child = was != NULL ? was->value : NULL;
       scr_dyn_typed_ref_preserve_child(&entry->value, cached_child);
     }
   }
@@ -9343,10 +9369,24 @@ static void scr_typed_ref_view_keep_own(
                                     ? scr_dyn_obj_get(fresh->v.arr.properties,
                                                       entry->key, entry->key_len)
                                     : NULL);
-    if (have) continue;
     ScrStr *name = scr_str_new(entry->key, entry->key_len);
     ScrDyn *key = scr_dyn_new_str(name);
     ScrDyn *descriptor = scr_dyn_own_descriptor(from, name);
+    /* A cached ACCESSOR keeps its descriptor even when the fresh view has the
+     * key: the native storage holds a data entry there (a class's native symbol
+     * field), and taking that entry's value would drop the getter, so the copy
+     * would expose a stale value without running it. Native values are
+     * refreshed for cached data descriptors only. */
+    /* Only an accessor a PROGRAM defined through the view keeps its slot over
+     * the fresh native entry; the view's own synthesised accessors describe
+     * the native value and must follow it. */
+    bool accessor = entry->accessor && entry->program_accessor;
+    if (have && !accessor) {
+      scr_dyn_release(descriptor);
+      scr_dyn_release(key);
+      scr_str_release(name);
+      continue;
+    }
     /* Carry only a property the query describes: an entry it answers
      * undefined for -- a synthesized accessor answering a class member
      * through the view, for one -- has no descriptor to define. */
@@ -9357,6 +9397,58 @@ static void scr_typed_ref_view_keep_own(
     }
     scr_dyn_release(key);
     scr_str_release(name);
+  }
+}
+
+static ScrDyn *scr_dyn_symbol_receiver(const ScrDyn *value);
+static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *key, bool own);
+
+/* Refresh a class capsule's view: `fresh` carries the native symbol fields
+ * as they are now, while the cached view may also hold expando symbols that
+ * only the view knows. Copy the cached-only symbols into `fresh`, keeping
+ * the fresh value and attributes for every symbol the native record has.
+ *
+ * "The native record has it" means an OWN symbol: an inherited symbol with
+ * the same key (an array's or a class prototype's) is not the native
+ * field, so a cached own symbol must still be carried over it — a plain
+ * read would find the prototype's value and drop the own one. */
+static void scr_typed_ref_view_merge_symbols(ScrDyn *fresh, const ScrDyn *cached) {
+  if (cached->symbol_keys == NULL || cached->symbol_keys->kind != SCR_DYN_ARR) return;
+  for (size_t i = 0; i < cached->symbol_keys->v.arr.len; i++) {
+    ScrDyn *key = cached->symbol_keys->v.arr.items[i];
+    if (key == NULL) continue;
+    ScrDyn *table = scr_dyn_symbol_receiver(fresh);
+    ScrDynEntry *entry = table != NULL ? scr_dyn_symbol_entry(table, key, true) : NULL;
+    /* The record carries the value; the cached property carries the attributes
+     * the field was defined with (`writable: false` for a locked field, a
+     * hidden one for a non-enumerable one). A refresh that kept only the
+     * record's own attributes would hand a locked field back as writable, and
+     * a write Node refuses would land. */
+    if (entry != NULL) {
+      ScrDyn *cached_table = scr_dyn_symbol_receiver((ScrDyn *)cached);
+      ScrDynEntry *before =
+          cached_table != NULL ? scr_dyn_symbol_entry(cached_table, key, true) : NULL;
+      if (before != NULL) {
+        entry->writable = before->writable;
+        entry->enumerable = before->enumerable;
+        entry->configurable = before->configurable;
+      }
+      scr_dyn_release(cached_table);
+    }
+    scr_dyn_release(table);
+    if (scr_exc_pending()) return;
+    if (entry != NULL) continue;
+    // Copy the cached property, not just its value: plain assignment would
+    // rebuild a locked (non-writable/non-configurable) or hidden symbol as
+    // an ordinary writable, enumerable, configurable one, and a later write
+    // Node denies would land.
+    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)cached, key);
+    if (descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF) {
+      ScrDyn *defined = scr_dyn_define_property(fresh, key, descriptor);
+      scr_dyn_release(defined);
+    }
+    scr_dyn_release(descriptor);
+    if (scr_exc_pending()) return;
   }
 }
 
@@ -9417,10 +9509,9 @@ ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
     scr_dyn_release(fresh->prototype);
     fresh->prototype = capsule->v.typed_ref.materialized->prototype ? scr_dyn_retain(capsule->v.typed_ref.materialized->prototype) : NULL;
     fresh->null_proto = capsule->v.typed_ref.materialized->null_proto;
-    scr_dyn_release(fresh->symbol_properties);
-    scr_dyn_release(fresh->symbol_keys);
-    fresh->symbol_properties = capsule->v.typed_ref.materialized->symbol_properties ? scr_dyn_retain(capsule->v.typed_ref.materialized->symbol_properties) : NULL;
-    fresh->symbol_keys = capsule->v.typed_ref.materialized->symbol_keys ? scr_dyn_retain(capsule->v.typed_ref.materialized->symbol_keys) : NULL;
+    /* fresh carries the native symbol fields as they are now; the cached
+     * view contributes only expando symbols the record does not hold. */
+    scr_typed_ref_view_merge_symbols(fresh, capsule->v.typed_ref.materialized);
     size_t cached_rc = capsule->v.typed_ref.materialized->rc;
     size_t fresh_rc = fresh->rc;
     ScrDyn old = *capsule->v.typed_ref.materialized;
@@ -11190,14 +11281,22 @@ static int scr_dyn_global_constructor_instanceof(const ScrDyn *value, const ScrD
  * truthiness of the method's answer with `this` bound to F, -1 when F
  * defines none, or 0 with the exception pending. Functions without a table
  * use the ordinary prototype test. */
+static bool scr_ih_require_callable(const ScrDyn *fn);
+static ScrDyn *scr_dyn_fn_properties_if_present(const ScrDyn *function);
+
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
   if (!scr_has_instance_symbol) return -1;
-  /* Functions without an own-property table answer -1 quickly. Any other
-   * object may carry Symbol.hasInstance (`{ [Symbol.hasInstance](v) {…} }`),
-   * which instanceof consults before requiring the right-hand side to be
-   * callable. */
+  /* A function with no property table (own or the class object's static
+   * data) cannot define a hook; any other object may carry
+   * Symbol.hasInstance (`{ [Symbol.hasInstance](v) {…} }`), which
+   * instanceof consults before requiring the right-hand side to be
+   * callable. The read walks a class's static prototype chain, so an
+   * inherited hook answers too. */
   if (callee->kind == SCR_DYN_FUNC) {
-    if (!scr_closure_identity(callee->v.fn.clo)->props) return -1;
+    ScrDyn *table = scr_dyn_fn_properties_if_present(callee);
+    bool present = table != NULL;
+    scr_dyn_release(table);
+    if (!present) return -1;
   } else if (callee->kind != SCR_DYN_OBJ && callee->kind != SCR_DYN_ARR &&
              callee->kind != SCR_DYN_PROXY && callee->kind != SCR_DYN_TYPED_REF) {
     return -1;
@@ -11207,9 +11306,15 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
     scr_dyn_release(hook);
     return 0;
   }
-  if (!hook || hook->kind != SCR_DYN_FUNC) {
+  if (!hook || hook->kind == SCR_DYN_UNDEF || hook->kind == SCR_DYN_NULL) {
     scr_dyn_release(hook);
     return -1;
+  }
+  // GetMethod: a present, non-callable hook throws Node's TypeError.
+  if (!scr_dyn_is_callable(hook)) {
+    bool ok = scr_ih_require_callable(hook);
+    scr_dyn_release(hook);
+    return ok ? -1 : 0;
   }
   scr_dyn_this_push_dyn((ScrDyn *)callee);
   ScrDyn *argument = (ScrDyn *)value;
@@ -11304,8 +11409,7 @@ static bool scr_dyn_instanceof_object(const ScrDyn *value) {
         scr_dyn_release(table);
       }
     } else if (current->kind == SCR_DYN_OBJ || current->kind == SCR_DYN_ARR ||
-               (current->kind == SCR_DYN_TYPED_REF &&
-                strncmp(current->v.typed_ref.type_key, "object:", 7) != 0)) {
+               current->kind == SCR_DYN_TYPED_REF || current->kind == SCR_DYN_PROXY) {
       next = scr_dyn_get_prototype(current);
       if (!next) {
         scr_dyn_release(current);
@@ -11338,7 +11442,8 @@ static bool scr_dyn_instanceof_function(const ScrDyn *value) {
     bool unset = !table->prototype && !table->null_proto;
     scr_dyn_release(table);
     if (unset) return true;
-  } else if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR) {
+  } else if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
+             value->kind == SCR_DYN_TYPED_REF || value->kind == SCR_DYN_PROXY) {
     current = scr_dyn_get_prototype((ScrDyn *)value);
     if (!current) return false; /* the read threw: pending */
   }
@@ -11357,7 +11462,8 @@ static bool scr_dyn_instanceof_function(const ScrDyn *value) {
         scr_dyn_release(current);
         return true;
       }
-    } else if (current->kind == SCR_DYN_OBJ || current->kind == SCR_DYN_ARR) {
+    } else if (current->kind == SCR_DYN_OBJ || current->kind == SCR_DYN_ARR ||
+               current->kind == SCR_DYN_TYPED_REF || current->kind == SCR_DYN_PROXY) {
       next = scr_dyn_get_prototype(current);
       if (!next) {
         scr_dyn_release(current);
@@ -11460,9 +11566,11 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
 
 #ifdef SCR_NATIVE_PROXY
       if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
-          value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_PROXY) {
+          value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_TYPED_REF ||
+          value->kind == SCR_DYN_PROXY) {
 #else
-      if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC) {
+      if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
+          value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_TYPED_REF) {
 #endif
         ScrDyn *current = handle_prototype ? handle_prototype : scr_dyn_get_prototype((ScrDyn *)value);
         while (current && current->kind != SCR_DYN_NULL) {
@@ -14847,6 +14955,11 @@ static ScrDyn *scr_dyn_fn_table(const ScrDyn *function) {
   ScrClosure *owner = scr_closure_identity(function->v.fn.clo);
   if (!owner->props && function->v.fn.class_obj && function->v.fn.class_obj->static_data)
     owner->props = scr_box_retain(function->v.fn.class_obj->static_data);
+  /* A class object's static table is the one reflection reads and writes
+   * (scr_class_obj static_data): every capsule of the class answers from
+   * it, whatever box its own closure first materialized. */
+  if (function->v.fn.class_obj && function->v.fn.class_obj->static_data)
+    return (ScrDyn *)scr_box_get_ref(function->v.fn.class_obj->static_data);
   if (!owner->props) {
     ScrDyn *table = scr_dyn_new_obj();
     /* V8's own-key order: length, then name. */
@@ -18487,13 +18600,24 @@ ScrDyn *scr_dyn_define_property_impl(ScrDyn *target, ScrDyn *key, ScrDyn *descri
       scr_dyn_release(old);
     }
     prior->accessor = accessor;
+    /* A program's own accessor descriptor is marked: a typed view's refresh
+     * keeps it over the fresh native data entry. */
+    if (accessor && (get != NULL || set != NULL)) prior->program_accessor = true;
     prior->writable = writable;
     prior->enumerable = enumerable;
     prior->configurable = configurable;
   } else {
     scr_dyn_obj_set(target, name->data, name->len, scr_dyn_retain(value ? value : scr_dyn_undefined()));
     ScrDynEntry *entry = scr_dyn_entry(target, name);
+    /* scr_dyn_obj_set can find an entry an earlier definition left: its
+     * getter/setter pair is replaced below, so release it here or the pair
+     * leaks on every redefine of an accessor. */
+    scr_dyn_release(entry->getter);
+    scr_dyn_release(entry->setter);
+    entry->getter = NULL;
+    entry->setter = NULL;
     entry->accessor = accessor;
+    if (accessor && (get != NULL || set != NULL)) entry->program_accessor = true;
     if (get && get->kind != SCR_DYN_UNDEF) entry->getter = scr_dyn_retain(get);
     if (set && set->kind != SCR_DYN_UNDEF) entry->setter = scr_dyn_retain(set);
     entry->writable = writable;
@@ -26540,6 +26664,10 @@ ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len) {
   ScrClosure *owner = scr_closure_identity(d->v.fn.clo);
   if (d->v.fn.class_obj && d->v.fn.class_obj->static_data && !owner->props)
     owner->props = scr_box_retain(d->v.fn.class_obj->static_data);
+  /* A class object answers from its static table, the box reflection
+   * mutates (scr_class_obj static_data), not a capsule-local first box. */
+  const ScrBox *class_table =
+      d->v.fn.class_obj && d->v.fn.class_obj->static_data ? d->v.fn.class_obj->static_data : NULL;
   if (d->v.fn.thunk == scr_function_constructor_call && key_len == 9 && !memcmp(key, "prototype", 9)) {
     /* A function's `constructor.prototype`: Function.prototype has no value
      * here, and undefined would be a wrong answer. */
@@ -26556,8 +26684,8 @@ ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len) {
     ScrDyn *table = scr_dyn_fn_properties(d);
     scr_dyn_release(table);
   }
-  if (owner->props) {
-    ScrDyn *table = (ScrDyn *)scr_box_get_ref(owner->props); /* +1 */
+  if (class_table || owner->props) {
+    ScrDyn *table = (ScrDyn *)scr_box_get_ref(class_table ? class_table : owner->props); /* +1 */
     ScrDyn *m = table ? scr_dyn_obj_get(table, key, key_len) : NULL;
     ScrDyn *r = m ? scr_dyn_obj_read_receiver(table, key, key_len, d) : NULL;
     bool custom_prototype = table && (table->prototype || table->null_proto);

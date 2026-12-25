@@ -85,8 +85,11 @@ runs:
           remaining=$((deadline - $(date +%s)))
           [ "$remaining" -gt 0 ] || break
           echo "downloading $archive from $base"
-          status=$(curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$remaining" \
-              --retry 3 --retry-delay 2 --retry-connrefused --http1.1 \
+          # --max-time is per attempt, so --retry-max-time keeps the whole
+          # search inside the deadline the loop is tracking.
+          attempt=$((remaining < 300 ? remaining : 300))
+          status=$(curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$attempt" \
+              --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time "$remaining" --http1.1 \
               --speed-limit 1024 --speed-time 60 "$base/$archive" --output "$RUNNER_TEMP/$archive" \
               --write-out '%{http_code}' 2>/dev/null || echo "000")
           echo "download of $archive from $base -> HTTP $status"

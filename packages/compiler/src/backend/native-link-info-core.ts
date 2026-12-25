@@ -607,6 +607,12 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // reasons (the scr_assert.c gate and the pack matrix both name it), so it
   // needs no line here.
   { feature: "dynInvoke", requires: ["assert"] },
+  // scr_inspect.c's SCR_INSPECT_CALLBACKS build calls scr_dyn_call for a
+  // stylize or sorted callback, so the option that selects that build brings
+  // the invoke unit with it. A program that links the util runtime alone for
+  // styling selects no other invoke feature, and the unit's absence shows up
+  // as an undefined symbol at the link.
+  { feature: "inspectRuntimeOptions", requires: ["dynInvoke"] },
   { feature: "dc", requires: ["assert"] },
   { feature: "fileHandle", requires: ["assert"] },
   { feature: "nodeIsland", requires: ["assert"] },

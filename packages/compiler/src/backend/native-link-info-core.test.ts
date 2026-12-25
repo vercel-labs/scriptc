@@ -77,6 +77,14 @@ describe("the features a link feature requires", () => {
     );
   });
 
+  test("the inspect callbacks option links the invoke unit it calls", () => {
+    // scr_inspect.c's SCR_INSPECT_CALLBACKS build calls scr_dyn_call for a
+    // stylize or sorted callback; a program that only selects the callbacks
+    // (the util runtime linked alone for styling) needs the invoke unit.
+    const features = withRequiredLinkFeatures({ ...noLinkFeatures(), inspectRuntimeOptions: true });
+    expect(features.dynInvoke).toBe(true);
+  });
+
   test("each requirement names other features, once", () => {
     const features = LINK_FEATURE_REQUIREMENTS.map(({ feature }) => feature);
     expect(new Set(features).size).toBe(features.length);

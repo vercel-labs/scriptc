@@ -346,6 +346,23 @@ jobs:
           tar -czf release-packs.tar.gz
           packages/${{ matrix.helper }} packages/${{ matrix.runtime }}
           ${{ matrix.seed_helper != '' && format('packages/{0}', matrix.seed_helper) || '' }}
+      # The object list answers "why is this symbol missing on this platform",
+      # and the pack archive is not readable from a review, so print it here
+      # where the job log keeps it.
+      - name: Print the runtime pack's object list
+        shell: bash
+        env:
+          PACK: packages/${{ matrix.runtime }}/runtime-pack.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = process.env.PACK;
+            const text = fs.readFileSync(path, "utf8");
+            const units = [...new Set(text.match(/scr_[a-z0-9_]+\.c/g) || [])].sort();
+            console.log(`${path}: ${units.length} units`);
+            console.log(units.join(" "));
+            console.log("scr_dyn_invoke.c present:", units.includes("scr_dyn_invoke.c"));
+          '
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: packs-${{ matrix.platform }}

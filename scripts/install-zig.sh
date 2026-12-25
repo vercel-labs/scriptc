@@ -42,14 +42,21 @@ https://zig.linus.dev/zig
 https://zig.vortan.dev/zig
 https://ziglang.org/download/$version
 "
-deadline=$(($(date +%s) + 600))
+deadline=$(($(date +%s) + 900))
 downloaded=
 for base in $sources; do
   remaining=$((deadline - $(date +%s)))
   [ "$remaining" -gt 0 ] || break
   echo "install-zig: downloading $name from $base"
-  if curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$remaining" \
-      --speed-limit 1024 --speed-time 60 "$base/$name" --output "$archive" &&
+  # A slow source, one that refuses, and one that serves another file are told
+  # apart below: the HTTP status is logged for every attempt, so a failure names
+  # the source that failed instead of only reporting that none worked.
+  status=$(curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$remaining" \
+      --retry 3 --retry-delay 2 --retry-connrefused --http1.1 \
+      --speed-limit 1024 --speed-time 60 "$base/$name" --output "$archive" \
+      --write-out '%{http_code}' 2>/dev/null || echo "000")
+  echo "install-zig: $base -> HTTP $status"
+  if [ -s "$archive" ] && [ "$status" = "200" ] &&
     sh "$(dirname "$0")/verify-toolchain.sh" "$archive" "$name"; then
     downloaded=1
     break

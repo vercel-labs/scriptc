@@ -79,14 +79,18 @@ runs:
         https://zig.linus.dev/zig
         https://zig.vortan.dev/zig
         https://ziglang.org/download/0.16.0"
-        deadline=$(($(date +%s) + 600))
+        deadline=$(($(date +%s) + 900))
         downloaded=
         for base in $sources; do
           remaining=$((deadline - $(date +%s)))
           [ "$remaining" -gt 0 ] || break
           echo "downloading $archive from $base"
-          if curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$remaining" \
-              --speed-limit 1024 --speed-time 60 "$base/$archive" --output "$RUNNER_TEMP/$archive" &&
+          status=$(curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$remaining" \
+              --retry 3 --retry-delay 2 --retry-connrefused --http1.1 \
+              --speed-limit 1024 --speed-time 60 "$base/$archive" --output "$RUNNER_TEMP/$archive" \
+              --write-out '%{http_code}' 2>/dev/null || echo "000")
+          echo "download of $archive from $base -> HTTP $status"
+          if [ -s "$RUNNER_TEMP/$archive" ] && [ "$status" = "200" ] &&
             sh scripts/verify-toolchain.sh "$RUNNER_TEMP/$archive" "$archive"; then
             downloaded=1
             break

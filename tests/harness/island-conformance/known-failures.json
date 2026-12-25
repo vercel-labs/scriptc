@@ -221,12 +221,6 @@
       "signature": "exit 1, Node 0: Uncaught Error: for-in over this checked-dynamic kind is not supported yet [SC1090]"
     }
   },
-  "npm/hono-node-server": {
-    "default": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/hono-zod-default-hook": {
     "island:@hono/zod-validator": {
       "category": "stdout",
@@ -249,12 +243,6 @@
   },
   "npm/hot-shots-buffered": {
     "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-send-error": {
-    "default": {
       "category": "build",
       "signature": "SC8006"
     }
@@ -316,18 +304,6 @@
   },
   "npm/undici5": {
     "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/undici7": {
-    "default": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/undici8": {
-    "default": {
       "category": "build",
       "signature": "SC8006"
     }

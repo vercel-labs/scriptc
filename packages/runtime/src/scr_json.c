@@ -16722,7 +16722,7 @@ ScrDyn *scr_dyn_iterator(const ScrDyn *source, const ScrStr *spell) {
   if (scr_dyn_sync_generator(source)) return scr_dyn_retain((ScrDyn *)source);
   ScrDyn *method = scr_iterator_method(source);
   if (!method) return NULL;
-  if (method->kind != SCR_DYN_FUNC) {
+  if (!scr_dyn_is_callable(method)) {
     scr_dyn_release(method);
     return scr_dyn_not_iterable(source, spell);
   }
@@ -34885,6 +34885,35 @@ fail:
   scr_dyn_release(out);
   scr_dyn_release(next);
   return NULL;
+}
+
+ScrDyn *scr_dyn_sequence_iterator(const ScrDyn *src, ScrDyn **next_out) {
+  *next_out = NULL;
+  ScrDyn *method = scr_iterator_method(src);
+  if (!method) return NULL;
+  if (!scr_dyn_is_callable(method)) {
+    scr_dyn_release(method);
+    return NULL;
+  }
+  ScrDyn *iterator = scr_iterator_call(method, src, "value[Symbol.iterator]");
+  scr_dyn_release(method);
+  if (!iterator) return NULL;
+  if (!scr_iterator_object(iterator)) {
+    scr_dyn_release(iterator);
+    return NULL;
+  }
+  ScrDyn *next = scr_iterator_member(iterator, "next", 4);
+  if (!next) {
+    scr_dyn_release(iterator);
+    return NULL;
+  }
+  if (!scr_dyn_is_callable(next)) {
+    scr_dyn_release(next);
+    scr_dyn_release(iterator);
+    return NULL;
+  }
+  *next_out = next;
+  return iterator;
 }
 
 bool scr_dyn_sequence_values(const ScrDyn *src, ScrDyn **out) {

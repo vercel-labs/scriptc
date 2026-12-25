@@ -2217,6 +2217,7 @@ ScrDyn *scr_dyn_iter_take(const ScrDyn *src, size_t n, const char *spell);
  * its own not-iterable message), or with the exception pending from reading
  * the iterator. */
 bool scr_dyn_sequence_values(const ScrDyn *src, ScrDyn **out);
+ScrDyn *scr_dyn_sequence_iterator(const ScrDyn *src, ScrDyn **next);
 /* True for typed capsules that iterate through the protocol (a compiled
  * synchronous generator) rather than through their materialized view. */
 bool scr_dyn_iterates_by_protocol(const ScrDyn *value);

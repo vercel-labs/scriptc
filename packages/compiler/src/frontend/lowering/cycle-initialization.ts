@@ -6,7 +6,7 @@
  * temporal-dead-zone ReferenceError, with the same message. */
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
-import { symbolFieldBindingSymbols, type ClassInfo } from "./lower-classes.js";
+import { symbolFieldBindingGroupOf, symbolFieldBindingSymbols, type ClassInfo } from "./lower-classes.js";
 import {
   cycleEarlyBindings,
   isJsSourceFile,
@@ -246,7 +246,7 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
       // cyclic bindings with N classes then hold N² checks.
       let declared: readonly ts.Symbol[];
       if (typeof identity === "string") {
-        const group = info.symbolFieldBindings?.get(identity);
+        const group = symbolFieldBindingGroupOf(info, identity);
         declared = group !== undefined ? symbolFieldBindingSymbols(group) : [];
       } else {
         declared = [identity];

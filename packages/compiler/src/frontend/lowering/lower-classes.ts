@@ -974,6 +974,19 @@ export interface SymbolFieldBindingGroup {
   readonly above: SymbolFieldBindingGroup | null;
 }
 
+/** The group `info`'s line holds for `identity`: its own first, then the
+ * nearest ancestor's. The maps hold a class's OWN entries only. */
+export function symbolFieldBindingGroupOf(
+  info: ClassInfo,
+  identity: ClassSymbolIdentity,
+): SymbolFieldBindingGroup | undefined {
+  for (let link: ClassInfo | undefined = info; link !== undefined; link = link.base ?? undefined) {
+    const group = link.symbolFieldBindings?.get(identity);
+    if (group !== undefined) return group;
+  }
+  return undefined;
+}
+
 /** The bindings a group chain holds, the classes above first, in the order the
  * class statements evaluate them. The runtime checks are the same for any
  * order; the order is kept so a table of them reads as the declarations do. */
@@ -3592,21 +3605,34 @@ export function collectClassShapeInner(
     // The base's groups are SHARED, not copied: this class's bindings hang off
     // them in a new group, so sibling subclasses that each declare a computed
     // field share the base's whole list instead of copying it once each.
-    const symbolFieldBindings = new Map<ClassSymbolIdentity, SymbolFieldBindingGroup>(
-      base?.symbolFieldBindings ?? [],
-    );
+    // OWN entries only: the base's groups are reached through the class chain
+    // (symbolFieldBindingGroupOf), so a subclass that adds one field no longer
+    // copies the base's whole map — that copy made N bases × M subclasses map
+    // entries on a program whose classes are otherwise unrelated.
+    const symbolFieldBindings = new Map<ClassSymbolIdentity, SymbolFieldBindingGroup>();
     /** The identities this class has a group of its own for, so a second field
      * of the same identity adds to that group instead of chaining another. */
     const ownBindingGroups = new Set<ClassSymbolIdentity>();
     /** Records the binding a symbol-keyed field's key read: every field of
      * the identity counts, so a later field with a key of its own gets the
      * TDZ check the first one's key would have carried. */
+    /** The group this class's line already holds for `identity`: its own, else
+     * the nearest ancestor's. */
+    const groupOnLine = (identity: ClassSymbolIdentity): SymbolFieldBindingGroup | undefined => {
+      const own = symbolFieldBindings.get(identity);
+      if (own !== undefined) return own;
+      for (let ancestor = base; ancestor != null; ancestor = ancestor.base ?? null) {
+        const group = ancestor.symbolFieldBindings?.get(identity);
+        if (group !== undefined) return group;
+      }
+      return undefined;
+    };
     const noteSymbolFieldBinding = (
       identity: ClassSymbolIdentity,
       binding: ts.Symbol | undefined,
     ): void => {
       if (binding === undefined) return;
-      const group = symbolFieldBindings.get(identity);
+      const group = groupOnLine(identity);
       if (group === undefined) {
         symbolFieldBindings.set(identity, { own: new Set([binding]), above: null });
         ownBindingGroups.add(identity);

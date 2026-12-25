@@ -70,7 +70,19 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // from its initializer, so the archive carries scr_dyn_proxy_ops.c.
     ...(options.proxy === true ? { proxy: true } : {}),
     dc: false,
-    dynAsync: false,
+    // Checked-dynamic promise work (`.then` over a dynamic value, dynamic
+    // Promise.all) needs its own unit; a host-loop library admits it, but
+    // only a program that actually reaches it links the unit.
+    dynAsync: options.dynAsync === true,
+    // A promise inspection's scr_inspect.c build reads a rejected promise's
+    // reason through scr_async_dyn.c, so the archive carries the unit even
+    // when the program has no other checked-dynamic promise work; leaving
+    // the gate off drops it and the embedder's link fails on
+    // scr_promise_reason_dyn.
+    ...(options.inspPromise === true ? { inspPromise: true } : {}),
+    // Off-thread fs/promises: the raw-syscall job layer and the
+    // SCR_FSP_ASYNC builds of scr_async.c/scr_bytes_io.c.
+    ...(options.fspAsync === true ? { fspAsync: true } : {}),
     events: false,
     emitter: options.emitter ?? false,
     symbol: options.symbol ?? false,
@@ -123,11 +135,21 @@ export async function compilePackedLibrary(
 ): Promise<void> {
   const optimization = options.optimization ?? "release";
   const features = libraryArchiveFeatures(options);
+  // The host-loop flavors carry the scheduler units and the pump; the
+  // thread-instanced variant composes them with SCR_THREAD_INSTANCES.
+  const mode =
+    options.hostLoop === true
+      ? options.threadInstances
+        ? "library-thread-host-loop"
+        : "library-host-loop"
+      : options.threadInstances
+        ? "library-thread"
+        : "library";
   const selection = await loadRuntimePack({
     target,
     features,
     optimization,
-    mode: options.threadInstances ? "library-thread" : "library",
+    mode,
   });
   if (target.platform === "wasi") {
     if (wasmExports === undefined)

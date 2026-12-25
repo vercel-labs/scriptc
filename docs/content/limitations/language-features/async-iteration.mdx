@@ -1,6 +1,8 @@
 - **Async iteration:** Async `yield*` delegation, stored Web or Node iterator handles, and general structural async-iterator objects are unsupported.
   Typed async generators support lazy execution, `await`, direct `yield`, queued `.next()`/`.return()`/`.throw()` requests, and `for await`.
   `for await` also accepts Node `Readable` streams, Web `ReadableStream` values, and compiled class iterators whose zero-parameter `next()` returns a promise of a `{ value, done? }` record.
+  A typed array, `Set`, `Map`, their `.keys()`, `.values()` and `.entries()` views, and a string are async-from-sync sources: the loop walks the container live and suspends between iterator results, as Node does.
+  A `Set` or `Map` view whose values may be promises or thenables is unsupported, as an array is unless its element type is a promise.
   A class instance whose `[Symbol.asyncIterator]()` returns an object literal, or that has only `[Symbol.iterator]()`, iterates through the checked-dynamic async protocol, and an early exit awaits the iterator's `return()`.
   Abrupt completion runs cleanup, including literal `destroyOnReturn` and `preventCancel` options.
   The `node:timers/promises` `setInterval(delay, value)` iterator compiles without AbortSignal options.

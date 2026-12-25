@@ -83,8 +83,12 @@ typedef struct {
   /* Transform's `{ autoDestroy: true, ...opts }` snapshot (+1 or NULL),
    * released by scr_zlib_options_drop. */
   ScrDyn *transform_opts;
+  ScrStr *encoding;
+  ScrDyn *signal;
+  bool signal_aborted;
 } ScrZlibOptions;
 bool scr_zlib_options_parse(int mode, const ScrDyn *opts, ScrZlibOptions *out);
+bool scr_zlib_options_parse_stream(ScrZlibOptions *out);
 void scr_zlib_options_drop(ScrZlibOptions *o);
 /* ZlibBase's reads over a truthy options object, after the codec's own:
  * chunkSize, flush and finishFlush (within 0..flush_max), maxOutputLength,
@@ -127,7 +131,7 @@ void scr_zlib_codec_async_opts(const ScrBytes *data, double mode, ScrDyn *opts,
  * contribute their bytes, and other values throw Node's
  * ERR_INVALID_ARG_TYPE ("buffer", or "chunk" for the callback forms). */
 ScrBytes *scr_zlib_sync_opts_dyn(double mode, ScrDyn *data, ScrDyn *opts);
-ScrBytes *scr_zlib_input_dyn(const ScrDyn *v, bool callback);
+ScrBytes *scr_zlib_input_dyn(const ScrDyn *v, bool callback, const ScrStr *encoding);
 void scr_zlib_codec_async_opts_dyn(ScrDyn *data, double mode, ScrDyn *opts,
                                    ScrClosure *cb /* moves */, ScrZlibBytesFn fn);
 /* util.promisify over the callback one-shots: the callback forms' work,
@@ -175,6 +179,7 @@ ScrPromise *scr_zlib_info_promise_submit(const ScrBytes *data, ScrZlibEngine *en
 ScrPromise *scr_zlib_info_promise_submit_dyn(ScrDyn *data, ScrZlibEngine *eng /* moves */,
                                              const ScrZlibOptions *o, void *engine /* moves */,
                                              ScrZlibInfoBuildFn build);
+void scr_zlib_error_later(ScrClosure *cb, ScrZlibBytesFn fn, ScrZlibDynFn dfn, ScrError *err);
 /* The entry points the compiler emits (scr_zlib_stream.c): they build the
  * engine object, then run the one-shot as the Buffer forms do. */
 ScrDyn *scr_zlib_sync_opts_info(double mode, const ScrBytes *data, ScrDyn *opts);

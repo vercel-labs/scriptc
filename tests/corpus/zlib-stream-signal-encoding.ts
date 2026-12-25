@@ -1,4 +1,7 @@
 import * as zlib from "node:zlib";
+import { promisify } from "node:util";
+
+const gzipAsync = promisify(zlib.gzip);
 
 function shape(value: unknown): string {
   if (!(value instanceof Error)) return `${typeof value} ${String(value)}`;
@@ -109,6 +112,24 @@ async function main(): Promise<void> {
   } catch (error) {
     console.log("bad signal", shape(error));
   }
+  const dynamicInput: any = "68656c6c6f";
+  const decoded = (await gzipAsync("aGVsbG8=", { info: true, defaultEncoding: "base64" })) as { buffer: Buffer };
+  console.log("info defaultEncoding promise", zlib.gunzipSync(decoded.buffer).toString("utf8"));
+  await new Promise<void>((resolve) => zlib.gzip(dynamicInput, { info: true, defaultEncoding: "hex" }, (error, result) => { console.log("info defaultEncoding callback", error === null, zlib.gunzipSync((result as { buffer: Buffer }).buffer).toString("utf8")); resolve(); }));
+  await new Promise<void>((resolve) => zlib.gzip(dynamicInput, { defaultEncoding: "hex" }, (error, result) => { console.log("plain defaultEncoding callback", error === null, zlib.gunzipSync(result as Buffer).toString("utf8")); resolve(); }));
+  for (const info of [false, true]) for (const already of [false, true]) {
+    const ac = new AbortController(); if (already) ac.abort(new Error("already"));
+    const order: string[] = [];
+    await new Promise<void>((resolve) => {
+      const cb: any = (error: unknown, result: unknown) => { order.push("callback"); console.log(info ? "info abort" : "plain abort", already ? "already" : "live", shape(error), result === undefined, order.join(",")); resolve(); };
+      if (info) zlib.gzip("hello", { info: true, signal: ac.signal }, cb); else zlib.gzip("hello", { signal: ac.signal }, cb);
+      order.push("after-call"); if (!already) { ac.abort(new Error("live")); order.push("after-abort"); }
+    });
+  }
+  const failed = new AbortController();
+  let failedCalls = 0;
+  await new Promise<void>((resolve) => zlib.gunzip(Buffer.from("bad"), { info: true, signal: failed.signal }, (error, result) => { failedCalls++; console.log("failed info signal", shape(error), result === undefined); resolve(); }));
+  failed.abort(new Error("after-error")); console.log("failed info calls", failedCalls);
 }
 
 main().catch((error: unknown) => console.log("unexpected", shape(error)));

@@ -1540,22 +1540,25 @@ describe("runtime feature snapshots", () => {
   });
 
   test("gates a zlib stream's signal option on options that can hold one", () => {
-    const stream = (options: IrExpr): IrModule => {
+    const value: IrExpr = { kind: "strLit", value: "x", type: STRING, loc };
+    const stream = (options: IrExpr, fn: IrLibFn = "zlib.streamNew"): IrModule => {
       const mod = module();
       mod.functions[0]!.body.push({
         kind: "exprStmt",
         loc,
         expr: {
           kind: "libCall",
-          fn: "zlib.streamNew",
-          args: [{ kind: "numLit", value: 3, type: { kind: "f64" }, loc }, options],
+          fn,
+          args:
+            fn === "zlib.streamNew"
+              ? [{ kind: "numLit", value: 3, type: { kind: "f64" }, loc }, options]
+              : [{ kind: "numLit", value: 3, type: { kind: "f64" }, loc }, value, options],
           type: VOID,
           loc,
         },
       });
       return mod;
     };
-    const value: IrExpr = { kind: "strLit", value: "x", type: STRING, loc };
     const field = (name: string): { key: IrExpr; value: IrExpr } => ({
       key: { kind: "strLit", value: name, type: STRING, loc },
       value,
@@ -1592,6 +1595,18 @@ describe("runtime feature snapshots", () => {
       moduleRuntimeFeatures(stream({ kind: "varRef", localId: "opts", type: DYN, loc }))
         .eventTarget,
     ).toBe(true);
+    const fns =
+      "zlib.infoSync,zlib.infoCb,zlib.infoPromise,zlib.syncOpts,zlib.syncOptsDyn,zlib.cbOpts,zlib.cbOptsDyn,zlib.promise,zlib.promiseDyn".split(
+        ",",
+      ) as IrLibFn[];
+    for (const fn of fns) {
+      expect(moduleRuntimeFeatures(stream(obj([field("signal")]), fn)).eventTarget).toBe(true);
+      expect(moduleRuntimeFeatures(stream(obj([field("chunkSize")]), fn)).eventTarget).toBe(false);
+      expect(
+        moduleRuntimeFeatures(stream({ kind: "varRef", localId: "opts", type: DYN, loc }, fn))
+          .eventTarget,
+      ).toBe(true);
+    }
   });
 
   test("installs a failed spawn's error object only where an 'error' listener can be registered", () => {

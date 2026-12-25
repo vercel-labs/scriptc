@@ -104,6 +104,19 @@ console.log("zstdDecompressSync trailing", zstdTrailing.buffer.toString(), zstdT
 const plain = zlib.gzipSync("hello");
 const off = zlib.gzipSync("hello", { info: false });
 console.log("plain", Buffer.isBuffer(plain), plain.equals(gzip.buffer), Buffer.isBuffer(off), off.equals(gzip.buffer));
+type InfoSignalOptions = zlib.ZlibOptions & { info: true; signal?: any };
+const badSignal: InfoSignalOptions = { info: true, signal: {} };
+try {
+  zlib.gzip("hello", badSignal, (err, out) => {
+    console.log("info invalid signal callback", err === null, out === undefined);
+  });
+  console.log("info invalid signal none");
+} catch (err) {
+  const e = err as NodeJS.ErrnoException;
+  console.log("info invalid signal", e.name, e.code, e.message);
+}
+try { zlib.gzip("hello", { signal: {} }, () => console.log("plain invalid signal callback")); console.log("plain invalid signal none"); }
+catch (err) { console.log("plain invalid signal", (err as NodeJS.ErrnoException).name, (err as NodeJS.ErrnoException).code, (err as NodeJS.ErrnoException).message); }
 
 // The callback form hands over a finished engine, and its 'close' follows
 // the callback; the promisified forms settle with the same record.

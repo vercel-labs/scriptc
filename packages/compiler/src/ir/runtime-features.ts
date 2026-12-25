@@ -2862,6 +2862,7 @@ const RUNTIME_FEATURE_RULES = {
       ((node.fn === "dgram.createSocket" || node.fn === "dgram.createSocketCb") &&
         dgramCreateReadsSignal(node.args[0])) ||
       (node.fn === "zlib.streamNew" && zlibStreamMayHoldSignal(node.args[1])) ||
+      (node.fn.startsWith("zlib.") && zlibStreamMayHoldSignal(node.args[2])) ||
       // A program that reads one of these classes as a value may build or
       // call one (dyn.globalConstructor), and the construction runs this
       // unit.

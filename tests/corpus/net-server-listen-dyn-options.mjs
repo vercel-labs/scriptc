@@ -167,15 +167,13 @@ const main = async () => {
     catch (e) { console.log("backlog arg caught", e.name, e.message); }
     setTimeout(() => { console.log("backlog arg fired", JSON.stringify(fired)); resolve(); }, 20);
   });
-  await new Promise((resolve) => {
+  for (const [label, options] of [
+    ["inherited host", Object.assign(Object.create({ host: "127.0.0.1" }), { port: 0 })],
+    ["getter host", { port: 0, get host() { return "127.0.0.1"; } }],
+    ["ignored path getter", { port: 0, get path() { throw new Error("path boom"); } }],
+  ]) await new Promise((resolve) => {
     const server = net.createServer();
-    const options = Object.assign(Object.create({ host: "127.0.0.1" }), { port: 0 });
-    listenWith(server, options, () => { const info = server.address(); console.log("inherited host", info.family, info.address, info.port > 0); server.close(() => resolve()); });
-  });
-  await new Promise((resolve) => {
-    const server = net.createServer();
-    const options = { port: 0, get host() { return "127.0.0.1"; } };
-    listenWith(server, options, () => { const info = server.address(); console.log("getter host", info.family, info.address, info.port > 0); server.close(() => resolve()); });
+    listenWith(server, options, () => { const info = server.address(); console.log(label, info.family, info.address, info.port > 0); server.close(() => resolve()); });
   });
   console.log("done");
 };

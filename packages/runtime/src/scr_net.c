@@ -5491,8 +5491,8 @@ static bool scr_net_listen_bag_hold(ScrNetListenBag *o, const ScrDyn *bag) {
   memset(o, 0, sizeof *o);
   struct { ScrDyn **slot; const char *key; size_t len; } fields[] = {
     { &o->signal, "signal", 6 }, { &o->fd, "fd", 2 }, { &o->port, "port", 4 },
-    { &o->host, "host", 4 }, { &o->path, "path", 4 }, { &o->backlog, "backlog", 7 },
-    { &o->reuse, "reusePort", 9 }, { &o->ipv6, "ipv6Only", 8 }, { &o->exclusive, "exclusive", 9 },
+    { &o->host, "host", 4 }, { &o->backlog, "backlog", 7 }, { &o->reuse, "reusePort", 9 },
+    { &o->ipv6, "ipv6Only", 8 }, { &o->exclusive, "exclusive", 9 },
   };
   for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
     *fields[i].slot = scr_dyn_option_read(bag, fields[i].key, fields[i].len);
@@ -5775,6 +5775,8 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
     return;
   }
 
+  o.path = scr_dyn_option_read(bag, "path", 4);
+  if (scr_exc_pending()) { scr_net_listen_bag_drop(&o); scr_dyn_release(made); return; }
   /* (path[, backlog][, cb]) or options.path: a Unix socket / Windows pipe */
   if (o.path != NULL && o.path->kind == SCR_DYN_STR && scr_net_dyn_pipe_name(o.path)) {
     ScrDyn *readable = scr_dyn_option_read(bag, "readableAll", 11);

@@ -79,14 +79,21 @@ runs:
         https://zig.linus.dev/zig
         https://zig.vortan.dev/zig
         https://ziglang.org/download/0.16.0"
-        deadline=$(($(date +%s) + 600))
+        deadline=$(($(date +%s) + 900))
         downloaded=
         for base in $sources; do
           remaining=$((deadline - $(date +%s)))
           [ "$remaining" -gt 0 ] || break
           echo "downloading $archive from $base"
-          if curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$remaining" \
-              --speed-limit 1024 --speed-time 60 "$base/$archive" --output "$RUNNER_TEMP/$archive" &&
+          # --max-time is per attempt, so --retry-max-time keeps the whole
+          # search inside the deadline the loop is tracking.
+          attempt=$((remaining < 300 ? remaining : 300))
+          status=$(curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$attempt" \
+              --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time "$remaining" --http1.1 \
+              --speed-limit 1024 --speed-time 60 "$base/$archive" --output "$RUNNER_TEMP/$archive" \
+              --write-out '%{http_code}' 2>/dev/null || echo "000")
+          echo "download of $archive from $base -> HTTP $status"
+          if [ -s "$RUNNER_TEMP/$archive" ] && [ "$status" = "200" ] &&
             sh scripts/verify-toolchain.sh "$RUNNER_TEMP/$archive" "$archive"; then
             downloaded=1
             break
@@ -147,7 +154,29 @@ runs:
         if [ -z "$zig" ] && command -v zig >/dev/null 2>&1; then
           zig=$(dirname "$(command -v zig)")
         fi
+        # A pinned archive no source served, or a setup-zig that only filled the
+        # tool cache, still leaves the installation on disk: take the first
+        # 0.16.0 tree the caches hold before failing the lane.
         if [ -z "$zig" ]; then
+          for root in "${RUNNER_TOOL_CACHE:-}/zig/0.16.0" "${AGENT_TOOLSDIRECTORY:-}/zig/0.16.0"; do
+            case "$root" in /zig/*) continue ;; esac
+            candidate=$(find "$root" -maxdepth 2 -type f -name zig 2>/dev/null | head -1)
+            if [ -n "$candidate" ]; then
+              zig=$(dirname "$candidate")
+              break
+            fi
+          done
+        fi
+        # Nothing above found a tree — a restore that passed its own check but
+        # left no binary, or a setup-zig that reported success without a path.
+        # Install the pin here rather than failing the lane on bookkeeping.
+        if [ -z "$zig" ]; then
+          echo "::warning::no Zig 0.16.0 installation to select; installing the pinned archive"
+          if sh scripts/install-zig.sh 0.16.0 "$RUNNER_TOOL_CACHE/zig/0.16.0"; then
+            zig="$RUNNER_TOOL_CACHE/zig/0.16.0/${{ steps.target.outputs.target }}"
+          fi
+        fi
+        if [ -z "$zig" ] || ! [ -x "$zig/zig" ]; then
           echo "::error::no Zig 0.16.0 installation to select"
           exit 1
         fi
@@ -166,6 +195,16 @@ runs:
         }
         if (-not $zig -and (Get-Command zig -ErrorAction SilentlyContinue)) {
           $zig = Split-Path (Get-Command zig).Source
+        }
+        # Same last resort as the Unix step: a 0.16.0 tree that only reached the
+        # tool cache is still a usable installation.
+        if (-not $zig) {
+          foreach ($root in @("$env:RUNNER_TOOL_CACHE\zig\0.16.0", "$env:AGENT_TOOLSDIRECTORY\zig\0.16.0")) {
+            if ($root -like "\zig\*") { continue }
+            if (-not (Test-Path $root)) { continue }
+            $candidate = Get-ChildItem -Path $root -Filter zig.exe -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($candidate) { $zig = $candidate.DirectoryName; break }
+          }
         }
         if (-not $zig) { throw "no Zig 0.16.0 installation to select" }
         $version = (& "$zig\zig.exe" version).Trim()

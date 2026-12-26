@@ -190,6 +190,9 @@ const unprobed: Record<string, string> = {
   "cli-layout": "not run by the rehearsal",
   "cli-profile": "not run by the rehearsal",
   mobile: "composite action",
+  // The Windows static libxml2 build runs the libxml2 action once, on windows-2022 alone,
+  // and its artifact is what the Windows platform builds consume: no platform matrix to probe.
+  libxml2: "composite action",
   assemble: "needs every platform's artifacts",
 };
 

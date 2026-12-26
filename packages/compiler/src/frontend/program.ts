@@ -241,6 +241,7 @@ import {
   jsxSlotNeedsContext,
   lowerJsx,
   type JsxContextTypes,
+  type JsxPropsTypes,
   type JsxTypeHelpers,
   type LoweredJsx,
 } from "./jsx-source.js";
@@ -1695,6 +1696,7 @@ function lowerProgramJsx7(
   const mode = jsxEmitName(options.jsx as string | number | undefined);
   if (mode === undefined) return sources;
   const contextTypes = jsxContextTypes7(program);
+  const propsTypes = jsxPropsTypes7(program);
   for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || /\.[mc]?ts$/.test(sf.fileName) || !containsJsx(sf)) continue;
     const plan = jsxEmitPlan(
@@ -1707,7 +1709,7 @@ function lowerProgramJsx7(
       },
       jsxPragmas(sf.text),
     );
-    sources.set(sf.fileName, lowerJsx(sf, plan, contextTypes));
+    sources.set(sf.fileName, lowerJsx(sf, plan, contextTypes, propsTypes));
   }
   return sources;
 }
@@ -1767,6 +1769,56 @@ function jsxContextTypes7(program: ts.Program): JsxContextTypes {
 
 type JsxChecker = ReturnType<ts.Program["getTypeChecker"]>;
 
+/** The type the rewrite builds a component element's props object at
+ * (JsxPropsTypes): the one arm of a union props type its attributes select,
+ * named through the tag so a module-private props type stays usable. The
+ * object is then built at the arm's own layout, and the value carries that
+ * arm across the runtime call's wide `props` parameter; built at the
+ * parameter's type instead, a checked conversion back to the union picks the
+ * first arm whose structure fits, which need not be the arm the checker
+ * proved (`{ active: false }` also fits `{ active: true }`'s storage). A
+ * JavaScript file keeps its lowering, and an element whose props come from a
+ * spread keeps the runtime call's parameter type: the spread's members and
+ * the arm are not both known at the site. */
+function jsxPropsTypes7(program: ts.Program): JsxPropsTypes {
+  let checker: JsxChecker | null = null;
+  const cached = new Map<JsxOpening7, string | undefined>();
+  return (opening, helpers) => {
+    if (!/\.[mc]?tsx$/i.test(opening.getSourceFile().fileName)) return undefined;
+    if (cached.has(opening)) return cached.get(opening);
+    let text: string | undefined;
+    if (!opening.attributes.properties.nodes.some(ts.isJsxSpreadAttribute)) {
+      try {
+        checker ??= program.getTypeChecker();
+        const element = jsxElementPropsTag7(checker, opening);
+        if (element !== undefined) text = jsxElementArmText7(opening, element, helpers);
+      } catch {
+        text = undefined;
+      }
+    }
+    cached.set(opening, text);
+    return text;
+  };
+}
+
+/** The arm helper type naming the arm of `element`'s union props type that
+ * the element's attributes select (`arm<props<typeof Tag>, { kind: "left";
+ * size: "s" }>`), or undefined when no single arm is selected. Omitted
+ * discriminants come from the props type, so sites selecting the same arm
+ * share one alias; explicit literals belong to the element. */
+function jsxElementArmText7(
+  opening: JsxOpening7,
+  element: JsxElementProps7,
+  helpers: JsxTypeHelpers,
+): string | undefined {
+  const arm = element.arm;
+  if (arm === undefined) return undefined;
+  const props = `${helpers.known()}<${helpers.props()}<typeof ${element.tagText}>>`;
+  const scope = arm.omits ? element.props : opening;
+  const discriminants = helpers.discriminants(scope, arm.type, arm.discriminants);
+  return `${helpers.arm()}<${props}, ${discriminants}>`;
+}
+
 /** The slot's constraint read from the element: the props member the
  * expression fills, or the partial props type for a spread. Reading it
  * through the tag keeps a type whose name the site cannot see (a component's
@@ -1794,15 +1846,7 @@ function jsxElementSlotText7(
   // A member of a union no single arm answers keeps the printed contextual
   // type, which is the member's own type rather than the props type.
   if (element.props.isUnionType() && element.arm === undefined) return undefined;
-  let target = props;
-  if (element.arm !== undefined) {
-    // Omitted discriminants come from the props type, so sites selecting the
-    // same arm share an alias. Explicit literals belong to this element;
-    // all its slots reference one alias instead of repeating the literals.
-    const scope = element.arm.omits ? element.props : slot.opening;
-    const discriminants = helpers.discriminants(scope, element.arm.type, element.arm.discriminants);
-    target = `${helpers.arm()}<${props}, ${discriminants}>`;
-  }
+  const target = jsxElementArmText7(slot.opening, element, helpers) ?? props;
   if (slot.name === "children" && slot.index !== undefined) {
     // One child of several is typed by one member of the children prop, and
     // the element passes them as an array or a tuple in source order.

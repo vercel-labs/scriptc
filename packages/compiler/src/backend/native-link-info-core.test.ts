@@ -34,6 +34,9 @@ describe("the features a link feature requires", () => {
   test("http2 links the http and net units it calls into", () => {
     const features = withRequiredLinkFeatures({ ...noLinkFeatures(), http2: true });
     expect(Object.entries(features).filter(([, on]) => on)).toEqual([
+      // The dyn-async unit judges assert.rejects through scr_assert.c's
+      // helpers, so a program that links it links the assert unit too.
+      ["assert", true],
       // http2 reports DEP0194 through the dyn-async unit, which rides the
       // performance-loop unit (#4261).
       ["dynAsync", true],
@@ -66,10 +69,20 @@ describe("the features a link feature requires", () => {
       expect(withRequiredLinkFeatures(alone)).toBe(alone);
       expect(JSON.stringify(alone), name).toBe(before);
     }
+    // An island links the checked-dynamic promise unit for its own calls, and
+    // that unit brings the assert unit with it.
     const optional: NativeLinkFeatures = { ...noLinkFeatures(), workers: true, nodeIsland: true };
     expect(JSON.stringify(withRequiredLinkFeatures(optional))).toBe(
-      JSON.stringify({ ...noLinkFeatures(), workers: true, nodeIsland: true }),
+      JSON.stringify({ ...noLinkFeatures(), workers: true, nodeIsland: true, assert: true }),
     );
+  });
+
+  test("the inspect callbacks option links the invoke unit it calls", () => {
+    // scr_inspect.c's SCR_INSPECT_CALLBACKS build calls scr_dyn_call for a
+    // stylize or sorted callback; a program that only selects the callbacks
+    // (the util runtime linked alone for styling) needs the invoke unit.
+    const features = withRequiredLinkFeatures({ ...noLinkFeatures(), inspectRuntimeOptions: true });
+    expect(features.dynInvoke).toBe(true);
   });
 
   test("each requirement names other features, once", () => {

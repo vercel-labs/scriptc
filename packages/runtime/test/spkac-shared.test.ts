@@ -43,6 +43,9 @@ const runtimeSources = [
   "scr_bigint.c",
   "scr_async.c",
   "scr_async_dyn.c",
+  // scr_async_dyn.c's assert calls (scr_assert_dyn_get, the rejects
+  // judge) come with the unit.
+  "scr_assert.c",
   // scr_async_dyn.c reaches the process event registries of the optional events unit.
   "scr_events.c",
   // scr_pki.c's callback-style sign and verify complete through the loop's

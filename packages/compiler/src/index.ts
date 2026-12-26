@@ -1003,6 +1003,11 @@ async function compileExecutableNative(
     // executableLinkFeatures selects the pack's variant with.
     ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
     ...(features.assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
+    // scr_inspect.c's run-time options callbacks (a stylize callback, a
+    // sorted comparator). The C-source path compiles the runtime itself, so
+    // it names the define the pack's `callbacks` variant carries for the same
+    // fact; without it a sanitized build fences where a packed one answers.
+    ...(features.inspectRuntimeOptions ? { inspectRuntimeOptions: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),

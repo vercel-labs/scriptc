@@ -614,6 +614,18 @@ bool scr_process_emit_named(ScrDyn *event, ScrDyn *args);
 void scr_process_on_worker(ScrDyn *fn, bool once);
 void scr_process_off_worker(ScrDyn *fn);
 void scr_process_emit_worker(ScrDyn *worker);
+/* process.listenerCount(event), process.listeners(event),
+ * process.removeAllListeners(event?) and the no-argument form's sweep over
+ * every event this unit registers (scr_async_dyn.c): the same registries the
+ * on/off entry points above fill, read and cleared through the event name
+ * as Node spells it ("uncaughtException", "unhandledRejection", "warning",
+ * "multipleResolves", "rejectionHandled", "worker", and the emit-only
+ * families). listeners answers a new array of the registered functions;
+ * removeAllListeners without a name clears all of them, as Node's does. */
+double scr_process_listener_count(ScrStr *name);
+ScrDyn *scr_process_listeners(ScrStr *name);
+void scr_process_remove_all_listeners(ScrStr *name);
+void scr_process_remove_all_listener_events(void);
 /* process.emit('error', ...): no 'error' listener can be registered, so
  * Node's EventEmitter contract throws — an Error payload throws itself, any
  * other payload throws ERR_UNHANDLED_ERROR. */

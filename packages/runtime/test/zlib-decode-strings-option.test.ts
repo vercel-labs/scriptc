@@ -36,6 +36,9 @@ const SOURCES = [
   "scr_unwind.c",
   "scr_error.c",
   "scr_console.c",
+  // scr_async_dyn.c's assert.rejects judge calls scr_assert.c's
+  // scr_assert_expects_error_dyn and scr_assert_message_clear.
+  "scr_assert.c",
   "scr_lib.c",
   "scr_hash.c",
   "scr_path.c",

@@ -733,6 +733,10 @@ const RUNTIME_DEFINES: readonly {
   // assert.ifError: main() and the library initializer call
   // scr_inspect_install() for it, and only this build links the dyn renderer.
   { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn === true },
+  // scr_inspect.c's run-time options callbacks (a stylize callback, a sorted
+  // comparator) run JavaScript through the checked-dynamic tier; the build
+  // that carries them is the one a program with run-time options selects.
+  { define: "SCR_INSPECT_CALLBACKS", when: (opts) => opts.inspectRuntimeOptions === true },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
   // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
   // its adapters share, in the programs that link the unit that makes them.

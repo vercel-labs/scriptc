@@ -2,7 +2,7 @@ scriptc coverage tests/coverage-fixtures/node-islands-type-claims/main.ts
 
   statements analyzed   30
   compile statically    30  (100%)
-    in dynamic tier     10  (operate on values typed only at runtime; --explain-dynamic lists them)
+    in dynamic tier     13  (operate on values typed only at runtime; --explain-dynamic lists them)
 
   npm package compilation:
     tc-island  static
@@ -21,7 +21,7 @@ scriptc coverage tests/coverage-fixtures/node-islands-type-claims/main.ts
           fix: a Node island's own object never converts to this type: keep the value as the island's by giving it a type the island package declares, or read what the program needs from it through the island's own members
       ×3  parsed data the program reads as { name: string; retries: number }
           at tests/coverage-fixtures/node-islands-type-claims/main.ts:52:12, tests/coverage-fixtures/node-islands-type-claims/main.ts:14:16, tests/coverage-fixtures/node-islands-type-claims/main.ts:15:15
-          unseen if it fails: tests/coverage-fixtures/node-islands-type-claims/main.ts:52:12 is in a try whose handler ignores the error, where Node.js keeps the value
+          unseen if it fails: tests/coverage-fixtures/node-islands-type-claims/main.ts:52:12, tests/coverage-fixtures/node-islands-type-claims/main.ts:14:16, tests/coverage-fixtures/node-islands-type-claims/main.ts:15:15 are in a try whose handler ignores the error, where Node.js keeps the value
           fix: validate the parsed data before giving it this type (a schema, or checks on an unknown value), or declare the type the data really has
       ×2  tc-island@3.1.0 declares Session.ttl as number (index.d.ts:3): a Node island value
           at tests/coverage-fixtures/node-islands-type-claims/main.ts:26:21, tests/coverage-fixtures/node-islands-type-claims/main.ts:27:17

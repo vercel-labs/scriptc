@@ -571,8 +571,10 @@ test("type claims list the checked conversions that trust an unverified type", a
       declaredType: "Date",
     },
   });
-  // `readEntry` converts inside a try whose handler ignores the error.
-  expect(claims[1]!.swallowed?.map((s) => s.line)).toEqual([52]);
+  // `readEntry` converts inside a try whose handler ignores the error, and a
+  // record cast of parsed data is adopted where it does not fit the type
+  // instead of throwing, so the conversions at 14 and 15 fail unseen too.
+  expect(claims[1]!.swallowed?.map((s) => s.line)).toEqual([52, 14, 15]);
   expect(claims[2]!.fix).toContain("scriptc types patch tc-island Session.ttl '<type>'");
   expect(claims[4]).toMatchObject({ callbacks: 1, claimed: ["(string, number) => void"] });
   expect(claims[8]).toMatchObject({ binding: { name: "value", line: 61 } });

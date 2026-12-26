@@ -5467,22 +5467,6 @@ typedef struct {
   ScrDyn *signal, *fd, *port, *host, *path, *backlog, *reuse, *ipv6, *exclusive;
 } ScrNetListenBag;
 
-static void scr_net_listen_bag_hold(ScrNetListenBag *o, const ScrDyn *bag) {
-  o->signal = scr_dyn_obj_get(bag, "signal", 6);
-  o->fd = scr_dyn_obj_get(bag, "fd", 2);
-  o->port = scr_dyn_obj_get(bag, "port", 4);
-  o->host = scr_dyn_obj_get(bag, "host", 4);
-  o->path = scr_dyn_obj_get(bag, "path", 4);
-  o->backlog = scr_dyn_obj_get(bag, "backlog", 7);
-  o->reuse = scr_dyn_obj_get(bag, "reusePort", 9);
-  o->ipv6 = scr_dyn_obj_get(bag, "ipv6Only", 8);
-  o->exclusive = scr_dyn_obj_get(bag, "exclusive", 9);
-  ScrDyn **held[] = { &o->signal, &o->fd, &o->port, &o->host, &o->path,
-                      &o->backlog, &o->reuse, &o->ipv6, &o->exclusive };
-  for (size_t i = 0; i < sizeof held / sizeof held[0]; i++)
-    if (*held[i] != NULL) scr_dyn_retain(*held[i]);
-}
-
 static void scr_net_listen_bag_drop(ScrNetListenBag *o) {
   scr_dyn_release(o->signal);
   scr_dyn_release(o->fd);
@@ -5496,6 +5480,27 @@ static void scr_net_listen_bag_drop(ScrNetListenBag *o) {
   memset(o, 0, sizeof *o);
 }
 
+static bool scr_net_listen_in(const ScrDyn *bag, const char *key, size_t key_len) {
+  ScrStr *name = scr_str_new(key, key_len);
+  bool has = scr_dyn_has_key(bag, name);
+  scr_str_release(name);
+  return has;
+}
+
+static bool scr_net_listen_bag_hold(ScrNetListenBag *o, const ScrDyn *bag) {
+  memset(o, 0, sizeof *o);
+  struct { ScrDyn **slot; const char *key; size_t len; } fields[] = {
+    { &o->signal, "signal", 6 }, { &o->fd, "fd", 2 }, { &o->port, "port", 4 },
+    { &o->host, "host", 4 }, { &o->backlog, "backlog", 7 }, { &o->reuse, "reusePort", 9 },
+    { &o->ipv6, "ipv6Only", 8 }, { &o->exclusive, "exclusive", 9 },
+  };
+  for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+    *fields[i].slot = scr_dyn_option_read(bag, fields[i].key, fields[i].len);
+    if (scr_exc_pending()) { scr_net_listen_bag_drop(o); return false; }
+  }
+  return true;
+}
+
 /* Server.prototype.listen over dynamic arguments. normalizeArgs reads the
  * positionals (the lowering peels the trailing callback), the already-
  * listening check and the callback registration come first, then the
@@ -5504,7 +5509,7 @@ static void scr_net_listen_bag_drop(ScrNetListenBag *o) {
  * compiler cannot type. `fence` reports the parts still unmodeled (an
  * adopted TCP handle, a caller lookup) after their validation. */
 void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, const ScrDyn *a2,
-                        ScrClosure *cb /*moves, nullable*/,
+                        double argc, ScrClosure *cb /*moves, nullable*/,
                         ScrDyn *(*add_abort)(ScrDyn *, ScrDyn *), const ScrStr *fence) {
   if (a0 == NULL) a0 = scr_dyn_undefined();
   if (a1 == NULL) a1 = scr_dyn_undefined();
@@ -5513,9 +5518,8 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
    * function. The lowering peels a statically function-typed one into
    * `cb`; a value that is a function only at run time arrives in its
    * positional slot and becomes the listener here. */
-  if (cb == NULL) {
-    const ScrDyn *last =
-        a2->kind != SCR_DYN_UNDEF ? a2 : a1->kind != SCR_DYN_UNDEF ? a1 : a0;
+  if (cb == NULL && argc >= 1 && argc <= 3) {
+    const ScrDyn *last = argc == 3 ? a2 : argc == 2 ? a1 : a0;
     if (last->kind == SCR_DYN_FUNC) cb = scr_dyn_listener_closure0(last);
   }
   /* normalizeArgs: `typeof arg0 === "object" && arg0 !== null` is the bag —
@@ -5565,7 +5569,13 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
 
   /* Node's backlogFromArgs: `toNumber(args[1]) || toNumber(args[2])` */
   double backlog_from_args = scr_net_dyn_to_number(a1, true);
-  if (backlog_from_args == 0) backlog_from_args = scr_net_dyn_to_number(a2, true);
+  if (backlog_from_args == 0 && !scr_exc_pending())
+    backlog_from_args = scr_net_dyn_to_number(a2, true);
+  if (scr_exc_pending()) {
+    scr_dyn_release(made);
+    if (cb) scr_closure_release(cb);
+    return;
+  }
 
   /* the adopted bound socket: `options instanceof BoundSocket` */
   bool direct_bound =
@@ -5594,10 +5604,16 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
    * `once('listening', cb)` first and selects the handle afterwards, so a
    * hook that removes or replaces the property decides what is adopted
    * (and the runtime never holds a pointer the hook has released). */
-  const ScrDyn *handle = bag_keys ? scr_dyn_obj_get(bag, "handle", 6) : NULL;
+  ScrDyn *handle = bag_keys ? scr_dyn_option_read(bag, "handle", 6) : NULL;
+  if (scr_exc_pending()) {
+    scr_dyn_release(handle);
+    scr_dyn_release(made);
+    return;
+  }
   if (handle != NULL && handle->kind == SCR_DYN_HANDLE &&
       handle->v.handle.tag == SCR_DYNH_NET_BOUND_SOCKET) {
     scr_net_server_listen_bound_adopt_dyn(s, handle);
+    scr_dyn_release(handle);
     scr_dyn_release(made);
     return;
   }
@@ -5627,9 +5643,18 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
 
   /* `options = options._handle || options.handle || options` — an adopted
    * handle object drives the rest of the ladder: not modeled, fenced */
-  const ScrDyn *inner = scr_dyn_obj_get(bag, "_handle", 7);
-  if (inner == NULL || !scr_net_dyn_truthy(inner)) inner = handle;
-  if (inner != NULL && scr_net_dyn_truthy(inner)) {
+  ScrDyn *inner = scr_dyn_option_read(bag, "_handle", 7);
+  if (scr_exc_pending()) {
+    scr_dyn_release(inner);
+    scr_dyn_release(handle);
+    scr_dyn_release(made);
+    return;
+  }
+  bool inner_truthy = inner != NULL && scr_net_dyn_truthy(inner);
+  if (!inner_truthy && handle != NULL) inner_truthy = scr_net_dyn_truthy(handle);
+  scr_dyn_release(inner);
+  scr_dyn_release(handle);
+  if (inner_truthy) {
     scr_dyn_release(made);
     scr_throw_lowering_fence(fence);
     return;
@@ -5638,11 +5663,19 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   /* The bag's option values, held across the steps below that run program
    * code (the backlog conversion, the signal's listener). */
   ScrNetListenBag o;
-  scr_net_listen_bag_hold(&o, bag);
+  if (!scr_net_listen_bag_hold(&o, bag)) {
+    scr_dyn_release(made);
+    return;
+  }
   bool reuse_port = o.reuse != NULL && o.reuse->kind == SCR_DYN_BOOL && o.reuse->v.b;
   bool ipv6_only = o.ipv6 != NULL && o.ipv6->kind == SCR_DYN_BOOL && o.ipv6->v.b;
   s->exclusive = o.exclusive != NULL && scr_net_dyn_truthy(o.exclusive);
   int backlog = scr_net_dyn_backlog(o.backlog, backlog_from_args);
+  if (scr_exc_pending()) {
+    scr_net_listen_bag_drop(&o);
+    scr_dyn_release(made);
+    return;
+  }
 
   /* addServerAbortSignalOption */
   if (!scr_net_server_arm_abort(s, o.signal, add_abort)) {
@@ -5708,7 +5741,8 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   const ScrDyn *o_port = o.port;
   bool port_unset = a0->kind == SCR_DYN_FUNC ||
                     (o_port != NULL && (o_port->kind == SCR_DYN_NULL ||
-                                        o_port->kind == SCR_DYN_UNDEF));
+                                        (o_port->kind == SCR_DYN_UNDEF &&
+                                         scr_net_listen_in(bag, "port", 4))));
   if (port_unset) {
     scr_dyn_obj_set((ScrDyn *)bag, "port", 4, scr_dyn_new_num(0));
     o_port = scr_dyn_obj_get(bag, "port", 4);
@@ -5741,16 +5775,33 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
     return;
   }
 
+  o.path = scr_dyn_option_read(bag, "path", 4);
+  if (scr_exc_pending()) { scr_net_listen_bag_drop(&o); scr_dyn_release(made); return; }
   /* (path[, backlog][, cb]) or options.path: a Unix socket / Windows pipe */
   if (o.path != NULL && o.path->kind == SCR_DYN_STR && scr_net_dyn_pipe_name(o.path)) {
-    const ScrDyn *readable = scr_dyn_obj_get(bag, "readableAll", 11);
-    const ScrDyn *writable = scr_dyn_obj_get(bag, "writableAll", 11);
+    ScrDyn *readable = scr_dyn_option_read(bag, "readableAll", 11);
+    if (scr_exc_pending()) {
+      scr_dyn_release(readable);
+      scr_net_listen_bag_drop(&o);
+      scr_dyn_release(made);
+      return;
+    }
+    ScrDyn *writable = scr_dyn_option_read(bag, "writableAll", 11);
+    if (scr_exc_pending()) {
+      scr_dyn_release(readable);
+      scr_dyn_release(writable);
+      scr_net_listen_bag_drop(&o);
+      scr_dyn_release(made);
+      return;
+    }
     /* Node's abstract-socket check reads the options as truthy; its fchmod
      * arm reads them as strictly true. */
     bool readable_set = readable != NULL && scr_net_dyn_truthy(readable);
     bool writable_set = writable != NULL && scr_net_dyn_truthy(writable);
     bool ra = readable != NULL && readable->kind == SCR_DYN_BOOL && readable->v.b;
     bool wa = writable != NULL && writable->kind == SCR_DYN_BOOL && writable->v.b;
+    scr_dyn_release(readable);
+    scr_dyn_release(writable);
     if (o.path->v.str->data[0] == '\0' && (readable_set || writable_set)) {
       scr_net_throw_arg_value("options", bag,
                               "can not set readableAll or writableAllt to true when path is "
@@ -5774,7 +5825,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   }
 
   /* the tail: no usable port or path — Node's two ERR_INVALID_ARG_VALUE forms */
-  if (!scr_dyn_obj_enumerable(bag, "port", 4) && !scr_dyn_obj_enumerable(bag, "path", 4)) {
+  if (!scr_net_listen_in(bag, "port", 4) && !scr_net_listen_in(bag, "path", 4)) {
     scr_net_throw_arg_value("options", bag, "must have the property \"port\" or \"path\"");
   } else {
     scr_net_throw_arg_value("options", bag, NULL);
@@ -11710,67 +11761,22 @@ static ScrDyn *scr_net_dynh_srv_invoke(void *h, ScrDyn *self, const char *method
     return scr_dyn_retain(self);
   }
   if (strcmp(method, "listen") == 0) {
-    /* listen([port][, host][, backlog][, cb]) and listen(path[, cb]) over
-     * dyn arguments, as Node's normalizeArgs reads them: the last argument
-     * is the callback when it is a function, a first argument that is a
-     * function, undefined or null binds an unused port, a string whose
-     * Number() is not >= 0 is a pipe path, and a string second argument is
-     * the host. The options-object form throws the 'not supported yet'
-     * Error. */
-    const ScrDyn *first = argc > 0 ? args[0] : NULL;
-    const ScrDyn *cb = argc > 0 && args[argc - 1]->kind == SCR_DYN_FUNC ? args[argc - 1] : NULL;
-    /* listen(boundSocket[, cb]) and listen({ handle: boundSocket }[, cb]):
-     * the bound descriptor is adopted, as Node's BoundSocket branch does.
-     * The positional handle is the caller's value; an options bag's handle
-     * is read only after the callback registration, as in Node, so a
-     * 'newListener' hook that removes it changes what is adopted. */
-    if (scr_net_is_bound_socket(first)) {
-      scr_net_listen_bound_cb(s, first, cb ? scr_dyn_listener_closure0(cb) : NULL);
-      return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-    }
-    bool bag = first != NULL && first->kind == SCR_DYN_OBJ;
-    if (bag) {
-      if (s->listening) {
-        scr_net_listen_again(cb ? scr_dyn_listener_closure0(cb) : NULL);
-        return NULL;
-      }
-      if (!scr_net_listen_add_cb(s, cb ? scr_dyn_listener_closure0(cb) : NULL))
-        return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-      const ScrDyn *h = scr_dyn_obj_get(first, "handle", 6);
-      if (scr_net_is_bound_socket(h)) {
-        scr_net_server_listen_bound_adopt_dyn(s, h);
-        return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-      }
-      /* Not a bound handle any more (a 'newListener' hook removed or
-       * replaced it): Node's ladder reads port/path from the bag next. A
-       * bag that carries neither ends in Node's own ERR_INVALID_ARG_VALUE,
-       * which this lane can answer as written; a bag with either is a
-       * modelable-nowhere options form and keeps the fence. */
-      if (!scr_dyn_obj_enumerable(first, "port", 4) &&
-          !scr_dyn_obj_enumerable(first, "path", 4)) {
-        scr_net_throw_arg_value("options", first, "must have the property \"port\" or \"path\"");
-      } else {
-        scr_net_dynh_srv_unsupported("listen", "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))");
-      }
-      return NULL;
-    }
-    double port = 0;
-    int form = scr_net_listen_port_check(first, &port);
-    if (form == 0) return NULL;
-    if (form < 0 && first->kind == SCR_DYN_STR) {
-      scr_net_listen_path(s, first->v.str, cb ? scr_dyn_listener_closure0(cb) : NULL);
-      return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-    }
-    if (form < 0) {
-      scr_net_dynh_srv_unsupported("listen", "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))");
-      return NULL;
-    }
-    ScrStr *host = argc > 1 && args[1]->kind == SCR_DYN_STR ? args[1]->v.str : NULL;
-    ScrClosure *clo = cb ? scr_dyn_listener_closure0(cb) : NULL;
-    if (host) scr_net_listen_opts(s, port, host, false, clo);
-    else scr_net_listen(s, port, clo);
-    if (scr_exc_pending()) return NULL;
-    return scr_dyn_retain(self); /* Node's `return this` chaining */
+    const ScrDyn *a0 = argc > 0 ? args[0] : NULL;
+    const ScrDyn *a1 = argc > 1 ? args[1] : NULL;
+    const ScrDyn *a2 = argc > 2 ? args[2] : NULL;
+    ScrClosure *cb = argc > 0 && args[argc - 1]->kind == SCR_DYN_FUNC
+                         ? scr_dyn_listener_closure0(args[argc - 1])
+                         : NULL;
+    static const char fence_text[] =
+        "'Server.prototype.listen' on a dynamic value with an adopted handle is not supported yet [SC2020]";
+    ScrStr *fence = scr_str_new(fence_text, sizeof fence_text - 1);
+    scr_net_listen_dyn(s, a0, a1, a2, (double)argc, cb,
+                       scr_optional_event_target != NULL
+                           ? scr_optional_event_target->add_abort_listener
+                           : NULL,
+                       fence);
+    scr_str_release(fence);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(self);
   }
   if (strcmp(method, "close") == 0) {
     const ScrDyn *cb = argc > 0 ? args[0] : scr_dyn_undefined();

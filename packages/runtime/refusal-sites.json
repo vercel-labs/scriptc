@@ -1514,13 +1514,7 @@
  {
   "file": "scr_net.c",
   "function": "scr_net_dynh_srv_invoke",
-  "message": "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))",
-  "code": "SC2020"
- },
- {
-  "file": "scr_net.c",
-  "function": "scr_net_dynh_srv_invoke",
-  "message": "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))",
+  "message": "'Server.prototype.listen' on a dynamic value with an adopted handle is not supported yet [SC2020]",
   "code": "SC2020"
  },
  {

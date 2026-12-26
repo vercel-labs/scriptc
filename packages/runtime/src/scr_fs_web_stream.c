@@ -226,7 +226,9 @@ static const ScrWebStreamSource scr_fs_web_stream_source = {
  * (scr_fs_ws_options_type_fail), not from the unwrapped target. */
 static bool scr_fs_ws_options_is_object(const ScrDyn *options) {
   const ScrDyn *value = options;
-  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
+  while (value != NULL && value->kind == SCR_DYN_PROXY)
+    value = scr_dyn_proxy_target(value, "IsArray");
+  if (value == NULL) return false;
   switch (value->kind) {
   case SCR_DYN_OBJ:
   case SCR_DYN_BYTES:
@@ -251,8 +253,11 @@ static bool scr_fs_ws_options_is_object(const ScrDyn *options) {
  * is a non-proxy (a proxy over a plain object or record passes validation,
  * and a proxy over an array cannot be built), and is named directly. */
 static bool scr_fs_ws_options_type_fail(const ScrDyn *options) {
+  if (scr_exc_pending()) return true;
   const ScrDyn *target = options;
-  while (target->kind == SCR_DYN_PROXY) target = target->v.proxy.target;
+  while (target != NULL && target->kind == SCR_DYN_PROXY)
+    target = scr_dyn_proxy_target(target, "IsArray");
+  if (target == NULL) return true;
   if (target->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("options", "of type object", target);
     return true;

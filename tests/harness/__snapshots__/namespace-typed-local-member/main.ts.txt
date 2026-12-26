@@ -1,0 +1,6 @@
+namespace-typed-local-member/main.ts:10:17 - error SC1090: the reference to 'z' (a binding form with no lowering) is not supported yet
+
+   9 | };
+  10 | console.log(lib.z.string());
+     |                 ^
+  11 | 

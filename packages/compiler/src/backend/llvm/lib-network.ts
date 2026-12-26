@@ -183,16 +183,16 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     // the event-target unit (runtime-features links it for this call).
     const args = e.args.map((a) => host.emitExpr(a));
     const withCb = e.fn === "net.listenDynCb";
-    const fence = args[withCb ? 5 : 4]!;
+    const fence = args[withCb ? 6 : 5]!;
     let cb = "null";
     if (withCb) {
-      host.toHeap(args[4]!);
-      cb = args[4]!.name;
+      host.toHeap(args[5]!);
+      cb = args[5]!.name;
     }
-    host.declare(`declare void @scr_net_listen_dyn(ptr, ptr, ptr, ptr, ptr, ptr, ptr)`);
+    host.declare(`declare void @scr_net_listen_dyn(ptr, ptr, ptr, ptr, double, ptr, ptr, ptr)`);
     host.declare(`declare ptr @scr_events_add_abort_listener(ptr, ptr)`);
     B.line(
-      `call void @scr_net_listen_dyn(ptr ${args[0]!.name}, ptr ${args[1]!.name}, ptr ${args[2]!.name}, ptr ${args[3]!.name}, ptr ${cb}, ptr @scr_events_add_abort_listener, ptr ${fence.name})`,
+      `call void @scr_net_listen_dyn(ptr ${args[0]!.name}, ptr ${args[1]!.name}, ptr ${args[2]!.name}, ptr ${args[3]!.name}, double ${args[4]!.name}, ptr ${cb}, ptr @scr_events_add_abort_listener, ptr ${fence.name})`,
     );
     host.emitPendingCheck();
     return { name: "", type: e.type };

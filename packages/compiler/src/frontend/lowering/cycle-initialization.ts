@@ -30,6 +30,7 @@ import {
 } from "../../ir/ir.js";
 import { everyStmt, mapExprChildren, mapStmtChildren } from "../../ir/traverse.js";
 import { jsTypeTagIn } from "../tsc-codes.js";
+import type { UsingMarker } from "./lower-stmts.js";
 
 /** One flagged binding: its storage, its flag, and the module bodies whose
  * top-level code only runs after the declaration (no check needed). */
@@ -664,20 +665,20 @@ export function classInitFlagStore(
   return flag === undefined ? null : setFlag(flag, loc);
 }
 
-/** The declaring statement's IR with each flagged binding's flag set right
- * after the binding's first store (or after the whole statement when the
- * declaration stores nothing, as `let x;` can). */
 export function withCycleInitFlags(
   lowerer: Lowerer,
   stmt: ts.Statement,
   lowered: IrStmt[],
+  usingMarkers: UsingMarker[],
 ): IrStmt[] {
   const flags = lowerer.cycleInitDeclarations.get(stmt);
   if (flags === undefined) return lowered;
   const pending = new Map(flags.map((f) => [f.global.id, f] as const));
-  const place = (list: IrStmt[]): IrStmt[] => {
+  const storesAfter: number[] = [];
+  const place = (list: IrStmt[], trackStores: boolean): IrStmt[] => {
     const out: IrStmt[] = [];
-    for (const s of list) {
+    for (let index = 0; index < list.length; index++) {
+      const s = list[index]!;
       if (pending.size === 0) {
         out.push(s);
         continue;
@@ -685,10 +686,11 @@ export function withCycleInitFlags(
       if (s.kind === "assign" && pending.has(s.localId)) {
         out.push({ ...s, initializes: true }, setFlag(pending.get(s.localId)!, s.loc));
         pending.delete(s.localId);
+        if (trackStores) storesAfter.push(index);
         continue;
       }
       if (s.kind === "block") {
-        out.push({ ...s, body: place(s.body) });
+        out.push({ ...s, body: place(s.body, false) });
         continue;
       }
       out.push(s);
@@ -724,14 +726,20 @@ export function withCycleInitFlags(
         if (stores || nested) {
           out.push(setFlag(flag, s.loc));
           pending.delete(id);
+          if (trackStores) storesAfter.push(index);
         }
       }
     }
     return out;
   };
-  const out = place(lowered);
+  const out = place(lowered, true);
   const loc = locOf(stmt);
   for (const flag of pending.values()) out.push(setFlag(flag, loc));
+  for (const marker of usingMarkers) {
+    let inserted = 0;
+    for (const index of storesAfter) if (index < marker.start) inserted++;
+    marker.start += inserted;
+  }
   return out;
 }
 

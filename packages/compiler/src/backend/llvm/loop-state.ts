@@ -8,6 +8,7 @@ import { findInitializedByteLoopBindings } from "./byte-windows.js";
 import type { DenseArrayLoop } from "./dense-array-loops.js";
 import type { LlEmitter } from "./emitter.js";
 import { defineModuleState } from "./emitter-state.js";
+import type { ByteScanPlan } from "./byte-scan-loops.js";
 
 /** The most IR nodes a function may have for its in-loop number-key
  * lookups to inline the hashed probe (emitNumberMapEntry). Each inlined
@@ -87,6 +88,16 @@ export interface LoopState {
   /** Number-key lookups in this function's loops inline the hashed probe:
    * the function has at most MAX_INLINED_LOOKUP_NODES nodes. */
   inlinedLookups: boolean;
+  /** The byte scan a versioned copy emits before its scalar loop
+   * (byte-scan-loops.ts): the plan, the loop it belongs to, the UTF-16
+   * units pointer a units copy reads (null in the inline-bytes copy), and
+   * the receiver's element count, which caps the vector chunks. */
+  byteScan: {
+    loop: IrStmt;
+    plan: ByteScanPlan;
+    units: string | null;
+    bound: string | null;
+  } | null;
 }
 
 export const LOOPS = defineModuleState<LoopState>(() => ({
@@ -104,4 +115,5 @@ export const LOOPS = defineModuleState<LoopState>(() => ({
   bytesLoopFunction: null,
   provenCountedGuards: new Set<IrStmt>(),
   inlinedLookups: false,
+  byteScan: null,
 }));

@@ -8,6 +8,13 @@
 
 #include <stdatomic.h>
 
+/* Mirrors scr_core.h for includers that pull this header directly. */
+#ifndef SCR_ISOLATED_TLS
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES))
+#define SCR_ISOLATED_TLS 1
+#endif
+#endif
+
 /* ── node:timers/promises (scr_async.c) ──────────────────────────────
  * The promisified pair: a PENDING void promise a one-shot heap timer /
  * the immediate queue fulfills (the armed entry keeps the loop alive
@@ -88,13 +95,16 @@ void *scr_promise_retain_v(void *p);
 void scr_promise_release_v(void *p);
 
 typedef struct ScrFiber ScrFiber;
-/* Bytes of each async fiber's native stack (scr_async.c), mapped without a
- * guard page: compiled code checks scr_stack_guard instead, which sits
- * scr_stack_guard_for's reserve above the mapping's start. Deep enough for
- * ordinary recursion inside async bodies and generators once that reserve
- * is taken off; idle and shallow fibers only touch the pages they use, so
- * the mapping costs address space, not memory. AddressSanitizer's larger
- * frames get more. */
+/* Bytes of each async fiber's native stack above its mapping's guard page
+ * (scr_async.c): the mapping is this size plus one PROT_NONE page, and the
+ * stack starts one page above the mapping's base. Compiled code checks
+ * scr_stack_guard before it reaches the stack's low end, which sits
+ * scr_stack_guard_for's reserve above that start; the page catches a
+ * recursion the check does not cover before it can reach the stack the pool
+ * hands out next. Deep enough for ordinary recursion inside async bodies and
+ * generators once that reserve is taken off; idle and shallow fibers only
+ * touch the pages they use, so the mapping costs address space, not memory.
+ * AddressSanitizer's larger frames get more. */
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define SCR_FIBER_STACK (8 * 1024 * 1024)
@@ -311,6 +321,8 @@ typedef struct ScrPromiseReaction {
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
 void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx);
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced);
 /* The same without the mark: `p` counts as handled once the reaction's own
  * steps observe it (scr_promise_settled_now), as it did when a fiber that
  * awaited it resumed. A rejection already reported as unhandled therefore
@@ -349,7 +361,7 @@ typedef struct ScrAlsCtx {
 } ScrAlsCtx;
 /* Runtime-internal (the fiber machinery's always-linked core). */
 extern SCR_TL ScrAlsCtx **scr_als_active;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 ScrAlsCtx **scr_als_slot(void);
 #define SCR_ALS_SLOT() scr_als_slot()
 #else
@@ -451,6 +463,7 @@ double scr_ar_execution_trigger(void);
 /* executionAsyncResource(): the AsyncResource whose runInAsyncScope or
  * bound call is executing (+1), and a shared plain object elsewhere (+1). */
 ScrDyn *scr_ar_execution_resource(void);
+ScrDyn *scr_eaer_new(ScrDyn *options, ScrStr *default_name);
 
 /* ── node:async_hooks execution ids and hooks ─────────────────────────
  * The always-linked core keeps one execution-id pair and ONE NULL hook
@@ -557,6 +570,9 @@ void scr_process_set_uncaught_capture(ScrDyn *fn);
  * ERR_INVALID_ARG_TYPE for a non-function listener. */
 void scr_process_on_multiple_resolves(ScrDyn *fn, bool once);
 void scr_process_off_multiple_resolves(ScrDyn *fn);
+void scr_process_on_worker_message(ScrDyn *fn, bool once);
+void scr_process_off_worker_message(ScrDyn *fn);
+int scr_process_worker_message_deliver(ScrDyn *value, double source);
 /* The settle-time hook the registration above installs (NULL while no
  * listener is registered): `type` 0 = resolve / 1 = reject names the settle
  * that lost, `value` is what it passed, +1 and owned by the hook.
@@ -675,6 +691,7 @@ bool scr_process_deprecation_flag_on(int which);
  * listeners run. scr_warning_new builds the string form's warning value
  * (borrows; +1). */
 void scr_warning_emit_deferred(ScrDyn *warning);
+void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *env);
 /* The same tail for the deprecations Node emits through
  * getDeprecationWarningEmitter, whose fourth argument (the deprecation
  * constructor) is undefined (DEP0203). */
@@ -940,6 +957,9 @@ void scr_process_write_callback(ScrClosure *cb, ScrFsRenameFn fn);
  * nextTicks run in true FIFO order (in Node they are the same queue).
  * Teardown drops markers without running them. */
 void scr_next_tick_raw(void (*fn)(void));
+
+void scr_set_check_raw(void (*fn)(void));
+
 /* The same marker with an owner: `cancel` releases what the marker holds when
  * teardown drops it before it runs (NULL: nothing). A unit whose marker
  * drains a queue of its own passes the drain as `cancel`, so the queue is

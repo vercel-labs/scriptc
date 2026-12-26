@@ -37,11 +37,15 @@ ScrDyn *scr_dyn_class_test_prototype(ScrDyn *object) {
   case SCR_DYN_FUNC:
     break;
   case SCR_DYN_PROXY: {
+    ScrDyn *target = scr_dyn_proxy_target(object, "getPrototypeOf");
+    if (target == NULL) return NULL;
     ScrDyn *trap = scr_dyn_obj_read(object->v.proxy.handler, "getPrototypeOf", 14);
     bool none = !trap || trap->kind == SCR_DYN_UNDEF || trap->kind == SCR_DYN_NULL;
     scr_dyn_release(trap);
     if (scr_exc_pending()) return NULL;
-    if (none) return scr_dyn_class_test_prototype(object->v.proxy.target);
+    target = scr_dyn_proxy_target(object, "getPrototypeOf");
+    if (target == NULL) return NULL;
+    if (none) return scr_dyn_class_test_prototype(target);
     scr_dyn_proxy_unsupported("getPrototypeOf traps");
     return NULL;
   }

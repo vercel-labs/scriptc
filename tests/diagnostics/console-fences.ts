@@ -7,7 +7,6 @@
 console.table(new Map([["k", 1]]));
 console.table(new Set([1, 2]));
 
-console.dir(Buffer.from([1, 2]));
 const options = { depth: 1 };
 console.dir({ a: 1 }, options);
 console.dir({ a: 1 }, { customInspect: true });

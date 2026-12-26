@@ -1,6 +1,8 @@
 #include "scr_runtime.h"
 
+#include <stdio.h>
 #include <string.h>
+#include "scr_key.h"
 
 /* Node 24 strict comparison for values whose checked representation retains
  * their observable shape. Never materialize an opaque native object as an
@@ -52,10 +54,20 @@ static ScrDyn *util_deep_object_constructor(void) {
   return scr_dyn_object_prototype();
 }
 
+static bool util_deep_is_array(const ScrDyn *v) {
+  while (v && v->kind == SCR_DYN_PROXY) v = v->v.proxy.target;
+  if (!v) return false;
+  if (v->kind != SCR_DYN_TYPED_REF) return v->kind == SCR_DYN_ARR;
+  ScrDyn *view = scr_dyn_typed_ref_materialize((ScrDyn *)v);
+  bool arr = view && view->kind == SCR_DYN_ARR; scr_dyn_release(view);
+  return arr;
+}
+
 /* Node's constructor gate reads the first `constructor` member of the
  * prototype chain with a Get, so an own accessor's getter runs with the value
  * as `this`, and a chain that carries none answers its intrinsic. */
 static ScrDyn *util_deep_constructor(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_PROXY) return scr_dyn_obj_read(value, "constructor", 11);
   ScrDyn *held = NULL;
   const ScrDyn *p = value, *last = value;
   while (p) {
@@ -88,6 +100,15 @@ static ScrDyn *util_deep_constructor(const ScrDyn *value) {
  * with hasOwn: an accessor counts, and a data property answers without
  * running code. */
 static bool util_deep_own_constructor(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_PROXY) {
+    ScrStr *name = scr_str_new("constructor", 11);
+    ScrDyn *desc = scr_dyn_own_descriptor(value, name);
+    scr_str_release(name);
+    if (!desc) return false;
+    bool present = desc->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(desc);
+    return present;
+  }
   const ScrDyn *table = value->kind == SCR_DYN_OBJ ? value : value->kind == SCR_DYN_ARR ? value->v.arr.properties : NULL;
   return table && scr_dyn_obj_get(table, "constructor", 11) != NULL;
 }
@@ -150,8 +171,8 @@ static bool util_deep_well_known_constructor(const ScrDyn *value) {
  * value as `this`. */
 static ScrDyn *util_deep_tag_get(const ScrDyn *value) {
   const ScrDyn *key = scr_dyn_to_string_tag_symbol();
-  if (!key) return scr_dyn_retain(scr_dyn_undefined());
-  return scr_dyn_symbol_key_get(value, key, false);
+  if (!key && scr_sym_well_known_make_hook) { scr_sym_well_known_make_hook("toStringTag", 11); key = scr_dyn_to_string_tag_symbol(); }
+  return key ? scr_dyn_symbol_key_get(value, key, false) : scr_dyn_retain(scr_dyn_undefined());
 }
 
 /* The X in the "[object X]" string Object.prototype.toString answers: the tag
@@ -162,7 +183,7 @@ static ScrStr *util_deep_tag_string(const ScrDyn *value) {
   ScrStr *result = NULL;
   if (tag->kind == SCR_DYN_STR) {
     result = scr_str_retain(tag->v.str);
-  } else if (value->kind == SCR_DYN_ARR) {
+  } else if (util_deep_is_array(value)) {
     result = scr_str_new("Array", 5);
   } else {
     ScrError *error = scr_errdyn_err_of(value);
@@ -318,6 +339,54 @@ static bool util_deep_properties(const ScrDyn *owner_a, const ScrDyn *owner_b,
   return same;
 }
 
+ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v);
+static ScrDyn *util_deep_get_str(const ScrDyn *v, const char *key, size_t len) {
+  return v->kind == SCR_DYN_PROXY ? scr_dyn_obj_read(v, key, len) : scr_dyn_obj_read_with_receiver(v, key, len, v);
+}
+static ScrDyn *util_deep_key_get(const ScrDyn *v, const ScrDyn *key) {
+  if (key->kind == SCR_DYN_SYMBOL) return scr_dyn_symbol_key_get(v, key, false);
+  return key->kind == SCR_DYN_STR ? util_deep_get_str(v, key->v.str->data, key->v.str->len) : scr_dyn_retain(scr_dyn_undefined());
+}
+static ScrDyn *util_deep_get_index(const ScrDyn *v, size_t i) { char buf[32]; snprintf(buf, sizeof buf, "%zu", i); return util_deep_get_str(v, buf, strlen(buf)); }
+static ScrDyn *util_deep_own_desc(const ScrDyn *v, const ScrDyn *key) {
+  return scr_dyn_get_own_property_descriptor((ScrDyn *)v, (ScrDyn *)key);
+}
+static bool util_deep_desc_true(const ScrDyn *desc, const char *name, size_t len) {
+  ScrDyn *v = desc && desc->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(desc, name, len) : NULL;
+  return v && v->kind == SCR_DYN_BOOL && v->v.b;
+}
+static bool util_deep_has_own_index(const ScrDyn *v, size_t i) {
+  char buf[32]; snprintf(buf, sizeof buf, "%zu", i);
+  ScrStr *name = scr_str_new(buf, strlen(buf)); ScrDyn *desc = scr_dyn_own_descriptor(v, name);
+  scr_str_release(name);
+  bool present = desc && desc->kind != SCR_DYN_UNDEF; scr_dyn_release(desc);
+  return present;
+}
+static bool util_deep_has_own(const ScrDyn *v, const ScrDyn *key) {
+  ScrDyn *desc = util_deep_own_desc(v, key);
+  bool present = desc && desc->kind != SCR_DYN_UNDEF; scr_dyn_release(desc);
+  return present;
+}
+static ScrDyn *util_deep_filter_keys(ScrDyn *all, const ScrDyn *v, bool indices) {
+  if (!all) return NULL;
+  ScrDyn *out = scr_dyn_new_arr();
+  for (size_t i = 0; i < all->v.arr.len; i++) {
+    ScrDyn *key = all->v.arr.items[i]; uint32_t index = 0;
+    if (indices && key->kind == SCR_DYN_STR && scr_key_array_index(key->v.str->data, key->v.str->len, &index)) continue;
+    ScrDyn *desc = util_deep_own_desc(v, key);
+    if (!desc) { scr_dyn_release(all); scr_dyn_release(out); return NULL; }
+    if (desc->kind != SCR_DYN_UNDEF && util_deep_desc_true(desc, "enumerable", 10)) scr_dyn_arr_push(out, scr_dyn_retain(key));
+    scr_dyn_release(desc);
+  }
+  scr_dyn_release(all);
+  return out;
+}
+static ScrDyn *util_deep_enumerable_string_keys(const ScrDyn *v) {
+  return util_deep_filter_keys(scr_dyn_get_own_property_names(v), v, false);
+}
+static ScrDyn *util_deep_own_non_index_keys(const ScrDyn *v) {
+  return util_deep_filter_keys(v->kind == SCR_DYN_PROXY ? scr_dyn_proxy_key_list(v) : scr_dyn_own_keys(v), v, true);
+}
 /* ── the built-in handle arms ──────────────────────────────────────────
  * internal/util/comparisons.mjs compares each built-in object by its
  * intrinsic value once the strict constructor and tag gates pass: a Date
@@ -702,11 +771,160 @@ static bool util_deep_error_arm(const ScrDyn *a, const ScrDyn *b, bool skip,
   return same && !scr_exc_pending();
 }
 
+static bool util_deep_value_equal(ScrDyn *x, ScrDyn *y, bool skip, const ScrDeepFrame *frame) {
+  bool same = x && y && !scr_exc_pending() && util_deep_equal(x, y, skip, frame);
+  scr_dyn_release(x); scr_dyn_release(y);
+  return same;
+}
+static bool util_deep_key_equal(const ScrDyn *a, const ScrDyn *b, const ScrDyn *key, bool skip,
+                                const ScrDeepFrame *frame) {
+  ScrDyn *x = util_deep_key_get(a, key), *y = !scr_exc_pending() ? util_deep_key_get(b, key) : NULL;
+  return util_deep_value_equal(x, y, skip, frame);
+}
+static bool util_deep_proxy_keys(const ScrDyn *a, const ScrDyn *b, const ScrDyn *keys1,
+                                 const ScrDyn *keys2, bool skip, const ScrDeepFrame *frame) {
+  size_t n = keys2->v.arr.len, i = 0;
+  if (keys1) for (; i < n; i++) {
+    if (!scr_dyn_strict_eq(keys1->v.arr.items[i], keys2->v.arr.items[i])) break;
+    if (!util_deep_key_equal(a, b, keys2->v.arr.items[i], skip, frame)) return false;
+  }
+  for (; i < n; i++) {
+    ScrDyn *key = keys2->v.arr.items[i], *desc = util_deep_own_desc(a, key);
+    bool ok = desc && desc->kind != SCR_DYN_UNDEF && util_deep_desc_true(desc, "enumerable", 10);
+    if (!ok) { scr_dyn_release(desc); return false; }
+    ScrDyn *writable = scr_dyn_obj_get(desc, "writable", 8), *value = scr_dyn_obj_get(desc, "value", 5);
+    ScrDyn *x = writable && writable->kind != SCR_DYN_UNDEF
+      ? (value ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined())) : util_deep_key_get(a, key);
+    scr_dyn_release(desc);
+    if (!x || scr_exc_pending()) { scr_dyn_release(x); return false; }
+    ScrDyn *y = util_deep_key_get(b, key);
+    if (!util_deep_value_equal(x, y, skip, frame)) return false;
+  }
+  return true;
+}
+static bool util_deep_sparse_array(const ScrDyn *a, const ScrDyn *b, bool skip,
+                                   const ScrDeepFrame *frame, size_t i) {
+  ScrDyn *keys_a = util_deep_enumerable_string_keys(a);
+  ScrDyn *keys_b = keys_a ? util_deep_enumerable_string_keys(b) : NULL;
+  if (!keys_a || !keys_b) { scr_dyn_release(keys_a); scr_dyn_release(keys_b); return false; }
+  bool same = keys_a->v.arr.len == keys_b->v.arr.len; scr_dyn_release(keys_a);
+  for (; same && i < keys_b->v.arr.len; i++) {
+    ScrDyn *key = keys_b->v.arr.items[i], *x = util_deep_key_get(a, key);
+    if (!x) { same = false; break; }
+    bool missing = x->kind == SCR_DYN_UNDEF; scr_dyn_release(x);
+    if (missing && !util_deep_has_own(a, key)) { same = false; break; }
+    if (!util_deep_key_equal(a, b, key, skip, frame)) { same = false; break; }
+  }
+  scr_dyn_release(keys_b);
+  return same && !scr_exc_pending();
+}
+static bool util_deep_proxy_elements(const ScrDyn *a, const ScrDyn *b, bool skip,
+                                     const ScrDeepFrame *frame) {
+  for (size_t i = 0;; i++) {
+    ScrDyn *length = util_deep_get_str(a, "length", 6);
+    double n = 0;
+    bool more = length && !scr_exc_pending() && scr_dyn_number_coerce_js(length, &n) && (double)i < n;
+    scr_dyn_release(length);
+    if (!more) return !scr_exc_pending();
+    ScrDyn *yb = util_deep_get_index(b, i);
+    if (!yb) return false;
+    if (yb->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(yb);
+      bool has = util_deep_has_own_index(b, i);
+      if (scr_exc_pending()) return false;
+      if (!has) return util_deep_sparse_array(a, b, skip, frame, i);
+      ScrDyn *xa = util_deep_get_index(a, i);
+      if (!xa) return false;
+      bool a_undef = xa->kind == SCR_DYN_UNDEF; scr_dyn_release(xa);
+      if (!a_undef) return false;
+      has = util_deep_has_own_index(a, i);
+      if (scr_exc_pending() || !has) return false;
+      continue;
+    }
+    ScrDyn *xa = util_deep_get_index(a, i);
+    bool a_undef = !xa || xa->kind == SCR_DYN_UNDEF;
+    scr_dyn_release(xa); scr_dyn_release(yb);
+    if (a_undef || scr_exc_pending()) return false;
+    ScrDyn *xa2 = util_deep_get_index(a, i), *yb2 = !scr_exc_pending() ? util_deep_get_index(b, i) : NULL;
+    if (!util_deep_value_equal(xa2, yb2, skip, frame)) return false;
+  }
+}
+static int util_deep_symbols_state(const ScrDyn *v) {
+  ScrDyn *syms = scr_dyn_get_own_property_symbols(v);
+  if (!syms) return -1;
+  int state = syms->v.arr.len ? 1 : 0; scr_dyn_release(syms);
+  return state;
+}
+static bool util_deep_proxy_compare(const ScrDyn *a, const ScrDyn *b, bool skip,
+                                    const ScrDeepFrame *parent) {
+  if (!skip && !util_deep_strict_gate(a, b)) return false;
+  if (scr_exc_pending()) return false;
+  ScrDeepFrame frame = { a, b, parent };
+  bool same;
+  if (util_deep_is_array(a)) {
+    if (!util_deep_is_array(b)) return false;
+    ScrDyn *la = util_deep_get_str(a, "length", 6), *lb = !scr_exc_pending() ? util_deep_get_str(b, "length", 6) : NULL;
+    same = la && lb && !scr_exc_pending() && scr_dyn_strict_eq(la, lb);
+    scr_dyn_release(la); scr_dyn_release(lb);
+    if (!same) return false;
+    ScrDyn *ta = util_deep_tag_get(a), *tb = !scr_exc_pending() ? util_deep_tag_get(b) : NULL;
+    same = ta && tb && !scr_exc_pending() && scr_dyn_strict_eq(ta, tb);
+    scr_dyn_release(ta); scr_dyn_release(tb);
+    if (!same) return false;
+    ScrDyn *keys2 = util_deep_own_non_index_keys(b);
+    if (!keys2) return false;
+    ScrDyn *keys1 = util_deep_own_non_index_keys(a);
+    same = keys1 && keys2->v.arr.len == keys1->v.arr.len; scr_dyn_release(keys1);
+    if (!same) { scr_dyn_release(keys2); return false; }
+    if (keys2->v.arr.len == 0) {
+      ScrDyn *len2 = util_deep_get_str(b, "length", 6);
+      if (!len2) { scr_dyn_release(keys2); return false; }
+      bool empty = !scr_exc_pending() && len2->kind == SCR_DYN_NUM && len2->v.num == 0; scr_dyn_release(len2);
+      if (!empty && !scr_exc_pending()) {
+        ScrDyn *size = util_deep_get_str(b, "size", 4);
+        if (!size) { scr_dyn_release(keys2); return false; }
+        empty = !scr_exc_pending() && size->kind == SCR_DYN_NUM && size->v.num == 0; scr_dyn_release(size);
+      }
+      if (scr_exc_pending()) { scr_dyn_release(keys2); return false; }
+      if (empty) { scr_dyn_release(keys2); return true; }
+    }
+    same = util_deep_proxy_keys(a, b, NULL, keys2, skip, &frame); scr_dyn_release(keys2);
+    return same && !scr_exc_pending() && util_deep_proxy_elements(a, b, skip, &frame);
+  }
+  if (!util_deep_tag_gate(a, b, &same) || !same) return false;
+  ScrDyn *keys2 = util_deep_enumerable_string_keys(b);
+  if (!keys2) return false;
+  ScrDyn *keys1 = util_deep_enumerable_string_keys(a);
+  if (!keys1 || keys1->v.arr.len != keys2->v.arr.len) { scr_dyn_release(keys1); scr_dyn_release(keys2); return false; }
+  int symbols = util_deep_symbols_state(a);
+  if (symbols == 0) symbols = util_deep_symbols_state(b);
+  if (symbols != 0) {
+    scr_dyn_release(keys1); scr_dyn_release(keys2);
+    return symbols < 0 ? false : util_deep_refused("native Proxy values");
+  }
+  same = keys2->v.arr.len == 0 || util_deep_proxy_keys(a, b, keys1, keys2, skip, &frame);
+  scr_dyn_release(keys1); scr_dyn_release(keys2);
+  return same && !scr_exc_pending();
+}
+static bool util_deep_object_type(const ScrDyn *v) {
+  if (v->kind == SCR_DYN_PROXY) return !v->v.proxy.callable;
+  return v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_ARR || v->kind == SCR_DYN_HANDLE ||
+         v->kind == SCR_DYN_BYTES || v->kind == SCR_DYN_TYPED_REF;
+}
+
 static bool util_deep_equal(const ScrDyn *a, const ScrDyn *b, bool skip,
                              const ScrDeepFrame *parent) {
   if (scr_dyn_same_value(a, b)) return true;
-  if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY)
-    return util_deep_refused("native Proxy values");
+  if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY) {
+    if (!util_deep_object_type(a) || !util_deep_object_type(b)) return false;
+    if (parent) return util_deep_refused("native Proxy values");
+    if ((a->kind == SCR_DYN_PROXY && b->kind != SCR_DYN_OBJ && b->kind != SCR_DYN_ARR &&
+         b->kind != SCR_DYN_PROXY) ||
+        (b->kind == SCR_DYN_PROXY && a->kind != SCR_DYN_OBJ && a->kind != SCR_DYN_ARR &&
+         a->kind != SCR_DYN_PROXY))
+      return util_deep_refused("native Proxy values");
+    return util_deep_proxy_compare(a, b, skip, parent);
+  }
 
   bool both_objects = (a->kind == SCR_DYN_OBJ || a->kind == SCR_DYN_ARR) &&
     (b->kind == SCR_DYN_OBJ || b->kind == SCR_DYN_ARR);

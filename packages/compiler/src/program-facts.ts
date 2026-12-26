@@ -491,6 +491,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "static-own-updates",
+    file: `${SRC}/frontend/lowering/static-own-properties.ts`,
+    symbol: "staticOwnUpdates",
+    source: "syntax",
+    scope: "type",
+    setBy:
+      "a `++` or `--` update of a static member written through a class name (`Sub.count++`), which JavaScript answers by creating an own property on the subclass, so the declaring class's storage no longer answers for it",
+    gates:
+      "a read of that field through that class or a class below it consults the own-property flag and value first, and the update stores there; every other inherited static read keeps the declaring class's global",
+    narrower:
+      "the class and member the update names, which the scan already resolves through the class symbol; a read that passes the class through a value (a class-typed slot, `(Sub as any)`) does not yet consult the own property",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
     name: "void-method-written",
     file: `${SRC}/frontend/tsc-codes.ts`,
     symbol: "methodNameWritten",
@@ -1079,6 +1094,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     2,
     "closed-world",
     "the names the program assigns on the global object; only reads of those names change",
+  ),
+  scan(
+    "frontend/lowering/expressions/proxy-sources.ts#proxyTaintedAssignmentSymbols",
+    1,
+    "prefilter",
+    "a file that writes a Proxy-tainted value spells `Proxy`; the walk behind it decides, from the file's syntax tree, which symbols a declaration, an assignment or a call fills with a Proxy identity or a revocable record, and that mark changes only those symbols' storage and the ABI of a parameter they were written to",
   ),
   decides(
     "frontend/lowering/global-object-writes.ts#globalObjectWrites",

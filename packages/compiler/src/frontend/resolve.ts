@@ -564,11 +564,14 @@ function staticConditions(kind: "import" | "require"): ReadonlySet<string> {
   return kind === "require" ? JS_REQUIRE_CONDITIONS : JS_ONLY_CONDITIONS;
 }
 
-function staticRuntimeManifest(pkg: PkgJson): PkgJson {
+function staticRuntimeManifest(pkg: PkgJson, dir: string): PkgJson {
   // The transform replaces the imports and exports maps, leaving the cached
-  // originals available to the declaration checker.
+  // originals available to the declaration checker. A target the package
+  // names but does not ship cannot answer the native import slot, so the
+  // transform keeps Node's own branch for it (the same answer the fs shadow
+  // serves the checker through npm-static.ts).
   const manifest = { ...pkg };
-  npmStaticTransformPkgJson(manifest);
+  npmStaticTransformPkgJson(manifest, false, (target) => isFile(join(dir, target)));
   return manifest;
 }
 
@@ -834,7 +837,7 @@ export function resolveProjectImport(
   // Self-references and private imports in a static package see the same
   // runtime manifest and edge conditions as a bare import of that package.
   const npmStatic = npmStaticPackageOfPath(resolve(fromFile)) !== null;
-  const manifest = npmStatic ? staticRuntimeManifest(pkg) : pkg;
+  const manifest = npmStatic ? staticRuntimeManifest(pkg, pkgDir) : pkg;
   const conditions = npmStatic ? staticConditions(kind) : EXPORT_CONDITIONS;
   const target = privateImport
     ? resolvePackageImports(manifest.imports, specifier, conditions)
@@ -1131,7 +1134,7 @@ export function resolveBareModule(
       return member !== null && !isNodeModulesPath(member) ? { ...r, workspaceDir: member } : r;
     };
     const rawPkg = pkgJsonOf(nmPkgDir);
-    const pkg = npmStatic && rawPkg !== null ? staticRuntimeManifest(rawPkg) : rawPkg;
+    const pkg = npmStatic && rawPkg !== null ? staticRuntimeManifest(rawPkg, nmPkgDir) : rawPkg;
     if (pkg?.exports !== undefined && !byPath) {
       const target = resolveExports(pkg.exports, subpath, conditions);
       if (target !== null) {

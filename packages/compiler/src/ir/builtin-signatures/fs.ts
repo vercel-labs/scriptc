@@ -61,6 +61,13 @@ export const fsSignatures = defineLibFnSignatures({
   "fs.mkdirSync": { argTypes: [STRING], result: VOID },
   "fs.rmSync": { argTypes: [STRING], result: VOID },
   "fs.rmdirSync": { argTypes: [STRING], result: VOID },
+  /** Descriptor-relative operations (@scriptc/fs-dir, fs-dir-import.ts): the
+   *  descriptor is the authority, so a child is reached inside it and no
+   *  component of a path is resolved again. */
+  "fs.dirOpenNoFollow": { argTypes: [STRING], result: F64 },
+  "fs.dirOpenChild": { argTypes: [F64, STRING, F64, F64], result: F64 },
+  "fs.dirNames": { argTypes: [F64], result: arrayOf(STRING) },
+  "fs.dirChildKind": { argTypes: [F64, STRING], result: F64 },
   "fs.readdirSync": { argTypes: [STRING], result: arrayOf(STRING) },
   /** `fs.readdirSync(path, { recursive: true })`: every entry below the
    * path, relative to it, in Node's queue order. */
@@ -132,6 +139,7 @@ export const fsSignatures = defineLibFnSignatures({
   // members read (the ladder's answer at a typed slot). `statsFromDynOpt`
   // answers NULL for the dynamic undefined, so its call site builds the
   // `Stats | undefined` union (the runtime's +1-or-NULL answer).
+  "stats.isDyn": { argTypes: [DYN], result: BOOL },
   "fs.statsFromDyn": { argTypes: [DYN], result: STATS_T },
   "fs.statsFromDynOpt": { argTypes: [DYN], result: VOID },
   "fs.fstatSync": { argTypes: [F64], result: STATS_T },

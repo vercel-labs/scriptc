@@ -1,1 +1,6 @@
-{"order":["<repo>/tests/corpus/cast-var-module-hoisting.ts"],"diags":[]}
+{
+ "order": [
+  "<repo>/tests/corpus/cast-var-module-hoisting.ts"
+ ],
+ "diags": []
+}

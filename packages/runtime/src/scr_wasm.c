@@ -27,9 +27,10 @@
  * guarded instance is created, on a per-thread alternate stack, chaining
  * to the previous handler for every other fault) moves the interrupted
  * context to a trampoline that traps the same way, so the handler itself
- * returns normally. Async fibers' stacks have no guard page of their own,
- * so the first export call on one protects the lowest page of its mapping
- * (scr_wasm_guard_fiber). An exception thrown by an import unwinds the
+ * returns normally. A fiber's stack mapping has the runtime's own guard page
+ * at its low end (scr_async.c), and the first export call on a fiber also
+ * protects the lowest page of the stack it runs on
+ * (scr_wasm_guard_fiber), so translated frames stop at a page either way. An exception thrown by an import unwinds the
  * translated frames the same way and propagates unchanged. Translated
  * frames own nothing, so abandoning them leaks nothing; the module's own
  * shadow stack pointer is not restored, exactly as in V8.
@@ -965,16 +966,17 @@ static void scr_wasm_forget_stack(uintptr_t low) {
   scr_wasm_guarded_stack = 0;
 }
 
-/* Async fibers run on native mappings without a guard page (compiled code
- * checks scr_stack_guard instead), so recursion in translated code there
- * would run past the mapping. The first export call on a fiber therefore
- * protects the lowest page of its mapping, which the fault handler then
- * reports as stack exhaustion. The fiber names its own stack
- * (scr_fiber_native_stack), which is right for every fiber size — an
- * ordinary 512 KiB stack and a module evaluation body's SCR_MODULE_STACK
- * alike. The page stays protected while the runtime reuses a pooled stack.
- * A stack the accessor does not name falls back to the guard arithmetic,
- * and a frame on the thread's own stack needs no page. */
+/* Translated code checks no stack guard, so recursion in it runs to the
+ * mapping's edge. The runtime's guard page ends the fiber's mapping (see
+ * scr_async.h), and the first export call on a fiber additionally protects
+ * the lowest page of the stack it runs on, so the fault lands one page
+ * early and the handler reports stack exhaustion rather than a memory
+ * access. The fiber names its own stack (scr_fiber_native_stack), which is
+ * right for every fiber size — an ordinary 512 KiB stack and a module
+ * evaluation body's SCR_MODULE_STACK alike. The page stays protected while
+ * the runtime reuses a pooled stack. A stack the accessor does not name
+ * falls back to the guard arithmetic, and a frame on the thread's own stack
+ * needs no page. */
 static void scr_wasm_guard_fiber(uintptr_t frame) {
   if (!scr_wasm_handler_installed) return;
   long page = sysconf(_SC_PAGESIZE);
@@ -1214,7 +1216,10 @@ static void scr_wasm_memory_detach_buffers(ScrWasmMemory *m) {
 static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   uint64_t old = m->size / SCR_WASM_PAGE;
   if (delta > m->max_pages || old + delta > m->max_pages) return -1;
-  if (delta == 0) return (int64_t)old;
+  if (delta == 0) {
+    scr_wasm_memory_detach_buffers(m);
+    return (int64_t)old;
+  }
   uint64_t size = (old + delta) * SCR_WASM_PAGE;
 #if SCR_WASM_SIGNALS
   if (m->guarded) {
@@ -1535,6 +1540,14 @@ enum { SCR_WASM_K_MODULE, SCR_WASM_K_INSTANCE, SCR_WASM_K_MEMORY, SCR_WASM_K_TAB
 /* The class kinds after the handles are the error classes, in
  * scr_wasm_error_names' order. */
 #define SCR_WASM_K_ERROR_BASE 5
+
+static const char *const scr_wasm_method_class_names[] = {
+    [SCR_WASM_K_MODULE] = "Module",
+    [SCR_WASM_K_INSTANCE] = "Instance",
+    [SCR_WASM_K_MEMORY] = "Memory",
+    [SCR_WASM_K_TABLE] = "Table",
+    [SCR_WASM_K_GLOBAL] = "Global",
+};
 /* Tag and Exception, after the error classes and Suspending, so the kinds of
  * the classes before them do not move. */
 #define SCR_WASM_K_TAG 10
@@ -2214,21 +2227,212 @@ static ScrDyn *scr_wasm_global_value(ScrWasmGlobal *g, const char *prefix) {
   return scr_wasm_to_js(g->type, g->value);
 }
 
+static bool scr_wasm_u32_arg(const ScrDyn *v, const char *what, uint32_t *out);
+
+/* WebAssembly.Memory.prototype.grow: the page count from before the growth. */
+static ScrDyn *scr_wasm_memory_member_grow(ScrWasmObj *o, ScrDyn *const *args, size_t argc) {
+  uint32_t delta;
+  if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Memory.grow(): Argument 0", &delta)) return NULL;
+  int64_t old = scr_wasm_memory_grow_by(o->memory, delta);
+  if (old < 0) {
+    scr_wasm_range_error("WebAssembly.Memory.grow(): Maximum memory size exceeded");
+    return NULL;
+  }
+  if (o->inst && o->inst->memory == o->memory) o->inst->inst[1] = o->memory->base;
+  scr_dyn_release(o->memory->buffer);
+  o->memory->buffer = NULL;
+  return scr_dyn_new_num((double)old);
+}
+
+/* WebAssembly.Table.prototype.get, set and grow on a table handle. */
+static ScrDyn *scr_wasm_table_member(ScrWasmObj *o, const char *method, ScrDyn *const *args, size_t argc) {
+  ScrWasmTable *t = o->table;
+  uint32_t index = 0;
+  uint64_t value = 0;
+  if (!strcmp(method, "get")) {
+    if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.get(): Argument 0", &index)) return NULL;
+    if (index >= t->size) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "WebAssembly.Table.get(): invalid address %u in %s table of size %u", index,
+               t->elem == 'x' ? "externref" : "funcref", t->size);
+      scr_wasm_range_error(msg);
+      return NULL;
+    }
+    return scr_wasm_to_js(t->elem, (uint64_t)(uintptr_t)t->elems[index]);
+  }
+  if (!strcmp(method, "set")) {
+    if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.set(): Argument 0", &index)) return NULL;
+    if (index >= t->size) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "WebAssembly.Table.set(): invalid address %u in %s table of size %u", index,
+               t->elem == 'x' ? "externref" : "funcref", t->size);
+      scr_wasm_range_error(msg);
+      return NULL;
+    }
+    if (argc > 1) {
+      if (!scr_wasm_from_js_as(t->elem, args[1], &value,
+                               "WebAssembly.Table.set(): Argument 1 is invalid for table: " SCR_WASM_FUNCREF_EXPECTED))
+        return NULL;
+    } else {
+      value = scr_wasm_default_value(t->elem);
+    }
+    scr_wasm_table_store(t, index, (void *)(uintptr_t)value);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  uint32_t delta;
+  if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.grow(): Argument 0", &delta)) return NULL;
+  if (argc > 1) {
+    if (!scr_wasm_from_js_as(t->elem, args[1], &value,
+                             "WebAssembly.Table.grow(): Argument 1 is invalid: " SCR_WASM_FUNCREF_EXPECTED))
+      return NULL;
+  } else {
+    value = scr_wasm_default_value(t->elem);
+  }
+  int64_t old = scr_wasm_table_grow_by(t, delta, (void *)(uintptr_t)value);
+  if (old < 0) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "WebAssembly.Table.grow(): failed to grow table by %u", delta);
+    scr_wasm_range_error(msg);
+    return NULL;
+  }
+  return scr_dyn_new_num((double)old);
+}
+
+/* WebAssembly.Global.prototype.valueOf: the global's value. */
+static ScrDyn *scr_wasm_global_valueof(ScrWasmObj *o) {
+  return scr_wasm_global_value(o->global, "WebAssembly.Global.valueOf(): ");
+}
+
+typedef struct ScrWasmMethodDef {
+  int kind;
+  int method;
+  const char *name;
+  uint32_t arity;
+} ScrWasmMethodDef;
+
+static const ScrWasmMethodDef scr_wasm_method_defs[] = {
+    {SCR_WASM_K_MEMORY, 0, "grow", 1},
+    {SCR_WASM_K_TABLE, 0, "get", 1},
+    {SCR_WASM_K_TABLE, 1, "set", 1},
+    {SCR_WASM_K_TABLE, 2, "grow", 1},
+    {SCR_WASM_K_GLOBAL, 0, "valueOf", 0},
+};
+#define SCR_WASM_METHOD_DEF_COUNT (sizeof scr_wasm_method_defs / sizeof scr_wasm_method_defs[0])
+
+static SCR_TL ScrDyn *scr_wasm_method_values[SCR_WASM_METHOD_DEF_COUNT];
+
+static SCR_TL int scr_wasm_caches_registered;
+
+
+static void scr_wasm_release_cached_values(void) {
+  for (size_t i = 0; i < SCR_WASM_METHOD_DEF_COUNT; i++) {
+    scr_dyn_release(scr_wasm_method_values[i]);
+    scr_wasm_method_values[i] = NULL;
+  }
+}
+
+static bool scr_wasm_caches_release_registered(void) {
+  if (scr_wasm_caches_registered == 0)
+    scr_wasm_caches_registered = scr_atexit(scr_wasm_release_cached_values) == 0 ? 1 : -1;
+  return scr_wasm_caches_registered == 1;
+}
+
+/* Whether `value` is the exact integer `limit` bounds. */
+static bool scr_wasm_exact_index(double value, int limit) {
+  return value >= 0 && value < (double)limit && trunc(value) == value;
+}
+
+/* The definition of the method `name` on class `kind`, or NULL. */
+static const ScrWasmMethodDef *scr_wasm_method_named(int kind, const char *name, size_t len) {
+  for (size_t i = 0; i < SCR_WASM_METHOD_DEF_COUNT; i++) {
+    const ScrWasmMethodDef *def = &scr_wasm_method_defs[i];
+    if (def->kind == kind && strlen(def->name) == len && !memcmp(def->name, name, len)) return def;
+  }
+  return NULL;
+}
+
+/* Runs the member operation `def` names on its class's handle. */
+static ScrDyn *scr_wasm_run_method(const ScrWasmMethodDef *def, ScrWasmObj *o, ScrDyn *const *args, size_t argc) {
+  if (def->kind == SCR_WASM_K_MEMORY) return scr_wasm_memory_member_grow(o, args, argc);
+  if (def->kind == SCR_WASM_K_TABLE) return scr_wasm_table_member(o, def->name, args, argc);
+  return scr_wasm_global_valueof(o);
+}
+
+/* The closure a method value calls through: its capability carries the
+ * definition's index. */
+static ScrClosure *scr_wasm_method_closure(size_t index) {
+  ScrClosure *closure = scr_closure_new(NULL, 1);
+  closure->caps[0] = scr_box_new(SCR_BOX_F64);
+  scr_box_set_f64(closure->caps[0], (double)index);
+  return closure;
+}
+
+/* The call of a method value: the receiver `this` names runs the member
+ * operation, and any other receiver throws Node's TypeError. */
+static ScrDyn *scr_wasm_method_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  const ScrWasmMethodDef *def = &scr_wasm_method_defs[(size_t)scr_box_get_f64(clo->caps[0])];
+  ScrDyn *self = scr_dyn_this_get();
+  ScrWasmObj *o = scr_wasm_unbox(self, def->kind);
+  scr_dyn_release(self);
+  if (!o) {
+    char msg[120];
+    snprintf(msg, sizeof msg, "WebAssembly.%s.%s(): Receiver is not a WebAssembly.%s",
+             scr_wasm_method_class_names[def->kind], def->name, scr_wasm_method_class_names[def->kind]);
+    scr_wasm_type_error(msg);
+    return NULL;
+  }
+  return scr_wasm_run_method(def, o, args, argc);
+}
+
+/* The method value for a class kind and method number (+1), one per thread
+ * and method, as Node's prototypes hold one function object each. It stays
+ * cached only while the thread's cleanup is registered: a value whose
+ * registration failed belongs to its caller. */
+static ScrDyn *scr_wasm_method_value(size_t index) {
+  if (!scr_wasm_method_values[index]) {
+    const ScrWasmMethodDef *def = &scr_wasm_method_defs[index];
+    ScrDyn *value = scr_dyn_new_func(scr_wasm_method_closure(index), scr_wasm_method_call, def->arity, "", def->name);
+    if (!scr_wasm_caches_release_registered()) return value;
+    scr_wasm_method_values[index] = value;
+  }
+  return scr_dyn_retain(scr_wasm_method_values[index]);
+}
+
+ScrDyn *scr_wasm_prototype_method(double kind, double method) {
+  if (!scr_wasm_exact_index(kind, SCR_WASM_K_GLOBAL + 1) ||
+      !scr_wasm_exact_index(method, SCR_WASM_METHOD_DEF_COUNT))
+    return scr_dyn_retain(scr_dyn_undefined());
+  for (size_t i = 0; i < SCR_WASM_METHOD_DEF_COUNT; i++) {
+    const ScrWasmMethodDef *def = &scr_wasm_method_defs[i];
+    if (def->kind == (int)kind && def->method == (int)method) return scr_wasm_method_value(i);
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_wasm_method_member(int kind, const char *name, size_t len) {
+  const ScrWasmMethodDef *def = scr_wasm_method_named(kind, name, len);
+  if (!def) return NULL;
+  return scr_wasm_method_value((size_t)(def - scr_wasm_method_defs));
+}
+
 static ScrDyn *scr_wasm_get(void *h, const char *key, size_t len) {
   ScrWasmObj *o = h;
   switch (o->kind) {
     case SCR_WASM_K_INSTANCE:
       if (len == 7 && !memcmp(key, "exports", 7)) return scr_dyn_retain(o->inst->exports);
       return NULL;
-    case SCR_WASM_K_MEMORY:
+    case SCR_WASM_K_MEMORY: {
       if (len == 6 && !memcmp(key, "buffer", 6)) return scr_wasm_memory_buffer(o->memory);
-      return NULL;
-    case SCR_WASM_K_TABLE:
+      return scr_wasm_method_member(o->kind, key, len);
+    }
+    case SCR_WASM_K_TABLE: {
       if (len == 6 && !memcmp(key, "length", 6)) return scr_dyn_new_num(o->table->size);
-      return NULL;
-    case SCR_WASM_K_GLOBAL:
+      return scr_wasm_method_member(o->kind, key, len);
+    }
+    case SCR_WASM_K_GLOBAL: {
       if (len == 5 && !memcmp(key, "value", 5)) return scr_wasm_global_value(o->global, "get WebAssembly.Global.value): ");
-      return NULL;
+      return scr_wasm_method_member(o->kind, key, len);
+    }
     case SCR_WASM_K_EXCEPTION:
       if (len != 5 || memcmp(key, "stack", 5) != 0) return NULL;
       return scr_dyn_retain(o->exception->has_own_stack ? o->exception->stack_val : scr_dyn_undefined());
@@ -2341,77 +2545,8 @@ static ScrDyn *scr_wasm_invoke(void *h, ScrDyn *self, const char *method, ScrDyn
                                const char *what) {
   (void)self;
   ScrWasmObj *o = h;
-  if (o->kind == SCR_WASM_K_MEMORY && !strcmp(method, "grow")) {
-    uint32_t delta;
-    if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Memory.grow(): Argument 0", &delta)) return NULL;
-    int64_t old = scr_wasm_memory_grow_by(o->memory, delta);
-    if (old < 0) {
-      scr_wasm_range_error("WebAssembly.Memory.grow(): Maximum memory size exceeded");
-      return NULL;
-    }
-    if (o->inst && o->inst->memory == o->memory) o->inst->inst[1] = o->memory->base;
-    /* Growth detached the buffers already handed out; the cache is
-     * cleared so the next `buffer` read builds one over the new size. */
-    scr_dyn_release(o->memory->buffer);
-    o->memory->buffer = NULL;
-    return scr_dyn_new_num((double)old);
-  }
-  if (o->kind == SCR_WASM_K_TABLE) {
-    ScrWasmTable *t = o->table;
-    uint32_t index = 0;
-    uint64_t value = 0;
-    if (!strcmp(method, "get")) {
-      if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.get(): Argument 0", &index)) return NULL;
-      if (index >= t->size) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "WebAssembly.Table.get(): invalid address %u in %s table of size %u", index,
-                 t->elem == 'x' ? "externref" : "funcref", t->size);
-        scr_wasm_range_error(msg);
-        return NULL;
-      }
-      return scr_wasm_to_js(t->elem, (uint64_t)(uintptr_t)t->elems[index]);
-    }
-    if (!strcmp(method, "set")) {
-      if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.set(): Argument 0", &index)) return NULL;
-      if (index >= t->size) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "WebAssembly.Table.set(): invalid address %u in %s table of size %u", index,
-                 t->elem == 'x' ? "externref" : "funcref", t->size);
-        scr_wasm_range_error(msg);
-        return NULL;
-      }
-      if (argc > 1) {
-        if (!scr_wasm_from_js_as(t->elem, args[1], &value,
-                                 "WebAssembly.Table.set(): Argument 1 is invalid for table: " SCR_WASM_FUNCREF_EXPECTED))
-          return NULL;
-      } else {
-        value = scr_wasm_default_value(t->elem);
-      }
-      scr_wasm_table_store(t, index, (void *)(uintptr_t)value);
-      return scr_dyn_retain(scr_dyn_undefined());
-    }
-    if (!strcmp(method, "grow")) {
-      uint32_t delta;
-      if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.grow(): Argument 0", &delta)) return NULL;
-      if (argc > 1) {
-        if (!scr_wasm_from_js_as(t->elem, args[1], &value,
-                                 "WebAssembly.Table.grow(): Argument 1 is invalid: " SCR_WASM_FUNCREF_EXPECTED))
-          return NULL;
-      } else {
-        value = scr_wasm_default_value(t->elem);
-      }
-      int64_t old = scr_wasm_table_grow_by(t, delta, (void *)(uintptr_t)value);
-      if (old < 0) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "WebAssembly.Table.grow(): failed to grow table by %u", delta);
-        scr_wasm_range_error(msg);
-        return NULL;
-      }
-      return scr_dyn_new_num((double)old);
-    }
-  }
-  if (o->kind == SCR_WASM_K_GLOBAL && !strcmp(method, "valueOf"))
-    return scr_wasm_global_value(o->global, "WebAssembly.Global.valueOf(): ");
+  const ScrWasmMethodDef *def = scr_wasm_method_named(o->kind, method, strlen(method));
+  if (def) return scr_wasm_run_method(def, o, args, argc);
   if (o->kind == SCR_WASM_K_EXCEPTION) {
     if (!strcmp(method, "getArg")) return scr_wasm_exception_get_arg(o->exception, args, argc);
     if (!strcmp(method, "is")) return scr_wasm_exception_is(o->exception, args, argc);

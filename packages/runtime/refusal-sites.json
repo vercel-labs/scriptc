@@ -1712,12 +1712,6 @@
  {
   "file": "scr_stream.c",
   "function": "scr_stream_parse_dyn_opts",
-  "message": "the stream option 'signal' is not supported yet (AbortSignal-driven destruction has no lowering)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_stream.c",
-  "function": "scr_stream_parse_dyn_opts",
   "message": "a read/write/final option on a Transform is not supported yet (it would replace the transform composition)",
   "code": "SC2020"
  },

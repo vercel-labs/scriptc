@@ -1140,13 +1140,13 @@ static bool scr_intl_locale_posix(const char *icu) {
   return false;
 }
 
-/** The default locale's formatter id, reported base and extension. */
+/** The default locale's formatter id and reported tag: ICU's default, which
+ * Node reports as ICU spells that locale — a VALENCIA or POSIX variant and a
+ * modifier it had to encode included. */
 static void scr_intl_locale_default(ScrIntlLocale *resolved) {
   snprintf(resolved->formatter, sizeof resolved->formatter, "%s", scr_intl_locale);
-  scr_intl_locale_base(scr_intl_locale, resolved->base, sizeof resolved->base);
-  if (scr_intl_locale_posix(scr_intl_locale))
-    snprintf(resolved->extension, sizeof resolved->extension, "va-posix");
-  else resolved->extension[0] = '\0';
+  snprintf(resolved->base, sizeof resolved->base, "%s", scr_intl_locale);
+  resolved->extension[0] = '\0';
 }
 
 static void scr_intl_resolve_locale(const char *icu, ScrIntlLocale *resolved) {
@@ -1718,7 +1718,17 @@ static bool scr_intl_segmenter_locale(ScrDyn *list, char *icu_out, char *tag_out
     }
     scr_dyn_release(tag);
   }
-  if (!resolved) snprintf(icu_out, size, "%s", scr_intl_locale);
+  if (!resolved) {
+    snprintf(icu_out, size, "%s", scr_intl_locale);
+    UErrorCode tagStatus = U_ZERO_ERROR;
+    int32_t tagLen = uloc_toLanguageTag(icu_out, tag_out, (int32_t)size, false, &tagStatus);
+    if (U_FAILURE(tagStatus) || tagLen <= 0 || tagLen >= (int32_t)size) {
+      scr_intl_refuse("Intl.Segmenter with a resolved locale tag");
+      return false;
+    }
+    tag_out[tagLen] = '\0';
+    return true;
+  }
   return scr_intl_segmenter_tag(icu_out, tag_out, size);
 }
 

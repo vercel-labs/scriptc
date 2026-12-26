@@ -19,6 +19,8 @@ import {
   validateRuntimePackIdentity,
   type RuntimePackArtifact,
   type RuntimePackManifest,
+  type RuntimePackSysrootFile,
+  type RuntimePackSysrootFileId,
   type RuntimeFeatureSet,
   type RuntimePackMode,
 } from "./runtime-pack-core.js";
@@ -47,6 +49,14 @@ export interface RuntimePackSelection {
   /** The ICU headers an Intl selection ships (manifest `headers`), all under
    * `<include root>/unicode/`, verified like the other artifacts. */
   headerFiles: string[];
+  /** The pack's sysroot files, verified like the other artifacts, each named
+   * by the role a bundled Linux link gives it. */
+  sysroot?: {
+    libc: "glibc" | "musl";
+    version: string;
+    interpreter?: string;
+    files: { id: RuntimePackSysrootFileId; path: string }[];
+  };
   systemLibraries: string[];
   dependencyPaths: string[];
   /** Exact installed inputs observed while the selected artifacts were verified. */
@@ -55,6 +65,7 @@ export interface RuntimePackSelection {
   selectedArchiveArtifacts: RuntimePackArtifact[];
   selectedDataArtifacts: RuntimePackArtifact[];
   selectedHeaderArtifacts: RuntimePackArtifact[];
+  selectedSysrootArtifacts: RuntimePackSysrootFile[];
 }
 
 async function verifyArtifact(root: string, artifact: RuntimePackArtifact): Promise<string> {
@@ -121,30 +132,32 @@ export async function stageRuntimePackArtifacts(selection: RuntimePackSelection)
   try {
     const replacements = new Map<string, string>();
     await Promise.all(
-      [...selection.selectedRuntimeArtifacts, ...selection.selectedArchiveArtifacts].map(
-        async (artifact) => {
-          const source = join(selection.root, artifact.path);
-          const destination = join(stageRoot, artifact.path);
-          const bytes = await readFile(source).catch(() => {
-            throw new RuntimePackError(
-              `runtime pack artifact is missing: ${artifact.path}`,
-              "invalid",
-            );
-          });
-          if (
-            bytes.length !== artifact.size ||
-            createHash("sha256").update(bytes).digest("hex") !== artifact.sha256
-          ) {
-            throw new RuntimePackError(
-              `runtime pack artifact hash mismatch: ${artifact.path}`,
-              "invalid",
-            );
-          }
-          await mkdir(dirname(destination), { recursive: true });
-          await writeFile(destination, bytes, { flag: "wx", mode: 0o400 });
-          replacements.set(source, destination);
-        },
-      ),
+      [
+        ...selection.selectedRuntimeArtifacts,
+        ...selection.selectedArchiveArtifacts,
+        ...selection.selectedSysrootArtifacts,
+      ].map(async (artifact) => {
+        const source = join(selection.root, artifact.path);
+        const destination = join(stageRoot, artifact.path);
+        const bytes = await readFile(source).catch(() => {
+          throw new RuntimePackError(
+            `runtime pack artifact is missing: ${artifact.path}`,
+            "invalid",
+          );
+        });
+        if (
+          bytes.length !== artifact.size ||
+          createHash("sha256").update(bytes).digest("hex") !== artifact.sha256
+        ) {
+          throw new RuntimePackError(
+            `runtime pack artifact hash mismatch: ${artifact.path}`,
+            "invalid",
+          );
+        }
+        await mkdir(dirname(destination), { recursive: true });
+        await writeFile(destination, bytes, { flag: "wx", mode: 0o400 });
+        replacements.set(source, destination);
+      }),
     );
     if (
       !(await nativeArtifactDependenciesStillMatch(selection.sourceDependencies).catch(() => false))
@@ -220,6 +233,7 @@ export async function loadRuntimePack(options: {
   const selectedVariants = selected.runtime;
   const selectedArchives = selected.archives;
   const selectedData = selected.data;
+  const selectedSysroot = selected.sysroot?.files ?? [];
   // The C-source path compiles scr_intl.c against these headers and links
   // the pack's ICU archive (index.ts runtimePackIcuInputs).
   const selectedHeaders = features.intl === true ? (manifest.headers ?? []) : [];
@@ -228,6 +242,7 @@ export async function loadRuntimePack(options: {
     ...selectedArchives,
     ...selectedData,
     ...selectedHeaders,
+    ...selectedSysroot,
   ].map((artifact) => join(root, artifact.path));
   let artifactDependencies: NativeArtifactDependency[];
   try {
@@ -235,12 +250,27 @@ export async function loadRuntimePack(options: {
   } catch {
     throw new RuntimePackError("runtime pack artifact set changed during selection", "invalid");
   }
-  const [runtimeObjects, archives, dataFiles, headerFiles] = await Promise.all([
+  const [runtimeObjects, archives, dataFiles, headerFiles, sysrootFiles] = await Promise.all([
     Promise.all(selectedVariants.map((artifact) => verifyArtifact(root, artifact))),
     Promise.all(selectedArchives.map((artifact) => verifyArtifact(root, artifact))),
     Promise.all(selectedData.map((artifact) => verifyArtifact(root, artifact))),
     Promise.all(selectedHeaders.map((artifact) => verifyArtifact(root, artifact))),
+    Promise.all(selectedSysroot.map((artifact) => verifyArtifact(root, artifact))),
   ]);
+  const sysroot =
+    selected.sysroot === undefined
+      ? undefined
+      : {
+          libc: selected.sysroot.libc,
+          version: selected.sysroot.version,
+          ...(selected.sysroot.interpreter === undefined
+            ? {}
+            : { interpreter: selected.sysroot.interpreter }),
+          files: selected.sysroot.files.map((file, index) => ({
+            id: file.id,
+            path: sysrootFiles[index]!,
+          })),
+        };
   await Promise.all(manifest.licenses.map((license) => readFile(join(root, license.path)))).catch(
     () => {
       throw new RuntimePackError("runtime pack license payload is incomplete", "invalid");
@@ -263,6 +293,7 @@ export async function loadRuntimePack(options: {
     archives,
     dataFiles,
     headerFiles,
+    ...(sysroot === undefined ? {} : { sysroot }),
     systemLibraries: selected.systemLibraries,
     dependencyPaths: [
       packagePath,
@@ -271,11 +302,13 @@ export async function loadRuntimePack(options: {
       ...archives,
       ...dataFiles,
       ...headerFiles,
+      ...sysrootFiles,
     ],
     sourceDependencies,
     selectedRuntimeArtifacts: selectedVariants,
     selectedArchiveArtifacts: selectedArchives,
     selectedDataArtifacts: selectedData,
     selectedHeaderArtifacts: selectedHeaders,
+    selectedSysrootArtifacts: selectedSysroot,
   };
 }

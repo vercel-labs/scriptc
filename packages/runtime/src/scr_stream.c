@@ -3967,8 +3967,11 @@ typedef struct {
    * (owned), or NULL */
   ScrStr *default_enc, *default_canonical;
   /* BORROWED callable fields (owned by the options record). */
-  ScrDyn *read, *write, *final_fn, *destroy, *transform, *flush, *construct, *writev;
+  ScrDyn *read, *write, *final_fn, *destroy, *transform, *flush, *writev;
   ScrDyn *signal;
+  /* OWNED: construct runs after the signal may destroy the stream and run
+   * the program's hooks, so it is held before any of that can delete it. */
+  ScrDyn *construct;
   /* OWNED: the options record when it arrived boxed as a typed reference. */
   ScrDyn *materialized;
 } ScrStreamDynOpts;
@@ -4036,6 +4039,10 @@ static ScrStr *scr_stream_dynopt_encoding(const ScrStr *raw) {
 static bool scr_stream_parse_dyn_opts(const ScrDyn *opts, char base, ScrStreamDynOpts *out);
 
 static void scr_stream_dynopt_release(ScrStreamDynOpts *o) {
+  if (o->construct != NULL) {
+    scr_dyn_release(o->construct);
+    o->construct = NULL;
+  }
   if (o->materialized != NULL) {
     scr_dyn_release(o->materialized);
     o->materialized = NULL;
@@ -4085,6 +4092,7 @@ static bool scr_stream_parse_dyn_opts(const ScrDyn *opts, char base, ScrStreamDy
       base != 'r' && scr_stream_dynopt_false(scr_dyn_obj_get((ScrDyn *)opts, "decodeStrings", 13));
   out->signal = scr_dyn_obj_get((ScrDyn *)opts, "signal", 6);
   out->construct = scr_stream_dynopt_fn(opts, "construct", 9);
+  if (out->construct != NULL) scr_dyn_retain(out->construct);
   /* a Transform's batches reach writev, not the transform, as in Node */
   if (base != 'r') out->writev = scr_stream_dynopt_fn(opts, "writev", 6);
   {
@@ -4222,7 +4230,8 @@ static bool scr_stream_dynopt_apply_signal(ScrStream *s, const ScrStreamDynOpts 
 
 /* Node's constructor order: the options' state, the encoding, the signal,
  * and construct last, so an already-aborted signal destroys the stream
- * before the hook is ever scheduled. */
+ * before the hook is ever scheduled. The hook is retained from the parse,
+ * so the destroy the signal runs cannot release the callback it holds. */
 static bool scr_stream_dynopt_apply(ScrStream *s, ScrStreamDynOpts *o) {
   scr_stream_dynopt_apply_object(s, o);
   scr_stream_dynopt_apply_enc(s, o);

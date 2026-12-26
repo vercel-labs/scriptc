@@ -92,6 +92,32 @@ const preConstruct = (label, make, opts) =>
       resolve();
     }, 20);
   });
+const dropHook = (label, make, opts) =>
+  new Promise((resolve) => {
+    const ac = new AbortController();
+    ac.abort("stop");
+    const events = [];
+    const options = {
+      ...opts,
+      signal: ac.signal,
+      construct(cb) {
+        events.push("construct");
+        cb();
+      },
+      destroy(err, cb) {
+        events.push(`destroy:${err.name}`);
+        delete options.construct;
+        cb(err);
+      },
+    };
+    const stream = make(options);
+    stream.on("error", (e) => events.push(`error:${e.name}`));
+    stream.on("close", () => events.push("close"));
+    setTimeout(() => {
+      console.log(label, events.join(","));
+      resolve();
+    }, 20);
+  });
 function buildValueReadable(opts) {
   const C = Readable;
   return new C(opts);
@@ -167,6 +193,9 @@ try {
 await preConstruct("pre construct readable", makeReadable, readOpts);
 await preConstruct("pre construct duplex", makeDuplex, duplexOpts);
 await preConstruct("pre construct sub", makeSub, readOpts);
+await dropHook("hook dropped readable", makeReadable, readOpts);
+await dropHook("hook dropped duplex", makeDuplex, duplexOpts);
+await dropHook("hook dropped sub", makeSub, readOpts);
 const pairAbort = new AbortController();
 const pair = duplexPair({ signal: pairAbort.signal });
 const pairEvents = [];

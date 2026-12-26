@@ -35351,6 +35351,7 @@
           "tests/corpus/os-error-codes.cjs",
           "tests/corpus/package-exports-directory-import/main.mjs",
           "tests/corpus/package-exports-error-codes/main.ts",
+          "tests/corpus/process-env-define-property.ts",
           "tests/corpus/process-error-codes.cjs",
           "tests/corpus/process-ipc-surface/main.ts",
           "tests/corpus/sqlite-authorizer.ts",
@@ -39819,7 +39820,7 @@
         "status": "partial",
         "evidence": "compiler-feature:errors.ERR_INVALID_OBJECT_DEFINE_PROPERTY",
         "tests": [
-          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
+          "tests/corpus/process-env-define-property.ts"
         ]
       },
       "anchorSource": "exact"

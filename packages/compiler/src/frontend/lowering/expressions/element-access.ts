@@ -42,7 +42,7 @@ import {
 } from "../../../ir/ir.js";
 import { importMetaField, importMetaValue, isImportMeta } from "../import-meta.js";
 import { boxedHandleReceiver, lowerHandlePropertyWrite } from "../handle-properties.js";
-import { heldEnvValueType } from "../builtins/environment.js";
+import { afterEnvValue, heldEnvValueType, withEnvValue } from "../builtins/environment.js";
 import {
   hasOptionalChainGuard,
   isOptionalChainTail,
@@ -805,7 +805,7 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         type: live,
         loc: locOf(expr),
       };
-      return lowerer.maybeNarrow(get, expr);
+      return lowerer.maybeNarrow(afterEnvValue(lowerer, expr.expression, get), expr);
     }
   }
   // A constant-key member read of a Node global object in a JavaScript
@@ -3619,26 +3619,26 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
       refuseDefinedEnvWrite(lowerer, key, target);
       if (envKeyIsString(lowerer, expr.right)) {
         const value = lowerer.lowerExpr(expr.right);
-        return {
+        return withEnvValue(lowerer, target.expression, {
           kind: "exprStmt",
           expr: { kind: "libCall", fn: "process.envSet", args: [key, value], type: VOID, loc },
           loc,
-        };
+        });
       }
       const value = lowerer.lowerExprExpecting(expr.right, DYN);
-      return {
+      return withEnvValue(lowerer, target.expression, {
         kind: "exprStmt",
         expr: { kind: "libCall", fn: "process.envSetDyn", args: [key, value], type: VOID, loc },
         loc,
-      };
+      });
     }
     const key = lowerer.lowerExprExpecting(target.argumentExpression, DYN);
     const value = lowerer.lowerExprExpecting(expr.right, DYN);
-    return {
+    return withEnvValue(lowerer, target.expression, {
       kind: "exprStmt",
       expr: { kind: "libCall", fn: "process.envSetKeyDyn", args: [key, value], type: VOID, loc },
       loc,
-    };
+    });
   }
   // Symbol-keyed property WRITES (`this[kLimit] = v`): the read path's
   // twin — a statically-resolvable unique-symbol key declared on the

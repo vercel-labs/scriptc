@@ -7,6 +7,7 @@ import { hasRuntimeStatics } from "../class-runtime-statics.js";
 import { lowerInGlobalObject } from "../expressions/relational.js";
 import { boxedHandleDeleteReceiver } from "../handle-properties.js";
 import { noteUntypedIntegrity } from "../frozen-records.js";
+import { lowerProcessEnvDefineProperty } from "./process.js";
 import {
   BOOL,
   CAUGHT,
@@ -1166,6 +1167,10 @@ export function lowerReflectCall(
   }
   if (call.questionDotToken) return null;
   const reflectMember = lowerer.stdlibGlobalMember(access, "Reflect");
+  if (reflectMember === "defineProperty" && !call.arguments.nodes.some(ts.isSpreadElement)) {
+    const envDefine = lowerProcessEnvDefineProperty(lowerer, call, true);
+    if (envDefine !== null) return envDefine;
+  }
   // Reflect.construct, Reflect.defineProperty and Reflect.setPrototypeOf as
   // direct calls: the same closure the member answers as a value, so the
   // arity rules, target checks and false-for-a-rejected-operation answer

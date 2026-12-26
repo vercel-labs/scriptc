@@ -286,6 +286,7 @@ import {
 import {
   lowerProcStreamMethodCall,
   lowerProcessBuiltinModuleNamespace,
+  lowerProcessEnvDefineProperty,
 } from "./builtins/process.js";
 import { recordMayKeepSource, recordSourceTest, throughRecordSource } from "./record-sources.js";
 import {
@@ -12511,7 +12512,11 @@ function lowerObjectStaticCall(
     // value: a typed Date never observes a dynamic definition there, so the
     // write keeps the fence it reached before the value existed. The
     // descriptor READ below is not a write and stays open.
-    if (member === "defineProperty") fenceDatePrototypeWriteCall(lowerer, targetNode);
+    if (member === "defineProperty") {
+      const envDefine = lowerProcessEnvDefineProperty(lowerer, call);
+      if (envDefine !== null) return envDefine;
+      fenceDatePrototypeWriteCall(lowerer, targetNode);
+    }
     let target = lowerDefineReceiver(lowerer, targetNode);
     if (target && member === "defineProperty") {
       // A defined stream hook is the stream machinery's own property, read

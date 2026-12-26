@@ -277,6 +277,45 @@ export function isProcessEnv(lowerer: Lowerer, node: ts.Expression): boolean {
   );
 }
 
+/** Whether `node` is the `Object.defineProperty(process.env, …)` call whose
+ * result IS the environment object: Node answers the target, so a member
+ * operation through it aliases the live table exactly as `process.env` does.
+ * The call runs its own expression, which those operations evaluate first
+ * (withEnvValue). */
+function envDefineResult(lowerer: Lowerer, node: ts.Expression): boolean {
+  if (!ts.isCallExpression(node) || node.arguments.nodes.length !== 3) return false;
+  const callee = withoutParenthesesTypeWrappers(node.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  if (lowerer.stdlibGlobalMember(callee, "Object") !== "defineProperty") return false;
+  const target = node.arguments.nodes[0];
+  return target !== undefined && isAmbientProcessEnv(lowerer, target);
+}
+
+/** The statement that runs an environment value's own expression where a
+ * member operation would otherwise use only a snapshot of it: the
+ * Object.defineProperty(process.env, …) call defines the property and answers
+ * the live environment, so a read, write or delete through it runs it first. */
+export function withEnvValue(lowerer: Lowerer, node: ts.Expression, operation: IrStmt): IrStmt {
+  return envDefineResult(lowerer, withoutParenthesesTypeWrappers(node))
+    ? { kind: "block", body: [lowerer.lowerExprStatement(node), operation], loc: operation.loc }
+    : operation;
+}
+
+/** The same evaluation, for an expression that reads the environment. */
+export function afterEnvValue(lowerer: Lowerer, node: ts.Expression, read: IrExpr): IrExpr {
+  const effects = envValueEffects(lowerer, node);
+  return effects.length === 0
+    ? read
+    : { kind: "seqExpr", stmts: effects, result: read, type: read.type, loc: read.loc };
+}
+
+/** The same evaluation, for an operation the caller builds from statements. */
+export function envValueEffects(lowerer: Lowerer, node: ts.Expression): IrStmt[] {
+  return envDefineResult(lowerer, withoutParenthesesTypeWrappers(node))
+    ? [lowerer.lowerExprStatement(node)]
+    : [];
+}
+
 /** Whether `node` is a value HELD from `process.env` through a chain of
  * bindings: `const env = process.env`, `const alias = env`, or the
  * destructured `const { env } = process`. Node's held value IS the
@@ -311,6 +350,7 @@ export function holdsEnvSnapshot(
   // At depth 0 this IS the ambient object, not a value held from it; as a
   // binding's initializer (depth >= 1) it is the hold's source.
   if (isProcessEnv(lowerer, inner)) return depth > 0;
+  if (envDefineResult(lowerer, inner)) return true;
   if (!ts.isIdentifier(inner) || depth >= 4) return false;
   // `import { env } from "node:process"` (or its CommonJS destructuring
   // twin) binds the same environment object Node exports, so it is a hold
@@ -404,10 +444,23 @@ export function lowerEnvironmentIdentity(
     op !== ts.SyntaxKind.EqualsEqualsToken
   )
     return null;
-  const left = denotesEnvironment(lowerer, expr.left);
-  const right = denotesEnvironment(lowerer, expr.right);
+  const call = (operand: ts.Expression): boolean =>
+    envDefineResult(lowerer, withoutParenthesesTypeWrappers(operand));
+  const leftCall = call(expr.left);
+  const rightCall = call(expr.right);
+  const left = leftCall || denotesEnvironment(lowerer, expr.left);
+  const right = rightCall || denotesEnvironment(lowerer, expr.right);
   if (!left && !right) return null;
-  if (left && right) return { kind: "boolLit", value: !negated, type: BOOL, loc };
+  if (left && right) {
+    const stmts = [
+      ...(leftCall ? [lowerer.lowerExprStatement(expr.left)] : []),
+      ...(rightCall ? [lowerer.lowerExprStatement(expr.right)] : []),
+    ];
+    const folded: IrExpr = { kind: "boolLit", value: !negated, type: BOOL, loc };
+    return stmts.length === 0
+      ? folded
+      : { kind: "seqExpr", stmts, result: folded, type: BOOL, loc };
+  }
   if (isPrimitiveOperand(lowerer.typeOf(left ? expr.right : expr.left))) return null;
   lowerer.pushDiag(heldEnvIdentityDiag(loc));
   throw new PoisonError();

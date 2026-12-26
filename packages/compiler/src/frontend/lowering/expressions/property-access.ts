@@ -324,7 +324,7 @@ import { isZlibStreamMember, lowerZlibStreamBytesWritten } from "../builtins/com
 import { isWebCryptoReceiver } from "../builtins/crypto.js";
 import { isFsStreamMember, lowerFsStreamProperty } from "../builtins/fs-streams.js";
 import { keyedFieldRead } from "./keyed-field-targets.js";
-import { heldEnvValueType } from "../builtins/environment.js";
+import { afterEnvValue, heldEnvValueType } from "../builtins/environment.js";
 import { promisePrototypeValue } from "../thenables.js";
 import { lowerChildPropertyRead, lowerHandlePropertyRead } from "../handle-properties.js";
 import { builtinConstructorNames } from "../held-constructors.js";
@@ -7592,13 +7592,13 @@ export function fieldGetExpr(
     if (ts.isPropertyAccessExpression(blame)) {
       const live = heldEnvValueType(lowerer, blame.expression);
       if (live !== null) {
-        return {
+        return afterEnvValue(lowerer, blame.expression, {
           kind: "libCall",
           fn: "process.envGet",
           args: [{ kind: "strLit", value: target.field, type: STRING, loc }],
           type: live,
           loc,
-        };
+        });
       }
     }
     let obj = target.obj;

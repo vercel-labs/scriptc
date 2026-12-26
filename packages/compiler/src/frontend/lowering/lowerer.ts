@@ -7253,6 +7253,7 @@ export class Lowerer {
       setTable("islandResultLambdas", this.islandResultLambdas),
       setTable("notedVariadicStores", this.notedVariadicStores),
       setTable("notedLongerCalls", this.notedLongerCalls),
+      setTable("nonExactOverrideDemands", this.nonExactOverrideDemands),
       mapTable("iterDrainHelpers", this.iterDrainHelpers),
       mapTable("mapHofHelpers", this.mapHofHelpers),
       mapTable("setHofHelpers", this.setHofHelpers),
@@ -19705,6 +19706,31 @@ export class Lowerer {
     }
   }
 
+  /** The override methods a non-exact hierarchy's call sites can reach, as
+   * `<hierarchy root>\0<method>` entries. A class that joins the hierarchy
+   * later — a function-local class collects when its factory body lowers,
+   * possibly after the call site — still emits its overrides
+   * (noteClassJoinedHierarchy). */
+  readonly nonExactOverrideDemands = new Set<string>();
+
+  /** A class joined its base's hierarchy (collectClassShapeInner). A
+   * non-exact hierarchy's call site can dispatch to any class of the
+   * hierarchy, including a function-local class that collects after the site
+   * lowered, so its overrides must become reachable here. */
+  noteClassJoinedHierarchy(info: ClassInfo): void {
+    if (this.onEdge === null || this.nonExactOverrideDemands.size === 0) return;
+    let root = info;
+    while (root.base !== null) root = root.base;
+    for (const demand of this.nonExactOverrideDemands) {
+      const split = demand.indexOf("\0");
+      if (split < 0 || demand.slice(0, split) !== root.def.name) continue;
+      const method = demand.slice(split + 1);
+      const found = info.methods.get(method);
+      if (found !== undefined && found.abstract !== true)
+        this.noteEdge(`%${info.def.name}.${method}`);
+    }
+  }
+
   /** Discovery hook for virtual dispatch: a virtualCall on `info`'s static
    * class reaches the nearest declaration at/above it plus every override
    * on a STRICT descendant (receivers of sibling branches can't flow into
@@ -19742,6 +19768,29 @@ export class Lowerer {
       }
     };
     below(info);
+    // A non-exact class may hold any class of its hierarchy: an
+    // implementation beside the static class is reachable from this call too
+    // (overrideBelow, constructor-returns.ts).
+    if (info.def.nonExact === true) {
+      let root = info;
+      while (root.base !== null) root = root.base;
+      // A factory's local class may not have collected yet: demand the
+      // override so it becomes reachable when the class joins.
+      this.nonExactOverrideDemands.add(`${root.def.name}\0${method}`);
+      const ancestry = new Set<ClassInfo>();
+      for (let c: ClassInfo | null = info; c !== null; c = c.base) ancestry.add(c);
+      const beside = (c: ClassInfo): void => {
+        if (
+          !ancestry.has(c) &&
+          c.def.runtime !== true &&
+          this.classCanBeConstructed(c) &&
+          c.methods.has(method)
+        )
+          this.noteEdge(`%${c.def.name}.${method}`);
+        for (const s of c.subclasses) beside(s);
+      };
+      beside(root);
+    }
   }
 
   moduleArtifacts(functions: IrFunction[]): {

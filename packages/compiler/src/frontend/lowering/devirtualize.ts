@@ -129,6 +129,11 @@ class ConstructedClasses {
     const info = lowerer.classes.get(e.className);
     const nearest = info && lowerer.findMethodOn(info, e.method);
     if (!info || !nearest) return e;
+    // A non-exact class holds any class in its hierarchy (a constructor
+    // there answers an object it did not allocate, constructor-returns.ts):
+    // the implementations this call can reach are not the ones below its
+    // static class alone, so the vtable stays.
+    if (info.def.nonExact === true) return e;
     if (
       nearest.sig.abstract !== true &&
       !this.descendants(info).some(

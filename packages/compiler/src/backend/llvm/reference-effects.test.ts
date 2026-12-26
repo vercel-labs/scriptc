@@ -235,3 +235,37 @@ test("virtual calls preserve references only when every reachable override does"
   // Without class facts a virtual call stays a barrier.
   expect(effects([fn("%A.run")]).preserves(virtual)).toBe(false);
 });
+
+// A constructor that answers another class's instance makes the hierarchy
+// non-exact: a call through one class's type can run a sibling's override.
+// The summaries must include that sibling, or a field the sibling clears is
+// borrowed across the call and freed under the reader.
+test("a non-exact hierarchy's siblings are its virtual call's targets", () => {
+  const cls = (name: string, methods: string[], base?: string, extra?: Partial<IrClassDef>) =>
+    ({ name, base, fields: [], methods, loc, ...extra }) as IrClassDef;
+  const classes = [
+    cls("Entry", ["run"], undefined, { nonExact: true }),
+    cls("Wrapper", [], "Entry", { nonExact: true }),
+    cls("Clearing", ["run"], "Entry", { nonExact: true }),
+  ];
+  const targets = new VirtualTargets(classes);
+  // The wrapper may hold a sibling's instance, though it has no subclass.
+  expect(targets.targets("Wrapper", "run")).toEqual(["%Entry.run", "%Clearing.run"]);
+  expect(targets.targets("Entry", "run")).toEqual(["%Entry.run", "%Clearing.run"]);
+  const virtual: IrExpr = {
+    kind: "virtualCall",
+    className: "Wrapper",
+    method: "run",
+    args: [],
+    type: F64,
+    loc,
+  };
+  const functions = [fn("%Entry.run"), fn("%Clearing.run"), fn("caller", [virtual])];
+  functions[1]!.body.push({ kind: "assign", localId: "owner", value: text, loc });
+  const summary = new ReferenceEffects(
+    new Map(functions.map((f) => [f.name, f])),
+    () => false,
+    classes,
+  );
+  expect(summary.preserves(virtual)).toBe(false);
+});

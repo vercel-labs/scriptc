@@ -1667,6 +1667,12 @@ ScrDyn *scr_dyn_iterator_result(ScrDyn *value);
 bool scr_dyn_iterator_can_step(const ScrDyn *iterator, const ScrDyn *next);
 ScrDyn *scr_dyn_iterator_step(const ScrDyn *iterator);
 bool scr_dyn_iterator_step_done(const ScrDyn *iterator);
+/* One IteratorStepValue over an iterator and the next method it was opened
+ * with: +1 value with *done false, or *done true (the answer is then
+ * undefined). NULL with the exception pending. A consumer that resolves each
+ * value before reading the next (Promise.all over an iterable) steps here,
+ * the iteration the eager drain in scr_ih_step also runs. */
+ScrDyn *scr_dyn_iterator_next_value(ScrDyn *iterator, ScrDyn *next, bool *done);
 /* A native Map or Set iterator stepped by the compiler's typed walk: the
  * next live entry index of its collection, or -1 once the collection is
  * exhausted (the iterator then ends its iteration). */

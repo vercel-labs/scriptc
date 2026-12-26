@@ -792,6 +792,9 @@ typedef struct ScrCombine {
 void scr_promise_combine_begin(ScrCombine *c, int mode, size_t n, ScrArr *values,
                                ScrAllStore store, ScrAnyFail fail);
 void scr_promise_combine_add(ScrCombine *c, ScrPromise *in); /* borrowed */
+void scr_promise_combine_add_growing(ScrCombine *c, ScrPromise *in); /* borrowed;
+                                  * an iterable's live entries, so the
+                                  * countdown and the values array grow */
 void scr_promise_combine_flush(ScrCombine *c);
 ScrPromise *scr_promise_combine_end(ScrCombine *c); /* +1 */
 ScrPromise *scr_promise_all_settled(ScrArr *ps, ScrArr *values, ScrAllStore store);

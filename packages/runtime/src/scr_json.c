@@ -16016,6 +16016,10 @@ static ScrDyn *scr_ih_step(ScrDyn *iterator, ScrDyn *next, bool *done) {
   return value;
 }
 
+ScrDyn *scr_dyn_iterator_next_value(ScrDyn *iterator, ScrDyn *next, bool *done) {
+  return scr_ih_step(iterator, next, done);
+}
+
 /* GetIteratorDirect: the receiver must be an object; its next method is
  * read once. +1 next, or NULL with the TypeError pending. */
 static ScrDyn *scr_ih_direct(const ScrDyn *self, const char *method) {

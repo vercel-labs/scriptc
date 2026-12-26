@@ -609,6 +609,13 @@ export function variantsFor(source) {
     // column is declared here so a program that passes no callback links the
     // default object, and one with both features links a build carrying both
     // defines.
+  }
+  // The callbacks column belongs to the invoke unit as well: the callbacks
+  // build of scr_inspect.c calls scr_dyn_call, so the flavor a program with
+  // inspectRuntimeOptions selects has to carry an object for the unit it
+  // calls — otherwise the link has a reference and no definition (the
+  // undefined symbol Windows reported for a util-only styling link).
+  if (source === "scr_inspect.c" || source === "scr_dyn_invoke.c") {
     withBuildColumn(variants, "callbacks", "inspectRuntimeOptions", "SCR_INSPECT_CALLBACKS");
   }
   if (source === "scr_inspect.c" || source === "scr_assert.c" || source === "scr_dyn_invoke.c") {

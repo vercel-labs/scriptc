@@ -167,7 +167,16 @@ runs:
             fi
           done
         fi
+        # Nothing above found a tree — a restore that passed its own check but
+        # left no binary, or a setup-zig that reported success without a path.
+        # Install the pin here rather than failing the lane on bookkeeping.
         if [ -z "$zig" ]; then
+          echo "::warning::no Zig 0.16.0 installation to select; installing the pinned archive"
+          if sh scripts/install-zig.sh 0.16.0 "$RUNNER_TOOL_CACHE/zig/0.16.0"; then
+            zig="$RUNNER_TOOL_CACHE/zig/0.16.0/${{ steps.target.outputs.target }}"
+          fi
+        fi
+        if [ -z "$zig" ] || ! [ -x "$zig/zig" ]; then
           echo "::error::no Zig 0.16.0 installation to select"
           exit 1
         fi

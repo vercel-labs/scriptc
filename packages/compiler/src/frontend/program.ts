@@ -5455,7 +5455,9 @@ function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
  * with a "use strict" directive, a module, or a script that starts with
  * "use strict". CommonJS JavaScript is sloppy otherwise; the sloppy-only
  * semantics (implicit globals, `with`, direct eval, Annex B) need a Node
- * island. */
+ * island. The module half reads the checker's external-module bit, which
+ * moduleDetection forces on, so a `.cts` and a TS script read as modules here;
+ * a strictness flag the RUNTIME acts on asks isStrictRuntimeCode instead. */
 export function isStrictCode(node: ts.Node): boolean {
   for (let parent: ts.Node | undefined = node.parent; parent; parent = parent.parent) {
     if (ts.isClassDeclaration(parent) || ts.isClassExpression(parent)) return true;
@@ -5471,6 +5473,33 @@ export function isStrictCode(node: ts.Node): boolean {
         hasUseStrictDirective(parent.statements.nodes) ||
         (!isCjsJsFile7(parent) && (isNodeEsmFile7(parent) || ts.isExternalModule(parent)))
       );
+    }
+  }
+  return false;
+}
+
+/** Whether `node` runs in strict mode code as NODE runs the file: a class body
+ * or a "use strict" prologue makes its own code strict, and otherwise the file
+ * decides by `isNodeEsmFile7` — the same classification the early-error pass
+ * applies. isStrictCode cannot answer this, because the checker's
+ * external-module bit is forced on: moduleDetection gives every file module
+ * scope, so a `.cts` and a `.ts` script with no ESM syntax both read as modules
+ * there while Node runs them as sloppy CommonJS and answers `false` for a
+ * `delete` of a non-configurable own property rather than throwing. A lowering
+ * that hands the runtime a strictness flag the runtime acts on asks this one,
+ * so a sloppy source never compiles to the strict behavior. */
+export function isStrictRuntimeCode(node: ts.Node): boolean {
+  for (let parent: ts.Node | undefined = node.parent; parent; parent = parent.parent) {
+    if (ts.isClassDeclaration(parent) || ts.isClassExpression(parent)) return true;
+    if (
+      ts.isFunctionLike(parent) &&
+      parent.body &&
+      ts.isBlock(parent.body) &&
+      hasUseStrictDirective(parent.body.statements.nodes)
+    )
+      return true;
+    if (ts.isSourceFile(parent)) {
+      return hasUseStrictDirective(parent.statements.nodes) || isNodeEsmFile7(parent);
     }
   }
   return false;

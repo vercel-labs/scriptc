@@ -36,8 +36,9 @@ import {
   lowerRecordDeleteExpr,
 } from "./expressions/erased-delete.js";
 import { lowerEnvironmentKey } from "./expressions/element-access.js";
+import { hasOptionalChainGuard } from "./expressions/optional-chains.js";
 import { isSafeToDiscard } from "./expressions/evaluation-safety.js";
-import { isStrictCode } from "./strict-mode.js";
+import { isStrictCode, isStrictRuntimeCode } from "./strict-mode.js";
 import { callableBox, callableDeleteKey } from "./callable-properties.js";
 
 /** IR types whose JS value is a primitive: no own or inherited properties,
@@ -312,6 +313,51 @@ export function lowerDeleteExpression(lowerer: Lowerer, expr: ts.DeleteExpressio
           loc,
         };
       }
+    }
+    // `const ok = delete dyn.k` on an untyped (strict) receiver. The statement
+    // form already lowers the same operands to the runtime's delete entry,
+    // which throws exactly where Node throws; strict code also answers `true`
+    // for every delete that completes, so the answer needs nothing from the
+    // runtime here. Sloppy code answers `false` for a non-configurable own
+    // property instead of throwing, and the void entry reports no answer, so
+    // sloppy sources keep the fence below. Strictness here is the one NODE
+    // applies (isStrictRuntimeCode), not the checker's: a `.cts` and a `.ts`
+    // script without ESM syntax are external modules to the checker
+    // (moduleDetection) while Node runs them as sloppy CommonJS, and lowering
+    // those as strict throws where Node answers `false`. An optional chain
+    // answers `true` for a nullish receiver without evaluating the key, which
+    // the runtime's delete entry cannot express, so a `?.` anywhere in the
+    // target keeps the fence, not just one on the receiver: `delete
+    // recv?.child[key()]` must not run `key()` when `recv` is nullish, and must
+    // throw ToObject's TypeError when `recv` is present and its child is
+    // undefined.
+    if (
+      obj.type.kind === "dyn" &&
+      !hasOptionalChainGuard(target, lowerer) &&
+      isStrictRuntimeCode(expr)
+    ) {
+      const loc = locOf(expr);
+      const strict = { kind: "boolLit", value: true, type: BOOL, loc } as const;
+      const deleteCall = (fn: "dyn.keyDelete" | "dyn.keyDeleteComputed", key: IrExpr): IrExpr => ({
+        kind: "libCall",
+        fn,
+        args: [obj, key, strict],
+        type: VOID,
+        loc,
+      });
+      const call = ts.isElementAccessExpression(target)
+        ? deleteCall(
+            "dyn.keyDeleteComputed",
+            lowerer.lowerExprExpecting(target.argumentExpression, DYN),
+          )
+        : deleteCall("dyn.keyDelete", lowerDeleteKey(lowerer, target));
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: call, loc }],
+        result: { kind: "boolLit", value: true, type: BOOL, loc },
+        type: BOOL,
+        loc,
+      };
     }
   }
   lowerer.unsupported("SC1090", expr, "delete expressions");

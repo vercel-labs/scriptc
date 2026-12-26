@@ -1,7 +1,8 @@
 /* Diagnostics quality is a tested artifact: every tests/diagnostics/*.ts
- * program (and JS entries — CommonJS fence diagnostics live on .js files)
- * must FAIL to compile, and the full rendered output (codes, spans, code
- * frames, hints) is snapshotted.
+ * program (and JS entries — CommonJS fence diagnostics live on .js files, and
+ * a TypeScript source Node runs as CommonJS on a .cts one) must FAIL to
+ * compile, and the full rendered output (codes, spans, code frames, hints) is
+ * snapshotted.
  */
 import { globSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ beforeEach((context) => skipUnownedCanaryTest(context, testCosts));
 
 const repoRoot = join(import.meta.dirname, "../..");
 const diagDir = join(repoRoot, "tests/diagnostics");
-const files = ["ts", "js", "mjs", "cjs"]
+const files = ["ts", "cts", "js", "mjs", "cjs"]
   .flatMap((ext) => [
     ...globSync(join(diagDir, `*.${ext}`)),
     ...globSync(join(diagDir, `*/main.${ext}`)),

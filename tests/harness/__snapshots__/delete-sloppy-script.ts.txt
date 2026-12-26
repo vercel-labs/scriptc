@@ -1,0 +1,6 @@
+delete-sloppy-script.ts:6:10 - error SC1090: delete expressions are not supported yet
+
+  5 | function drop(recv: any): boolean {
+  6 |   return delete recv.locked;
+    |          ^~~~~~~~~~~~~~~~~~
+  7 | }

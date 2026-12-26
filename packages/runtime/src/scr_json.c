@@ -5088,7 +5088,6 @@ bool scr_dyn_perf_handle_is(const ScrDyn *value, double which) {
 static bool scr_dyn_error_view_on_error_prototype(const ScrDyn *object);
 static bool scr_errdyn_view_prototype_unchanged(const ScrDyn *object);
 static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d);
-static bool scr_typed_ref_plain_array(const ScrDyn *d);
 static const ScrDynTypedRecordOps *scr_typed_ref_record_ops(const ScrDyn *d);
 /* The record ops table itself, whether or not the capsule has a cached
  * view or deleted fields: the tombstone helpers read the layout from it. */
@@ -5368,7 +5367,7 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
       }
       return array_override;
     }
-    if (scr_typed_ref_plain_array(object)) return scr_dyn_array_prototype_base();
+    if (scr_dyn_typed_ref_plain_array(object)) return scr_dyn_array_prototype_base();
     }
     /* Any other capsule reflects through the view it shows, whose own
      * prototype is the class's or the value's. */
@@ -10052,6 +10051,13 @@ static bool scr_typed_ref_is_length(const ScrStr *key) {
   return key->len == 6 && memcmp(key->data, "length", 6) == 0;
 }
 
+size_t scr_dyn_typed_ref_length(const ScrDyn *d) {
+  if (d == NULL || d->kind != SCR_DYN_TYPED_REF) return SIZE_MAX;
+  if (scr_dyn_typed_ref_array_ops(d) == NULL) return SIZE_MAX;
+  const ScrArr *arr = d->v.typed_ref.ptr;
+  return arr->len;
+}
+
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index) {
   ScrArr *arr = d->v.typed_ref.ptr;
   if (index >= arr->len) return NULL;
@@ -10332,12 +10338,54 @@ static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d) {
 }
 
 /* An array capsule whose snapshot holds its elements and nothing else: the
- * native array has no numeric properties, no match-result metadata and no
- * class of its own. */
-static bool scr_typed_ref_plain_array(const ScrDyn *d) {
+ * native array has no numeric properties, no match-result metadata, no class
+ * of its own and no prototype of its own, so its holes answer undefined
+ * without the view. */
+bool scr_dyn_typed_ref_plain_array(const ScrDyn *d) {
   if (!scr_dyn_typed_ref_array_ops(d) || !scr_typed_ref_plain(d)) return false;
+  /* A prototype the program gave the array answers an index through its
+   * chain, so an array that has one is not plain. */
+  if (scr_typed_ref_array_override(d, NULL)) return false;
   const ScrArrExt *x = scr_arr_ext_of((const ScrArr *)d->v.typed_ref.ptr);
   return !x || (x->prop_len == 0 && !x->metadata && !x->cls);
+}
+
+ScrDyn *scr_dyn_typed_ref_index_read(const ScrDyn *d, size_t index) {
+  /* The live array's own element is the answer, whatever a snapshot built
+   * earlier still holds: a value the program deleted from the array must not
+   * come back through the snapshot. A hole, or an index past the live length,
+   * has no element here, and the prototype chain below answers for it. */
+  ScrDyn *live = scr_dyn_typed_ref_element(d, index);
+  if (live != NULL) return live;
+  char text[24];
+  size_t len = (size_t)snprintf(text, sizeof text, "%zu", index);
+  /* The prototype the program gave the array, when it gave one: an inherited
+   * index getter runs with the array as its receiver. */
+  ScrDyn *override = NULL;
+  if (scr_typed_ref_array_override(d, &override)) {
+    if (override == NULL || override->kind == SCR_DYN_NULL) {
+      scr_dyn_release(override);
+      return scr_dyn_retain(scr_dyn_undefined());
+    }
+    ScrDyn *answer = scr_dyn_obj_read_receiver(override, text, len, d);
+    scr_dyn_release(override);
+    if (scr_exc_pending()) {
+      scr_dyn_release(answer);
+      return NULL;
+    }
+    return answer != NULL ? answer : scr_dyn_retain(scr_dyn_undefined());
+  }
+  /* The builtin array prototype, which a program can patch with an index
+   * getter: the same receiver rule applies, and an unpatched prototype
+   * answers undefined. */
+  const ScrDyn *prototype = scr_builtin_array_prototype;
+  if (prototype == NULL) return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *answer = scr_dyn_obj_read_receiver(prototype, text, len, d);
+  if (scr_exc_pending()) {
+    scr_dyn_release(answer);
+    return NULL;
+  }
+  return answer != NULL ? answer : scr_dyn_retain(scr_dyn_undefined());
 }
 
 ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
@@ -10436,7 +10484,7 @@ static ScrDyn *scr_typed_ref_unowned_get(const ScrDyn *d, const ScrStr *key) {
       return scr_dyn_retain(scr_dyn_undefined());
   }
   /* Of the capsules that reach this line, only a stream's has an answer. */
-  if (!scr_typed_ref_plain_array(d) || key->len == 0)
+  if (!scr_dyn_typed_ref_plain_array(d) || key->len == 0)
     return scr_typed_ref_stream(d) ? scr_stream_ref_hooks.get(d, key) : NULL;
   /* An identifier: indexes and numeric names have their own answers. */
   unsigned char first = (unsigned char)key->data[0];
@@ -13955,7 +14003,7 @@ bool scr_dyn_ref_is_error(const ScrDyn *d) {
     if (record)
       return scr_typed_ref_record_field_bytes(record, "%error", 6, &field) &&
              (record->fixed || record->has(d->v.typed_ref.ptr, field));
-    if (scr_typed_ref_plain_array(d)) return false;
+    if (scr_dyn_typed_ref_plain_array(d)) return false;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(d);
     bool out =
         (materialized->kind == SCR_DYN_OBJ &&

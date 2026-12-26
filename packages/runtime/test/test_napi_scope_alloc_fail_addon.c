@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #ifdef _WIN32
 #define NAPI_FIXTURE_EXPORT __declspec(dllexport)
@@ -79,6 +80,10 @@ extern napi_status napi_create_promise(napi_env env, napi_deferred *deferred, na
 extern napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred,
                                          napi_value resolution);
 extern void scr_test_fail_next_napi_scope_grow(void);
+extern napi_status napi_create_external_buffer(napi_env env, size_t length, void *data,
+                                               void (*finalize_cb)(napi_env env, void *data,
+                                                                   void *hint),
+                                               void *finalize_hint, napi_value *result);
 
 #define SENTINEL_VAL ((napi_value)(uintptr_t)0x1234)
 #define SENTINEL_DEF ((napi_deferred)(uintptr_t)0x5678)
@@ -98,6 +103,48 @@ static bool check_last_error_generic(napi_env env) {
 }
 
 static int g_entered = 0;
+
+/* ── external buffers whose handle-scope allocation fails ─────────────── */
+static int g_external_frees = 0;
+
+static void external_buffer_free(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+  g_external_frees++;
+}
+
+/* Fills the scope's inline slots, then asks for an external buffer: taking
+ * the handle has to grow the scope table, and the armed failure makes that
+ * grow fail. A creation that failed runs no finalizer, so the addon still owns
+ * the block and frees it here; a finalizer that ran instead would free the
+ * same block twice. */
+static napi_value external_buffer_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return NULL;
+  void *data = fill_slots(env, 8) ? malloc(64) : NULL;
+  napi_value out = SENTINEL_VAL;
+  scr_test_fail_next_napi_scope_grow();
+  napi_status status = napi_generic_failure;
+  if (data != NULL)
+    status = napi_create_external_buffer(env, 64, data, external_buffer_free, NULL, &out);
+  if (status != napi_ok) {
+    if (data != NULL) free(data);
+  }
+  napi_close_handle_scope(env, scope);
+  if (status != napi_ok && out != NULL) {
+    fprintf(stderr, "external buffer failure left an out handle\n");
+  }
+  return NULL;
+}
+
+static napi_value external_frees_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value out = NULL;
+  if (napi_create_double(env, (double)g_external_frees, &out) != napi_ok) return NULL;
+  return out;
+}
 
 static napi_value test_cb(napi_env env, napi_callback_info info) {
   (void)env;
@@ -285,7 +332,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     return NULL;
   }
 
-  napi_value cb = NULL, pad = NULL, get_entered = NULL;
+  napi_value cb = NULL, pad = NULL, get_entered = NULL, external = NULL, frees = NULL;
   if (napi_create_function(env, "cb", 2, test_cb, NULL, &cb) != napi_ok) return NULL;
   if (napi_create_function(env, "padCb", 5, pad_cb, NULL, &pad) != napi_ok) return NULL;
   if (napi_create_function(env, "getEntered", 10, get_entered_cb, NULL, &get_entered) != napi_ok)
@@ -293,5 +340,12 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   if (napi_set_named_property(env, exports, "cb", cb) != napi_ok) return NULL;
   if (napi_set_named_property(env, exports, "padCb", pad) != napi_ok) return NULL;
   if (napi_set_named_property(env, exports, "getEntered", get_entered) != napi_ok) return NULL;
+  if (napi_create_function(env, "externalBuffer", 14, external_buffer_cb, NULL, &external) !=
+      napi_ok)
+    return NULL;
+  if (napi_create_function(env, "externalFrees", 13, external_frees_cb, NULL, &frees) != napi_ok)
+    return NULL;
+  if (napi_set_named_property(env, exports, "externalBuffer", external) != napi_ok) return NULL;
+  if (napi_set_named_property(env, exports, "externalFrees", frees) != napi_ok) return NULL;
   return exports;
 }

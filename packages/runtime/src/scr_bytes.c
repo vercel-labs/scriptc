@@ -508,9 +508,12 @@ void scr_bytes_copy_brand(ScrBytes *dst, const ScrBytes *src) {
   if (dst->elem == SCR_BYTES_U8 && src->elem == SCR_BYTES_U8) dst->is_buffer = src->is_buffer;
 }
 
+SCR_TL void (*scr_napi_bytes_dispose_hook)(ScrBytes *b) = NULL;
+
 void scr_bytes_release(ScrBytes *b) {
   if (!b || b->rc == SIZE_MAX) return; /* NULL: an uninitialized `let` local */
   if (--b->rc == 0) {
+    if (scr_napi_bytes_dispose_hook) scr_napi_bytes_dispose_hook(b);
     scr_weak_dispose_inline(b);
     if (b->properties) scr_dyn_consumer_ops_acquire()->release(b->properties);
     if (b->backing) {

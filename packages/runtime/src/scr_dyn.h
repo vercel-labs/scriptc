@@ -2046,6 +2046,26 @@ ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key);
 /* +1 view of an own element of a bound live array capsule; NULL for a hole
  * or an index at or past its length. */
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index);
+/* Whether `d` is a live array capsule with nothing of its own: the program
+ * gave the array no prototype, no properties and no class, so a hole or an
+ * index past its length reads undefined without the view the capsule would
+ * otherwise build. An addon walking a caller's sparse array meets one hole
+ * per index, and rebuilding that view per hole made the walk quadratic. */
+bool scr_dyn_typed_ref_plain_array(const ScrDyn *d);
+/* The answer a live array capsule gives for `index` when the array holds no
+ * element there (a hole, or an index past the end): a property of the
+ * capsule's view for that index, then the array's effective prototype — the
+ * one the program gave it, or the builtin array prototype — read with the
+ * capsule as the receiver, so an index getter the program installed runs on
+ * the array. The undefined value when neither answers (+1), or NULL with an
+ * exception pending. It never rebuilds the capsule's view, so an addon
+ * walking a sparse array stays linear however many times it has enumerated
+ * the array first. */
+ScrDyn *scr_dyn_typed_ref_index_read(const ScrDyn *d, size_t index);
+/* The live length of a checked array capsule (SIZE_MAX for anything else,
+ * including record and class views): reading a capsule's length one element at
+ * a time must not rebuild its snapshot. */
+size_t scr_dyn_typed_ref_length(const ScrDyn *d);
 /* d[index] for a numeric index (+1) when the receiver answers it without
  * the property-key string: an in-range element of a dyn array, or a present
  * or explicitly undefined element of a live array capsule. NULL otherwise

@@ -70,7 +70,7 @@ test("every zlib input exists, and ZLIB_SOURCES lists every source a target comp
   }
 });
 
-test("zlib inputs follow Node's deps/zlib/zlib.gyp", () => {
+test("zlib selects SIMD and 64-bit deflate optimizations by target", () => {
   const x64 = zlibInputs("x86_64-unknown-linux-gnu");
   expect(x64.sources).toContain("adler32_simd.c");
   expect(x64.sources).toContain("contrib/optimizations/inflate.c");
@@ -82,12 +82,16 @@ test("zlib inputs follow Node's deps/zlib/zlib.gyp", () => {
     "INFLATE_CHUNK_SIMD_SSE2",
     "INFLATE_CHUNK_READ_64LE",
     "DEFLATE_SLIDE_HASH_SSE2",
+    "DEFLATE_COMPARE256_64LE",
+    "DEFLATE_CHUNK_WRITE_64LE",
   ]);
   expect(zlibInputs("x86_64-pc-windows-msvc").defines).toContain("X86_WINDOWS");
   const mac = zlibInputs("arm64-apple-macosx14.0.0");
   expect(mac.sources).toContain("crc32_simd.c");
   expect(mac.defines).toContain("ARMV8_OS_MACOS");
   expect(mac.defines).toContain("CRC32_ARMV8_CRC32");
+  expect(mac.defines).toContain("DEFLATE_COMPARE256_64LE");
+  expect(mac.defines).toContain("DEFLATE_CHUNK_WRITE_64LE");
   const ios = zlibInputs("arm64-apple-ios15.0");
   expect(ios.sources).not.toContain("crc32_simd.c");
   expect(ios.defines).not.toContain("CRC32_ARMV8_CRC32");

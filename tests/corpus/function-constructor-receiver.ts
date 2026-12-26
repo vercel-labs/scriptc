@@ -61,6 +61,25 @@ report("own constructor", () => {
   console.log(make().constructor());
 });
 
+// A getter answers the read, so the global-object probe never sees this
+// call: the receiver and its getter run, and the getter's answer is what
+// gets called.
+const reads: string[] = [];
+function makeGetter(): () => number {
+  const made = () => 1;
+  Object.defineProperty(made, "constructor", {
+    get() {
+      reads.push("getter");
+      return Function;
+    },
+  });
+  return made;
+}
+report("getter with a probe body", () => {
+  makeGetter().constructor("return this")();
+});
+console.log(reads.join(","));
+
 // A nullish receiver throws the property-read TypeError before any
 // argument runs.
 const absent: (() => number) | undefined = undefined;

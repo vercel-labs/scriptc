@@ -2,7 +2,7 @@
  * shadow hides declaration-only entry points so lowering sees runtime source;
  * safe declaration contracts are projected onto that source before inference.
  * Eligibility failures and package preflight errors become explicit refusals. */
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { FrontendServices } from "./services.js";
 import { isBundledShimForwarder, isShimInstalledTypesCopy } from "./package-shims.js";
 import type {
@@ -270,11 +270,36 @@ function aliasedPackageName(pkgDir: string): string | null {
   return name;
 }
 
+/** A plain file target: one string naming one file. Everything else a
+ * manifest can put in a condition slot (an array of targets, a nested
+ * condition object, null, a wildcard pattern) resolves exactly the way Node
+ * answers it, so nothing here rewrites those. */
+function plainTarget(target: unknown): string | undefined {
+  if (typeof target !== "string" || target === "" || target.includes("*")) return undefined;
+  return target;
+}
+
+/** Whether a package-relative exports target can be loaded, when the caller
+ * can answer (the fs shadow and resolve.ts pass their tracked lookup; a
+ * hand-built manifest in a test passes nothing). A bare or "#" target is a
+ * re-entry another resolver answers, so it is not judged here. */
+export type NpmStaticTargetLoadable = (target: string) => boolean;
+
+function targetIsLoadable(target: string, loadable: NpmStaticTargetLoadable | undefined): boolean {
+  if (loadable === undefined) return true;
+  if (!target.startsWith(".")) return true;
+  return loadable(target);
+}
+
 /** Limit package exports and imports to the conditions the static resolver
  * matches. The declaration checker keeps the package's type entries. The
  * runtime checker and resolve.ts drop those entries and select Node's
  * JavaScript, preserving distinct import and require targets. */
-export function npmStaticTransformPkgJson(pkg: Record<string, unknown>, declared = false): void {
+export function npmStaticTransformPkgJson(
+  pkg: Record<string, unknown>,
+  declared = false,
+  loadable?: NpmStaticTargetLoadable,
+): void {
   if (!declared) {
     delete pkg["types"];
     delete pkg["typings"];
@@ -304,6 +329,37 @@ export function npmStaticTransformPkgJson(pkg: Record<string, unknown>, declared
       add("scriptc", scriptc);
       for (const key of ["import", "require", "default"]) add(key, scriptc);
     }
+    // 0a. A package that names its ES module build in a plain string under
+    //    "es2015" or "module" answers native import edges with the build its
+    //    own key order names first. A native executable is not Node's require
+    //    machinery: Node's import conditions resolve a dual package to the
+    //    "node" build (rxjs 7: `{ types, node: ./dist/cjs, require:
+    //    ./dist/cjs, es2015: ./dist/esm, default: ./dist/esm5 }`), and the
+    //    ESM build of the same package is the one this compiler can select
+    //    for native code. "node" is the one key the native pass skips; every
+    //    other import-eligible key keeps its manifest position, so an earlier
+    //    "default" or "module" still wins. A slot holding an array, a nested
+    //    condition object, null or a wildcard pattern is left alone: it
+    //    resolves exactly as Node answers it, including the require target it
+    //    carries. A plain candidate the package does not ship is not taken
+    //    either, so the node branch keeps answering imports.
+    let esmImportTarget: string | undefined;
+    if (!declared && scriptc === undefined) {
+      const fields = v as Record<string, unknown>;
+      const publishesEsm = ["es2015", "module"].some(
+        (key) => plainTarget(fields[key]) !== undefined,
+      );
+      if (publishesEsm) {
+        for (const [key, value] of Object.entries(fields)) {
+          if (key !== "import" && key !== "es2015" && key !== "module" && key !== "default")
+            continue;
+          const target = plainTarget(value);
+          if (target !== undefined && targetIsLoadable(target, loadable)) esmImportTarget = target;
+          break;
+        }
+      }
+    }
+    if (esmImportTarget !== undefined) add("import", esmImportTarget);
     // 0b. The "node" condition HOISTS: Node's runtime resolution matches it
     //    (yaml's `{ types, node: "./dist/index.js", default: "./browser/
     //    index.js" }` runs the node dist; the browser dist is a DIFFERENT
@@ -365,7 +421,10 @@ function npmStaticTransformPkgJsonText(path: string, text: string, declared = fa
   const key = declared ? `declared:${path}` : path;
   const hit = transformedPkgTexts.get(key);
   if (hit !== undefined && hit.source === text) return hit.transformed;
-  const transformed = transformPkgJsonText(text, declared);
+  const dir = dirname(path);
+  const transformed = transformPkgJsonText(text, declared, (target) =>
+    trackedExists(join(dir, target)),
+  );
   transformedPkgTexts.set(key, { source: text, transformed });
   return transformed;
 }
@@ -375,7 +434,11 @@ export function npmStaticDeclarationManifest(path: string, text: string): string
   return npmStaticTransformPkgJsonText(path, text, true);
 }
 
-function transformPkgJsonText(text: string, declared: boolean): string {
+function transformPkgJsonText(
+  text: string,
+  declared: boolean,
+  loadable?: NpmStaticTargetLoadable,
+): string {
   let doc: unknown;
   try {
     doc = JSON.parse(text);
@@ -383,7 +446,7 @@ function transformPkgJsonText(text: string, declared: boolean): string {
     return text;
   }
   if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return text;
-  npmStaticTransformPkgJson(doc as Record<string, unknown>, declared);
+  npmStaticTransformPkgJson(doc as Record<string, unknown>, declared, loadable);
   // tsgo deduplicates installs by package id (name + version): a second
   // copy of the same name@version (express/node_modules/fresh beside
   // send/node_modules/fresh) becomes a redirect to the first copy loaded,

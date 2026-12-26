@@ -108,6 +108,8 @@ import type { ConstructorReturnPlan } from "./constructor-returns.js";
 import { internTableType, lowerInternTableCall, lowerInternTableNew } from "./intern-tables.js";
 import { lowerThreadSlotsCall, lowerThreadSlotsNew, threadSlotsType } from "./thread-slots.js";
 import { lowerParallelCall } from "./parallel-loops.js";
+import { lowerHostOperationCall } from "./host-operations.js";
+import { libHostLoopDiag } from "../../diagnostics/diagnostic.js";
 import { isExperimentalDeclarationFile } from "../experimental-import.js";
 import {
   checkCycleBindingAccesses,
@@ -499,6 +501,7 @@ import {
   NULL_T,
   RUNTIME_ERROR_CLASSES,
   STRING,
+  SYMBOL_T,
   typeEquals,
   UNDEFINED_T,
   VOID,
@@ -6318,6 +6321,31 @@ export class Lowerer {
   readonly dynNsBuilders = new Map<ts.SourceFile, string>();
 
   readonly checkedCallbackParams = new Set<ts.ParameterDeclaration>();
+  /** Bindings initialized by `new Proxy(...)` or a `Proxy.revocable`
+   * result: their values are Proxy identities, so a typed destructuring read
+   * must keep checked-dynamic storage instead of copying the target. */
+  readonly proxyValueSymbols = new Set<ts.Symbol>();
+  /** Bindings initialized by `Proxy.revocable(...)`: the returned record's
+   * `proxy` field is the revocable Proxy identity, so the record stays
+   * checked-dynamic instead of being materialized into a typed layout. */
+  readonly proxyRevocableSymbols = new Set<ts.Symbol>();
+  /** Bindings initialized by an object literal spreading a Proxy identity
+   * (`{ ...proxy }`): the copy's keys depend on the proxy's traps at run
+   * time, so the binding keeps checked-dynamic storage. */
+  readonly proxySpreadSymbols = new Set<ts.Symbol>();
+  /** Bindings initialized by a `proxy` or `revoke` member read of a
+   * Proxy.revocable record: the member is the live revocable value, so it
+   * keeps checked-dynamic storage instead of being copied into a typed
+   * layout. */
+  readonly proxyPairMemberSymbols = new Set<ts.Symbol>();
+  /** Symbols written by an assignment whose value is a Proxy identity, a
+   * `Proxy.revocable` record or a proxy-spreading object literal, keyed by
+   * the file the scan covered: the binding must keep checked-dynamic
+   * storage from its declaration, before the write runs. */
+  readonly proxyTaintedAssignmentSymbols = new Map<ts.SourceFile, Set<ts.Symbol>>();
+  /** The same marks across every scanned source, so a parameter written
+   * from another file's call site still keeps checked-dynamic storage. */
+  readonly proxyTaintedSymbols = new Set<ts.Symbol>();
   /** Inline Promise.then parameters whose contextual type is a builtin
    * module namespace anonymous object. The settled native token is the
    * ABI truth even when the checker type has no stable module symbol. */
@@ -7283,6 +7311,20 @@ export class Lowerer {
       checkedTable("inlineRequireCycleCalls", () => this.inlineRequireCycleCalls.size),
       checkedTable("dynamicImportRejections", () => this.dynamicImportRejections.size),
       checkedTable("staticCallables", () => this.staticCallables.size),
+      // Proxy bindings, records and member values recognized during a
+      // unit's lowering change how later typed reads and spreads of those
+      // bindings lower: a unit that grows one lowers again rather than
+      // replaying a record, so the marks reach the units that read them.
+      checkedTable("proxyValueSymbols", () => this.proxyValueSymbols.size),
+      checkedTable("proxyTaintedSymbols", () => this.proxyTaintedSymbols.size),
+      checkedTable("proxyRevocableSymbols", () => this.proxyRevocableSymbols.size),
+      checkedTable("proxySpreadSymbols", () => this.proxySpreadSymbols.size),
+      checkedTable("proxyPairMemberSymbols", () => this.proxyPairMemberSymbols.size),
+      checkedTable("proxyTaintedAssignmentSymbols", () => {
+        let symbols = 0;
+        for (const marked of this.proxyTaintedAssignmentSymbols.values()) symbols += marked.size;
+        return symbols;
+      }),
       checkedTable("genericFnsBySymbol", () => this.genericFnsBySymbol.size),
       checkedTable("objLitGenericFns", () => this.objLitGenericFns.size),
       checkedTable("bindingGenericFns", () => this.bindingGenericFns.size),
@@ -10487,9 +10529,19 @@ export class Lowerer {
     const parent = ident.parent;
     if (parent === undefined || !ts.isPropertyAccessExpression(parent) || parent.name !== ident)
       return null;
+    // The same rule as declarationTwinRoutedSymbolOf: this routing exists for
+    // a symbol the checker declares only in declaration files, and for a
+    // symbol with no declaration at all (a namespace member a declaration
+    // re-exports from a module that does not exist). The declaration-less
+    // case is taken only below, for a syntactic namespace import, whose
+    // binding cannot name anything but the module.
     const declarations = symbol.declarations;
-    if (declarations.length === 0) return null;
-    if (!declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)) return null;
+    if (
+      declarations.length > 0 &&
+      !declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)
+    )
+      return null;
+    const declarationless = declarations.length === 0;
     const receiver = parent.expression;
     if (!ts.isIdentifier(receiver)) return null;
     const namespaceImport = this.checker
@@ -10498,6 +10550,12 @@ export class Lowerer {
     if (namespaceImport === undefined) {
       // A binding holding a dynamic import's namespace (`const m = await
       // import("./d13.js")`): the binding's mapped type names the module.
+      // Only a declared symbol is routed here: a declaration-less member read
+      // through such a binding can be a LOCAL value the checker typed by the
+      // namespace type (`const m: typeof import("./d.js") = { … }`), which is
+      // not the module, so that reference keeps its own refusal instead of
+      // compiling to the module's export.
+      if (declarationless) return null;
       const type = this.mapTypeOf(this.typeOf(receiver));
       const source = type?.kind === "moduleNs" ? this.sourceFileOfModuleNamespace(type) : null;
       return source === null ? null : this.moduleExportSymbolOf(source, ident.text, symbol);
@@ -10515,9 +10573,18 @@ export class Lowerer {
   /** The compiled module an import of `symbol` names, and that module's
    * export under the name the import asked for. */
   private declarationTwinRoutedSymbolOf(symbol: ts.Symbol, alias: ts.Symbol): ts.Symbol | null {
+    // A symbol the checker declares only in declaration files is the one this
+    // routing exists for. A symbol with NO declaration is the checker's answer
+    // for an alias whose chain ends in one (`import { z }` of a declaration
+    // that re-exports an unresolved `import * as z from "./other.js"`): the
+    // compiled module the import names still exports the name, and Node reads
+    // that export, so the import's own module answers here too.
     const declarations = symbol.declarations;
-    if (declarations.length === 0) return null;
-    if (!declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)) return null;
+    if (
+      declarations.length > 0 &&
+      !declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)
+    )
+      return null;
     const imported = alias.declarations.find(
       (decl) => ts.isImportSpecifier(decl) || ts.isImportClause(decl),
     );
@@ -10529,6 +10596,13 @@ export class Lowerer {
       stmt.moduleSpecifier.text,
     );
     if (dep === null || dep.isDeclarationFile) return null;
+    // A declaration-less symbol read from a CommonJS module is that module's
+    // export-table member: the checker synthesizes the property, and Node's
+    // value is the one the member write stored. The member-alias rule owns
+    // that reference (cjsMemberAliasValueOf reads the member's writes, and
+    // refuses one whose binding was reassigned or that a module and its
+    // re-exporter both write), so this routing leaves it alone.
+    if (declarations.length === 0 && isCjsJsFile(dep, this.program)) return null;
     const name = ts.isImportClause(imported)
       ? "default"
       : (imported.propertyName ?? imported.name).text;
@@ -16378,6 +16452,34 @@ export class Lowerer {
             }
           }
         }
+        // `Object.groupBy(items, f)` / `Map.groupBy(items, f)` over an array
+        // walk it with the array iterator, which visits a hole or a present
+        // undefined as undefined (the find family's visit): the callback's
+        // element parameter is widened unless the array is proven to hold
+        // neither, and only then does the grouping helper read the element
+        // without a state test (collection-grouping.ts).
+        if (
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "groupBy" &&
+          node.arguments.nodes.length === 2 &&
+          !node.arguments.nodes.some((a) => ts.isSpreadElement(a)) &&
+          (this.isStdlibGlobal(node.expression.expression, "Map") ||
+            this.isStdlibGlobal(node.expression.expression, "Object"))
+        ) {
+          const itemsNode = node.arguments.nodes[0]!;
+          let callback = node.arguments.nodes[1]!;
+          while (ts.isParenthesizedExpression(callback)) callback = callback.expression;
+          const items = this.mapTypeOf(this.typeOf(itemsNode));
+          if (items?.kind === "array" && items.elem.kind !== "dyn") {
+            provenanceSite = node;
+            const elementsPresent =
+              elementStates.elementsPresent(itemsNode, "find") &&
+              callbackTakesPresentElement(callback, items.elem, 0);
+            if (promoteHofCallback(callback, elementsPresent ? [] : [0])) changed = true;
+            presentSites.set(node, elementsPresent);
+          }
+        }
         // A constructor whose parameter is a callback the class body hands
         // to a hole-visiting array method takes a widened callback: pass
         // that widening to the inline callback written at the `new` site.
@@ -20670,6 +20772,13 @@ export class Lowerer {
       "unsupported",
       unsupportedTypeDiag(this.checker.typeToString(type), locOf(node)),
     );
+  }
+
+  /** A host-loop profile/API misuse (SC4027): the diagnostic family the
+   * library pipeline owns, raised from lowering where the shape is seen. */
+  hostLoopRefusal(detail: string, node: ts.Node): never {
+    this.pushDiag(libHostLoopDiag(detail, locOf(node)));
+    throw new PoisonError();
   }
 
   /** The lib fence (SC2020): a reached use of standard-library surface
@@ -27191,6 +27300,7 @@ export class Lowerer {
     out: IrStmt[],
     dynSpell?: string,
     allowDynObject = false,
+    keepDynElement?: (el: ts.BindingElement) => boolean,
   ): void {
     if (ts.isObjectBindingPattern(pattern)) {
       fenceFetchObjectBinding(this, pattern);
@@ -27210,6 +27320,7 @@ export class Lowerer {
       out,
       dynSpell,
       allowDynObject,
+      keepDynElement,
     );
   }
 
@@ -27223,8 +27334,9 @@ export class Lowerer {
     isLet: boolean,
     out: IrStmt[],
     allowDynObject = false,
+    keepDyn = false,
   ): void {
-    return bindPatternTarget(this, name, value, isLet, out, allowDynObject);
+    return bindPatternTarget(this, name, value, isLet, out, allowDynObject, keepDyn);
   }
 
   lowerVarDeclList(list: ts.VariableDeclarationList): IrStmt | null {
@@ -28060,6 +28172,7 @@ export class Lowerer {
       lowerInternTableCall(this, expr) ??
       lowerThreadSlotsCall(this, expr) ??
       lowerParallelCall(this, expr) ??
+      lowerHostOperationCall(this, expr) ??
       lowerFfiCall(this, expr) ??
       lowerFetchCall(this, expr) ??
       lowerStaticFetchCompanionCall(this, expr) ??
@@ -29063,6 +29176,9 @@ export class Lowerer {
     // one symbol the class static and every module spelling answer.
     if (bi.module === "events" && bi.member === "captureRejectionSymbol") {
       return captureRejectionSymbolValue(loc);
+    }
+    if (bi.module === "http2" && bi.member === "sensitiveHeaders") {
+      return { kind: "libCall", fn: "http2.sensitiveSymbol", args: [], type: SYMBOL_T, loc };
     }
     if (bi.module === "worker_threads") {
       const value = lowerWorkerMetadata(this, bi.member, loc);

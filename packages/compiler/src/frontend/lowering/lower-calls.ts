@@ -1,5 +1,6 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
+import { lowerEventEmitterAsyncResourceMethodCall } from "./builtins/async-context.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
@@ -99,6 +100,7 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
+import { lowerNativeProxyRevocable } from "./expressions/native-proxy.js";
 import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import {
   isZlibStreamMember,
@@ -453,7 +455,11 @@ import {
   genericCallInstance,
 } from "./generic-functions.js";
 
-import { codeGenerationCalleeOf, lowerCodeGenerationCall } from "./code-generation.js";
+import {
+  codeGenerationCalleeOf,
+  lowerCodeGenerationCall,
+  lowerReturnThisProbeCall,
+} from "./code-generation.js";
 import { lowerRecordInheritedCall } from "./record-inherited.js";
 import { builtinConstructorNames, builtinConstructorText } from "./held-constructors.js";
 import { fenceDatePrototypeWriteCall } from "./expressions/property-access.js";
@@ -1031,6 +1037,13 @@ function callableHybridClosure(lowerer: Lowerer, value: IrExpr): IrExpr | null {
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
+  // `Function("return this")()`: the receiver-free immediate call of the
+  // global-object probe answers the global object (code-generation.ts). A
+  // probe whose result escapes keeps Node's EvalError below.
+  {
+    const probe = lowerReturnThisProbeCall(lowerer, expr);
+    if (probe !== null) return probe;
+  }
   // node:cluster's own event registration (`cluster.on('exit', ...)`) is a
   // method of the exports object, not one of the module's named exports, so
   // it is claimed before the checked-dynamic member path can read the
@@ -1165,6 +1178,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   ) {
     const object = lowerObjectConstructor(lowerer, expr.arguments.nodes, loc);
     if (object) return object;
+  }
+
+  // Proxy.revocable(target, handler): the same argument lowering as
+  // `new Proxy`, answered as a checked-dynamic { proxy, revoke } object.
+  if (
+    ts.isPropertyAccessExpression(expr.expression) &&
+    expr.expression.name.text === "revocable" &&
+    ts.isIdentifier(expr.expression.expression) &&
+    expr.expression.expression.text === "Proxy" &&
+    lowerer.isStdlibGlobal(expr.expression.expression, "Proxy")
+  ) {
+    return lowerNativeProxyRevocable(lowerer, expr);
   }
 
   // `EventEmitter.call(this)` in a constructor function: the untyped
@@ -2569,6 +2594,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           loc,
         };
       }
+    }
+  }
+  {
+    const wrapped = withoutParenthesesTypeWrappers(expr.expression);
+    if (
+      wrapped !== expr.expression &&
+      ts.isPropertyAccessExpression(wrapped) &&
+      !wrapped.questionDotToken &&
+      lowerer.stdlibGlobalMember(wrapped, "process") === "execve"
+    ) {
+      const viaProcess = lowerer.lowerProcessMethodCall(expr, wrapped);
+      if (viaProcess) return viaProcess;
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
@@ -15656,6 +15693,10 @@ function lowerObjectMethodCallOn(
   ) {
     const stream = lowerStreamMethodCall(lowerer, call, access, info);
     if (stream) return stream;
+  }
+  if (!found) {
+    const asyncDestroy = lowerEventEmitterAsyncResourceMethodCall(lowerer, call, access);
+    if (asyncDestroy !== null) return asyncDestroy;
   }
   // The EventEmitter surface: API-named calls on emitter-rooted
   // receivers lower through the emitter spoke (subclass members with

@@ -111,7 +111,7 @@ export function emitLoopEntryVersion(
         low = B.tmp(),
         high = B.tmp();
       passed = B.tmp();
-      B.line(`${raw} = load i32, ptr ${emitter.binding(id).slot}`);
+      B.line(`${raw} = load i32, ptr ${emitter.int32LocalSlot(id, emitter.binding(id).slot)}`);
       B.line(`${bits} = freeze i32 ${raw}`);
       B.line(`${wide} = ${int32.signed ? "sext" : "zext"} i32 ${bits} to i64`);
       B.line(`${low} = icmp sge i64 ${wide}, ${range.min}`);

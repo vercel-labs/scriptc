@@ -1,4 +1,6 @@
 {
-  "order": ["<repo>/tests/corpus/9010-index-signature-flow-narrow.ts"],
-  "diags": []
+ "order": [
+  "<repo>/tests/corpus/9010-index-signature-flow-narrow.ts"
+ ],
+ "diags": []
 }

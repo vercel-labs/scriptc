@@ -227,6 +227,7 @@ test("formatToParts and formatRange lower to a checked-dynamic invoke", async ()
     `console.log(new Intl.NumberFormat("en-US").formatRange(1, 2)); export {};`,
     `console.log(new Intl.DateTimeFormat("en-US").formatToParts(0)); export {};`,
     `console.log(new Intl.DateTimeFormat("en-US").formatRange(0, 1)); export {};`,
+    `console.log(new Intl.ListFormat("en").formatToParts(["a", "b"])); export {};`,
   ]) {
     const result = await compileSource(source);
     expect(result.ok).toBe(true);

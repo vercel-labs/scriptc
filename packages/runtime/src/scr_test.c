@@ -4242,6 +4242,9 @@ static ScrStr *scr_test_caught_message(const ScrCaught *err) {
     const ScrDyn *message = scr_dyn_obj_get(value, "message", 7);
     if (message && message->kind == SCR_DYN_STR) out = scr_str_retain(message->v.str);
   }
+  /* The payload's own render can fail: the wrapper then answers nothing,
+   * leaving the render's exception pending for the caller to propagate
+   * instead of composing text over it. */
   if (!out) out = scr_insp_dyn(value, 0, 2);
   scr_dyn_release(value);
   return out;
@@ -4341,6 +4344,9 @@ ScrDyn *scr_test_ctx_custom_assert(ScrTestCtx *t, ScrStr *name /*borrowed*/,
 ScrDyn *scr_test_ctx_error(ScrTestCtx *t) {
   if (!t->err) return scr_dyn_new_null();
   ScrStr *message = scr_test_caught_message(t->err);
+  /* No text for the wrapper when the caught value's render failed: answer
+   * NULL and allocate nothing, so nothing leaks while the exception unwinds. */
+  if (!message) return NULL;
   ScrError *e = scr_error_new(SCR_ERR_ERROR, message);
   scr_str_release(message);
   scr_error_set_code(e, "ERR_TEST_FAILURE");

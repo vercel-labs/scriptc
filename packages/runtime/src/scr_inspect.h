@@ -111,6 +111,10 @@ typedef struct ScrInspFormatOptions {
   /* The options object, when it holds keys inspect does not read: custom
    * inspect functions receive them (borrowed; NULL otherwise). */
   const ScrDyn *user_options;
+  /* The object user_options names when the options own it (a typed
+   * record's view, or console.dir's spread of its option layers); released
+   * with the options. NULL otherwise. */
+  ScrDyn *user_options_owned;
 } ScrInspFormatOptions;
 void scr_insp_format_defaults(ScrInspFormatOptions *o, const char *surface);
 /* Reads inspect's options from an options object into o; false with the
@@ -209,6 +213,10 @@ void scr_insp_layout(double break_length, double compact, bool sorted, double ma
 /* The maxArrayLength the render in progress uses, read by the compiler's
  * array, Map and Set renderings. */
 double scr_insp_max_array_length(void);
+/* One already-rendered entry of the frame being built. A NULL entry is a
+ * child render that failed (the exception is pending): it is not stored,
+ * and the frame answers NULL from its own end, the failure walking up the
+ * frame stack the same way. */
 void scr_insp_entry(ScrStr *s, bool is_num);
 /* Circular references, Node-exact (<ref *N> / [Circular *N]): the
  * compiler-emitted helpers over CYCLE-CAPABLE composites call circ_check
@@ -217,25 +225,34 @@ void scr_insp_entry(ScrStr *s, bool is_num);
  * descends no further), seen_push after begin, and ref_wrap around end's
  * result (pops the stack; scr_insp_end gives values in the circular map
  * the "<ref *N> " prefix). State resets at each top-level value's first frame
- * (scr_insp_begin(1)). ref_wrap BORROWS s and returns +1. */
+ * (scr_insp_begin(1)). ref_wrap BORROWS s and returns +1; a NULL s is a
+ * frame whose render failed, which it answers as NULL. */
 double scr_insp_circ_check(const void *v);
 void scr_insp_seen_push(const void *v);
 ScrStr *scr_insp_circular(double id);
 ScrStr *scr_insp_ref_wrap(const void *v, ScrStr *s);
 ScrStr *scr_insp_more_items(double remaining); /* "... N more items" */
-ScrStr *scr_insp_key(ScrStr *k); /* bare-or-quoted property-name ladder; +1 */
+/* bare-or-quoted property-name ladder; +1, or NULL for a NULL k (a key
+ * whose own render failed; the exception is pending). */
+ScrStr *scr_insp_key(ScrStr *k);
 /* The property entry `key: value` (Node's formatProperty), with an object
- * property's width/newline rule under compact: true. Borrows both; +1. */
+ * property's width/newline rule under compact: true. Borrows both; +1, or
+ * NULL when either is NULL (a failed child render). */
 ScrStr *scr_insp_property(ScrStr *key, ScrStr *value, bool object_type);
 /* Marks the next composite rendered as an object property's value, whose
  * frame indents one extra level under compact: true. */
 void scr_insp_prop_child(bool object_type);
+/* Closes the frame with its layout. NULL with the exception pending when the
+ * frame holds a failed entry or a sorted comparator threw while it sorted;
+ * the caller composes nothing and unwinds, and the render's boundary
+ * (scr_insp_dyn, util.inspect) answers NULL for the same failure. */
 ScrStr *scr_insp_end(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurse,
                      bool array_extras, bool trailing_more);
 /* A nested util.inspect inside a custom rendering (PerformanceEntry's):
  * begin sets a fresh inspect context aside the caller's; end restores it
  * and answers `prefix inner` with inner's newlines re-indented at the
- * caller's level (+1; borrows both). */
+ * caller's level (+1; borrows both, and a NULL inner answers NULL because
+ * the nested render failed with the exception pending). */
 void scr_insp_nested_begin(void);
 ScrStr *scr_insp_nested_end(ScrStr *prefix, ScrStr *inner);
 /* nested_end's restore without its text: the caller's context returns. */

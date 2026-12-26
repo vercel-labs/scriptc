@@ -86,16 +86,33 @@ static ScrDyn *uc_get(const ScrDyn *value, const char *key) {
 }
 
 /* V8's rendering of a value inside a TypeError message: primitives as
- * strings, objects as #<Object>. */
+ * strings, objects as #<Object>, and a symbol as its descriptive string.
+ * The symbol takes its own renderer rather than the inspector's, so the
+ * message never runs an active stylize callback, and a render that already
+ * owes the caller an exception composes nothing: NULL with that exception
+ * pending, and the callers below compose no message for it. */
 static ScrStr *uc_v8_value(const ScrDyn *value) {
-  if (value->kind == SCR_DYN_SYMBOL) return scr_insp_dyn((ScrDyn *)value, 0, 0);
+  if (value->kind == SCR_DYN_SYMBOL) {
+    if (scr_exc_pending()) return NULL;
+    return value->v.symbol.render(value->v.symbol.value);
+  }
   if (uc_object(value)) return scr_str_new("#<Object>", 9);
   ScrStr *text = scr_dyn_string_coerce_js(value);
   return text ? text : scr_str_new("", 0);
 }
 
 static void uc_v8_value_error(const char *prefix, const ScrDyn *value, const char *suffix) {
+  /* A pending exception is the program's: no message is composed over it,
+   * and none replaces it. */
+  if (scr_exc_pending()) return;
   ScrStr *text = uc_v8_value(value);
+  /* The value's render failed or left an exception pending: the message is
+   * dropped, and that exception stays the program's instead of being
+   * replaced by this TypeError. */
+  if (!text || scr_exc_pending()) {
+    scr_str_release(text);
+    return;
+  }
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_puts(&b, prefix);
@@ -113,7 +130,14 @@ static ScrDyn *uc_apply(ScrDyn *fn, ScrDyn *receiver, ScrDyn *const *args, size_
       : fn->kind == SCR_DYN_STR ? "a string" : fn->kind == SCR_DYN_BOOL ? "a boolean"
       : fn->kind == SCR_DYN_NULL ? "an object" : fn->kind == SCR_DYN_SYMBOL ? "a symbol"
       : fn->kind == SCR_DYN_BIGINT ? "a bigint" : "a undefined";
+    /* A pending exception is the program's: no message is composed over it,
+     * and the null path takes the same guard. */
+    if (scr_exc_pending()) return NULL;
     ScrStr *text = fn->kind == SCR_DYN_NULL ? scr_str_new("null", 4) : uc_v8_value(fn);
+    if (!text || scr_exc_pending()) {
+      scr_str_release(text);
+      return NULL;
+    }
     ScrJsonBuf b;
     scr_jb_init(&b);
     scr_jb_puts(&b, "Function.prototype.apply was called on ");

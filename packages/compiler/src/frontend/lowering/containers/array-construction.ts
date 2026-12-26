@@ -828,11 +828,11 @@ export function lowerCheckedArrayFrom(
     {
       kind: "varDecl",
       localId: iterator.id,
-      init: openedIterator ?? {
+      init: {
         kind: "libCall",
         fn: "dyn.iteratorResult",
         args: [
-          {
+          openedIterator ?? {
             kind: "libCall",
             fn: iterable ? "dyn.iterator" : "dyn.arrayFromIterator",
             args: iterable ? [source, iterable] : [source],

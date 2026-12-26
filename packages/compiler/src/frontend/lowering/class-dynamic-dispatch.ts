@@ -5408,6 +5408,7 @@ export class ClassDynamicDispatch {
           expr.kind === "libCall" &&
           (expr.fn === "dyn.iterator" ||
             expr.fn === "dyn.arrayFromIterator" ||
+            expr.fn === "dyn.tryIterator" ||
             expr.fn === "dyn.asyncIteratorOpen")
             ? expr
             : null;

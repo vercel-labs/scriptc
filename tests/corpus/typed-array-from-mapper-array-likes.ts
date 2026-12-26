@@ -121,3 +121,33 @@ const statefulIterable: any = {
 };
 const fromStateful = Uint8Array.from(statefulIterable, (v: number, i: number) => v + i);
 console.log("stateful iterator", iterGetterCalls, fromStateful.length, fromStateful[0], fromStateful[1]);
+
+// Class-defined [Symbol.iterator]() dispatches through class dynamic dispatch
+// when passed through an untyped value.
+class BoxIterable {
+  private values: number[];
+  constructor(values: number[]) {
+    this.values = values;
+  }
+  *[Symbol.iterator]() {
+    for (const v of this.values) yield v;
+  }
+}
+const classSource: any = new BoxIterable([10, 20, 30]);
+const fromClass = Uint8Array.from(classSource, (v: number, i: number) => v + i);
+console.log("class iterable", fromClass.length, fromClass[0], fromClass[1], fromClass[2]);
+
+// Array-like sources whose ToLength exceeds an allocatable typed array throw a
+// catchable RangeError before the mapper runs.
+for (const badLen of [Infinity, Number.MAX_SAFE_INTEGER]) {
+  let mapped = 0;
+  try {
+    Uint8Array.from({ length: badLen } as any, () => {
+      mapped++;
+      return 1;
+    });
+    console.log("huge length unexpectedly succeeded", badLen);
+  } catch (e: any) {
+    console.log("huge length", badLen, e instanceof RangeError, mapped);
+  }
+}

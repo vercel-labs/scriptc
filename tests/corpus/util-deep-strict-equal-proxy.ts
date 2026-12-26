@@ -1,11 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 
 type Log = string[];
-function make(log: Log, name: string, target: object): object {
+function make(log: Log, name: string, target: object, hidden = false): object {
   return new Proxy(target, {
     get(t, k, r) {
       log.push(`${name}.get:${String(k)}`);
-      return Reflect.get(t, k, r);
+      return hidden && k === "constructor" ? undefined : Reflect.get(t, k, r);
     },
     has(t, k) {
       log.push(`${name}.has:${String(k)}`);
@@ -25,9 +25,9 @@ function make(log: Log, name: string, target: object): object {
     },
   });
 }
-function pair(label: string, a: object, b: object, skip = false): void {
+function pair(label: string, a: object, b: object, skip = false, hidden = false): void {
   const log: Log = [];
-  console.log(label, isDeepStrictEqual(make(log, "a", a), make(log, "b", b), skip), log.join(","));
+  console.log(label, isDeepStrictEqual(make(log, "a", a, hidden), make(log, "b", b, hidden), skip), log.join(","));
 }
 function mixed(label: string, proxyTarget: object, plain: unknown, skip = false, plainFirst = false): void {
   const log: Log = [];
@@ -36,6 +36,11 @@ function mixed(label: string, proxyTarget: object, plain: unknown, skip = false,
 }
 function nullProto(): object {
   const o: any = Object.create(null);
+  o.x = 1;
+  return o;
+}
+function inherited(): object {
+  const o: any = Object.create({ z: 2 });
   o.x = 1;
   return o;
 }
@@ -53,6 +58,8 @@ pair("arr-value", [1, 2], [1, 3]);
 pair("arr-length", [1, 2], [1, 2, 3]);
 mixed("arr-plain", [1, 2], [1, 2]);
 pair("arr-hole", [1, , 3], [1, , 3]);
+mixed("obj-arrproxy-skip", [], {}, true, true);
+pair("proxy-hidden-proto", { x: 1 }, inherited(), false, true);
 {
   const log: Log = [];
   const p = make(log, "a", { x: 1 });

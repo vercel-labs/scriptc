@@ -67,15 +67,7 @@ static bool util_deep_is_array(const ScrDyn *v) {
  * prototype chain with a Get, so an own accessor's getter runs with the value
  * as `this`, and a chain that carries none answers its intrinsic. */
 static ScrDyn *util_deep_constructor(const ScrDyn *value) {
-  if (value->kind == SCR_DYN_PROXY) {
-    ScrDyn *out = scr_dyn_obj_read(value, "constructor", 11);
-    const ScrDyn *t = value->v.proxy.target; while (t && t->kind == SCR_DYN_PROXY) t = t->v.proxy.target;
-    if (out && out->kind == SCR_DYN_UNDEF && !scr_exc_pending() && t && !t->null_proto) {
-      scr_dyn_release(out);
-      return util_deep_is_array(t) ? scr_dyn_array_constructor() : util_deep_object_constructor();
-    }
-    return out;
-  }
+  if (value->kind == SCR_DYN_PROXY) return scr_dyn_obj_read(value, "constructor", 11);
   ScrDyn *held = NULL;
   const ScrDyn *p = value, *last = value;
   while (p) {
@@ -191,7 +183,7 @@ static ScrStr *util_deep_tag_string(const ScrDyn *value) {
   ScrStr *result = NULL;
   if (tag->kind == SCR_DYN_STR) {
     result = scr_str_retain(tag->v.str);
-  } else if (value->kind == SCR_DYN_ARR) {
+  } else if (util_deep_is_array(value)) {
     result = scr_str_new("Array", 5);
   } else {
     ScrError *error = scr_errdyn_err_of(value);

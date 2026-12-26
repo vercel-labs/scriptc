@@ -27884,10 +27884,11 @@ ScrDyn *scr_dyn_option_read(const ScrDyn *options, const char *key, size_t key_l
 /* A program's computed-key read of an ordinary object (`o[k]`, a Proxy get
  * trap forwarding `t[k]`) whose ordinary read missed: an Object.prototype
  * name the object's own chain does not define answers the builtin member,
- * as the same name read with a constant key does. Only the backend's keyed
- * read of a program's non-constant key calls this; the runtime's own reads
- * keep the ordinary read's undefined. The table is the dyn-invoke unit's, so a
- * program that does not link it keeps the undefined read. Takes `read`
+ * as the same name read with a constant key does. The backend's keyed read
+ * of a program's non-constant key and Reflect.get call this; the runtime's
+ * own reads keep the ordinary read's undefined. The table is the dyn-invoke
+ * unit's, so a program that does not link it keeps the undefined read. Takes
+ * `read`
  * (+1, NULL when the read threw); +1. */
 ScrDyn *scr_dyn_computed_inherited_read(const ScrDyn *d, const ScrStr *key, ScrDyn *read) {
   if (!read || read->kind != SCR_DYN_UNDEF || d->kind != SCR_DYN_OBJ) return read;
@@ -28084,7 +28085,14 @@ ScrDyn *scr_dyn_reflect_get(ScrDyn *target, ScrDyn *raw_key, ScrDyn *receiver) {
   } else if (key->kind == SCR_DYN_SYMBOL) {
     result = scr_dyn_symbol_read(target, key, receiver);
   } else if (target->kind == SCR_DYN_PROXY) result = scr_dyn_proxy_get_receiver(target, key->v.str, receiver);
-  else result = scr_dyn_obj_read_receiver(target, key->v.str->data, key->v.str->len, receiver);
+  else if (target->kind == SCR_DYN_ARR) {
+    result = scr_dyn_obj_read_receiver(target, key->v.str->data, key->v.str->len, receiver);
+    if (result && result->kind == SCR_DYN_UNDEF && !scr_exc_pending()) {
+      scr_dyn_release(result);
+      result = scr_dyn_arr_named_get(target, key->v.str);
+    }
+  } else result = scr_dyn_computed_inherited_read(
+      target, key->v.str, scr_dyn_obj_read_receiver(target, key->v.str->data, key->v.str->len, receiver));
   scr_dyn_release(key);
   return result;
 }

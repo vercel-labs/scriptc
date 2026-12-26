@@ -2533,7 +2533,11 @@ static ScrDyn *dyn_builtin_method_call(ScrClosure *closure, ScrDyn *const *args,
       } else if (strict) result = scr_dyn_retain(receiver);
       else {
         ScrStr *text = scr_dyn_string_coerce_js(receiver);
-        if (text) {
+        if (text && !strcmp(method->data, "charCodeAt")) {
+          double index = dyn_index_arg(args, argc, 0, 0, method->data);
+          if (!scr_exc_pending()) result = scr_dyn_new_num(scr_str_char_code_at(text, index));
+          scr_str_release(text);
+        } else if (text) {
           ScrDyn *string = scr_dyn_new_str(text);
           scr_str_release(text);
           if (!strcmp(method->data, "slice")) result = scr_dyn_invoke(string, method->data, args, argc, method->data);

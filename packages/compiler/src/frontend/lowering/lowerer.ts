@@ -14453,6 +14453,90 @@ export class Lowerer {
       }
       return false;
     };
+    /** Whether the value stored at `index` of a destructuring assignment's
+     * source can be undefined. A source written as a literal of the same
+     * positions answers per position (a spread, a short literal or an
+     * optional element can miss); a tuple-typed source answers only past
+     * its last position; every other source reads an element it cannot
+     * prove present. */
+    const destructuredPositionMayMiss = (right: ts.Expression, index: number): boolean => {
+      let source = right;
+      while (ts.isParenthesizedExpression(source) || ts.isNonNullExpression(source))
+        source = source.expression;
+      if (ts.isArrayLiteralExpression(source)) {
+        if (source.elements.nodes.some((element) => ts.isSpreadElement(element))) return true;
+        const element = source.elements.nodes[index];
+        return element === undefined || mayBeOptional(element);
+      }
+      const type = typeOrNull(source);
+      const mapped = type === null ? null : this.mapTypeOf(type);
+      if (mapped?.kind === "record") {
+        const shape = this.shapes.get(mapped.shapeId);
+        if (shape?.tuple === true) return index >= shape.fields.length;
+      }
+      return true;
+    };
+    /** The identifier targets of an array destructuring ASSIGNMENT
+     * (`[a, b] = pair`) whose stored position can be undefined. A pattern
+     * DECLARATION adopts that union as it binds, but an assignment writes
+     * an existing binding, whose storage was fixed by its own declaration:
+     * marking the symbol here widens it before any body lowers, exactly as
+     * an assignment of a possibly missing read does. A position with a
+     * default never stores undefined; a rest identifier binds a fresh array
+     * of the remaining elements, so it never does either. */
+    const destructuredAssignmentTargets = (
+      left: ts.ArrayLiteralExpression,
+      right: ts.Expression,
+    ): ts.Identifier[] => {
+      const targets: ts.Identifier[] = [];
+      const unwrap = (expression: ts.Expression): ts.Expression => {
+        let value = expression;
+        while (ts.isParenthesizedExpression(value) || ts.isNonNullExpression(value))
+          value = value.expression;
+        return value;
+      };
+      /** The value the position at `index` of `source` holds, when the
+       * source spells it: a literal of the same positions answers its own
+       * element. Every other source keeps itself, whose positions are reads
+       * that cannot be proven present. */
+      const positionValue = (source: ts.Expression, index: number): ts.Expression => {
+        const list = unwrap(source);
+        if (!ts.isArrayLiteralExpression(list)) return list;
+        if (list.elements.nodes.some((element) => ts.isSpreadElement(element))) return list;
+        return list.elements.nodes[index] ?? list;
+      };
+      const collect = (pattern: ts.Expression, source: ts.Expression, index: number): void => {
+        const element = unwrap(pattern);
+        if (ts.isSpreadElement(element)) {
+          // A rest identifier binds a fresh array of the remaining elements.
+          // A nested array pattern in the rest reads the positions from
+          // this one on, and those can miss like any other.
+          const rest = unwrap(element.expression);
+          if (ts.isArrayLiteralExpression(rest))
+            for (const [offset, nested] of rest.elements.nodes.entries())
+              collect(nested, source, index + offset);
+          return;
+        }
+        if (
+          ts.isBinaryExpression(element) &&
+          element.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        ) {
+          // `[a = 1] = xs`: the default replaces undefined.
+          return;
+        }
+        if (ts.isIdentifier(element)) {
+          if (destructuredPositionMayMiss(source, index)) targets.push(element);
+          return;
+        }
+        if (ts.isArrayLiteralExpression(element)) {
+          const nestedSource = positionValue(source, index);
+          for (const [offset, nested] of element.elements.nodes.entries())
+            collect(nested, nestedSource, offset);
+        }
+      };
+      for (const [index, element] of left.elements.nodes.entries()) collect(element, right, index);
+      return targets;
+    };
     /** Whether one of an optional chain's `?.` guards wraps a receiver
      * that can be absent at run time, so the chain can short-circuit to
      * undefined even though the checker types it as its present result. */
@@ -14750,7 +14834,44 @@ export class Lowerer {
       if (!ts.isArrayBindingPattern(name)) return false;
       let sourceType = this.mapTypeOf(this.typeOf(init));
       if (sourceType?.kind !== "array") sourceType = spreadLiteralType(init);
-      if (sourceType?.kind !== "array") return false;
+      if (sourceType?.kind !== "array") {
+        // A literal source the checker types as a tuple builds that tuple
+        // (`const [a] = [xs[1]]`), and a position holding an unchecked read
+        // can be undefined there whatever the tuple spells. The literal's
+        // own build keeps that union on the field (array-literals.ts), so
+        // the binding that reads it keeps it too.
+        if (!ts.isArrayLiteralExpression(init)) return false;
+        const elements = init.elements.nodes;
+        if (elements.some((element) => ts.isSpreadElement(element))) return false;
+        let changed = false;
+        name.elements.nodes.forEach((el, index) => {
+          if (ts.isOmittedExpression(el) || el.name === undefined || el.dotDotDotToken) return;
+          if (el.initializer !== undefined || !ts.isIdentifier(el.name)) return;
+          const symbol = symbolOf(el.name);
+          if (!symbol || optionalSymbols.has(symbol)) return;
+          const element = elements[index];
+          if (element === undefined || !mayBeOptional(element)) return;
+          optionalSymbols.add(symbol);
+          provenance?.note("pattern-binding", el.name, init);
+          const read = this.mapTypeOf(this.typeOf(el.name));
+          if (!read || read.kind === "dyn" || read.kind === "void") {
+            changed = true;
+            return;
+          }
+          const widened =
+            read.kind === "union" ? this.withUndefinedArmOf(read) : this.withUndefinedArm(read);
+          if (widened) {
+            this.runtimeOptionalBindingTypes.set(symbol, widened);
+            const global = this.globalsBySymbol.get(symbol);
+            if (global) {
+              global.type = widened;
+              this.runtimeOptionalGlobals.add(global);
+            }
+          }
+          changed = true;
+        });
+        return changed;
+      }
       return scanPositions(
         name.elements.nodes.filter((el): el is ts.BindingElement => !ts.isOmittedExpression(el)),
         init,
@@ -16349,6 +16470,23 @@ export class Lowerer {
                 changed = true;
               }
             }
+          }
+        }
+        // `[a, b] = pair` writes the reads a pattern declaration binds, and a
+        // position the source can leave missing stores undefined whatever the
+        // checker says. The source itself need not be an optional read: a
+        // destructured position of an array is always an unchecked read.
+        if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isArrayLiteralExpression(node.left)
+        ) {
+          for (const target of destructuredAssignmentTargets(node.left, node.right)) {
+            const symbol = symbolOf(target);
+            if (!symbol || optionalSymbols.has(symbol)) continue;
+            optionalSymbols.add(symbol);
+            provenance?.note("destructured-binding", target, node.right);
+            changed = true;
           }
         }
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {

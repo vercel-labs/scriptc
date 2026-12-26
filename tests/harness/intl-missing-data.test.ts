@@ -26,6 +26,7 @@ function attempt(label: string, run: () => string): void {
 attempt("number", () => (1234.5).toLocaleString());
 attempt("date", () => new Date(0).toLocaleString());
 attempt("time", () => new Date(0).toLocaleTimeString());
+attempt("supported", () => JSON.stringify(Intl.NumberFormat.supportedLocalesOf(["de"])));
 try {
   const text = (42).toLocaleString();
   console.log("direct", text);
@@ -60,6 +61,7 @@ test.skipIf(process.platform !== "linux" || process.arch !== "x64")(
           "number caught true true",
           "date caught true true",
           "time caught true true",
+          "supported caught true true",
           "direct caught",
           "after",
           "",

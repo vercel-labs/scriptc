@@ -459,6 +459,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "icu.dateTimeFormatFormat",
   "icu.dateToLocale",
   "icu.dateToLocaleDyn",
+  "icu.numberFormatSupportedLocalesOf",
+  "icu.dateTimeFormatSupportedLocalesOf",
   // Reads a computed locales value's locale-list length, which may run a
   // getter and throw, and raises Node's TypeError and RangeError.
   "icu.localeValue",

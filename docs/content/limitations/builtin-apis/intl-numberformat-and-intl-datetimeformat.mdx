@@ -3,7 +3,8 @@
   `Number.prototype.toLocaleString`, `Date.prototype.toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` take a locale and options and build the same formatters.
   The locale is the default locale (no argument, or `undefined`) or one string tag — a literal, a variable, or any expression of type `string` or `string | undefined` — which the runtime validates with ECMA-402's grammar (a malformed tag throws Node.js's `RangeError`), then negotiates against ICU's locales the way Node.js's best-fit matcher does, falling back to the default locale.
   A list of locales is refused.
-  `formatRange`, `formatRangeToParts`, `resolvedOptions`, `supportedLocalesOf`, detached `format` methods, BigInt and numeric-string inputs, and the `calendar` and `numberingSystem` options of `Intl.DateTimeFormat` are unsupported.
+  `formatRange`, `formatRangeToParts`, `resolvedOptions`, detached `format` methods, BigInt and numeric-string inputs, and the `calendar` and `numberingSystem` options of `Intl.DateTimeFormat` are unsupported.
+  `Intl.NumberFormat.supportedLocalesOf` and `Intl.DateTimeFormat.supportedLocalesOf` take a locale list and answer the tags ICU has data for, canonicalized and deduplicated as Node.js answers them, with Node.js's `TypeError` and `RangeError` for a malformed tag, a null options object and an unknown `localeMatcher`.
   `Intl.ListFormat` compiles with its `localeMatcher`, `type` and `style` options, `format()` and `formatToParts()`; the list is an iterable whose elements must already be strings, and an element of any other type throws Node.js's `TypeError`, quoting the value the way Node.js does.
   `resolvedOptions` is unsupported, and the constructor has no call form (TypeScript rejects it, and the call throws in Node.js).
   The other `Intl` constructors (`Collator`, `PluralRules`, `RelativeTimeFormat`, `DisplayNames`, `DurationFormat`, `Locale`) and `localeCompare` with a locale argument are unsupported.

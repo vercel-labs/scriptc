@@ -75,4 +75,6 @@ export const icuSignatures = defineLibFnSignatures({
    * available locales, as Node answers. The segmenter iterates grapheme,
    * word or sentence segments. +1 handle. */
   "icu.segmenterNew": { argTypes: [DYN, DYN], result: DYN },
+  "icu.numberFormatSupportedLocalesOf": { argTypes: [DYN, DYN], result: DYN },
+  "icu.dateTimeFormatSupportedLocalesOf": { argTypes: [DYN, DYN], result: DYN },
 });

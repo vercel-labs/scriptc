@@ -26,7 +26,8 @@ for (const { file, fullName, entry } of verdict.quarantined)
       `${entry.expires} (owner ${entry.owner}: ${entry.reason}).`,
   );
 if (!verdict.pass) {
-  for (const failure of verdict.failed) console.log(`::error::${failure.file} > ${failure.fullName} failed`);
+  for (const failure of verdict.failed)
+    console.log(`::error::${failure.file} > ${failure.fullName} failed`);
   for (const other of verdict.other) console.log(`::error::${other}`);
   process.exit(1);
 }

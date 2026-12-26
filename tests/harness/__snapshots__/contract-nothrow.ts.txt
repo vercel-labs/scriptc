@@ -25,7 +25,7 @@ contract-nothrow.ts:21:54 - error SC7001: 'apply' is declared NoThrow but may th
 
   hint: remove the throwing operation from the path (or the recursion), catch it with try/catch, or remove NoThrow
 
-contract-nothrow.ts:28:31 - error SC7001: 'width' is declared NoThrow but may throw: throws TypeError: Cannot read properties of undefined (reading 'length') at contract-nothrow.ts:29:10 (parameter 'text' is compiled as string | undefined: the argument at contract-nothrow.ts:34:19 can be missing)
+contract-nothrow.ts:28:31 - error SC7001: 'width' is declared NoThrow but may throw: throws TypeError: Cannot read properties of undefined (reading 'length') at contract-nothrow.ts:29:10 (parameter 'text' is compiled as string | undefined: a value that can be missing reaches it from the element read 'words[0]' at contract-nothrow.ts:34:19, through 'width' at contract-nothrow.ts:34:13)
 
   27 | // parameter is compiled as `string | undefined` and the read can throw.
   28 | function width(text: string): NoThrow<number> {

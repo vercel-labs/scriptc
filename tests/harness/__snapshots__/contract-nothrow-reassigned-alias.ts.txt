@@ -1,0 +1,17 @@
+contract-nothrow-reassigned-alias.ts:5:33 - error SC7001: 'widthOf' is declared NoThrow but may throw: throws TypeError: Cannot read properties of undefined (reading 'length') at contract-nothrow-reassigned-alias.ts:6:10 (parameter 'text' is compiled as string | undefined: a value that can be missing reaches it from the element read 'words[1]' at contract-nothrow-reassigned-alias.ts:16:21, through 'measure' at contract-nothrow-reassigned-alias.ts:16:13 and 'widthOf' at contract-nothrow-reassigned-alias.ts:12:10)
+
+  4 | 
+  5 | function widthOf(text: string): NoThrow<number> {
+    |                                 ^~~~~~~~~~~~~~~
+  6 |   return text.length;
+
+  hint: remove the throwing operation from the path (or the recursion), catch it with try/catch, or remove NoThrow
+
+contract-nothrow-reassigned-alias.ts:18:35 - error SC7001: 'firstChar' is declared NoThrow but may throw: throws TypeError: Cannot read properties of undefined (reading '0') at contract-nothrow-reassigned-alias.ts:19:10 (parameter 'text' is compiled as string | undefined: a value that can be missing reaches it from the forEach callback parameter 'name' at contract-nothrow-reassigned-alias.ts:22:16, through 'firstChar' at contract-nothrow-reassigned-alias.ts:25:15)
+
+  17 | 
+  18 | function firstChar(text: string): NoThrow<string> {
+     |                                   ^~~~~~~~~~~~~~~
+  19 |   return text[0]!;
+
+  hint: remove the throwing operation from the path (or the recursion), catch it with try/catch, or remove NoThrow

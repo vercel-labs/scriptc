@@ -200,7 +200,7 @@ static void scr_net_test_listen(ScrNetServer *s, const char *path, bool readable
   if (readable_all) scr_dyn_obj_set(opts, "readableAll", 11, scr_dyn_new_bool(true));
   if (writable_all) scr_dyn_obj_set(opts, "writableAll", 11, scr_dyn_new_bool(true));
   scr_str_release(name);
-  scr_net_listen_dyn(s, opts, NULL, NULL, NULL, NULL, NULL);
+  scr_net_listen_dyn(s, opts, NULL, NULL, 1, NULL, NULL, NULL);
   scr_dyn_release(opts);
 }
 

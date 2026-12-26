@@ -66,6 +66,7 @@ import {
 } from "../../../ir/ir.js";
 import { typeKey } from "../../type-mapper.js";
 import { lowerProcessLoadEnvFile } from "./environment.js";
+import { lowerProcessExecve } from "./process.js";
 import { withIgnoredArguments } from "./call-arguments.js";
 import {
   lowerFsWatchCall,
@@ -137,6 +138,7 @@ export function lowerBuiltinModuleCall(
   }
   if (bi.module === "process" && bi.member === "loadEnvFile")
     return lowerProcessLoadEnvFile(lowerer, expr);
+  if (bi.module === "process" && bi.member === "execve") return lowerProcessExecve(lowerer, expr);
   if (bi.module === "buffer" && ["isAscii", "isUtf8", "transcode"].includes(bi.member)) {
     return lowerBufferEncodingCall(lowerer, expr, bi, fn, loc);
   }

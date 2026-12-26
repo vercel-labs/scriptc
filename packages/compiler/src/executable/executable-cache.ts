@@ -100,7 +100,10 @@ export interface EarlyExecutableNativeFeatures {
   /** A function's inherited member shadowed by an own data property:
    * SCR_FN_MEMBER_PROPS. */
   fnMemberProps?: boolean;
+  /** The Proxy build of scr_json.c (scr_dyn_proxy.c). */
+  nativeProxy?: boolean;
   fsBytesWrites?: boolean;
+  fspAsync?: boolean;
   strdecDyn?: boolean;
   processExtras?: boolean;
   /** Error-taking write completion callbacks: SCR_STREAM_WRITE_ERRORS. */

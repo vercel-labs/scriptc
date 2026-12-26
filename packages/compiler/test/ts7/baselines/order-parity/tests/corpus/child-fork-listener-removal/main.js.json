@@ -1,1 +1,6 @@
-{"order":["<repo>/tests/corpus/child-fork-listener-removal/main.js"],"diags":[]}
+{
+ "order": [
+  "<repo>/tests/corpus/child-fork-listener-removal/main.js"
+ ],
+ "diags": []
+}

@@ -80,6 +80,8 @@ const FRESH_METHODS = new Set([
  * array becomes a native array again. */
 export class ArrayOwnership {
   private references: Map<string, ts.Node[]> | null = null;
+  /** The references of each name asked about, by the symbol they resolve to. */
+  private readonly symbolReferences = new Map<string, Map<ts.Symbol, ts.Node[]>>();
   /** Object spreads, which copy every own field out. */
   private readonly copiedObjects: ts.Expression[] = [];
   /** Object destructuring patterns by the property names they read; ""
@@ -183,12 +185,27 @@ export class ArrayOwnership {
   }
 
   private computeOwned(root: Root): boolean {
-    const references = this.index().get(root.name) ?? [];
-    for (const reference of references) {
-      if (this.host.symbolOf(reference) !== root.symbol) continue;
+    for (const reference of this.referencesOf(root))
       if (!this.ownedUse(reference, root)) return false;
-    }
     return root.field === null || this.unexposed(root, root.field);
+  }
+
+  /** Every reference to the root's symbol. A name's references are resolved
+   * once for all the symbols that share the name. */
+  private referencesOf(root: Root): readonly ts.Node[] {
+    let bySymbol = this.symbolReferences.get(root.name);
+    if (bySymbol === undefined) {
+      bySymbol = new Map<ts.Symbol, ts.Node[]>();
+      for (const reference of this.index().get(root.name) ?? []) {
+        const symbol = this.host.symbolOf(reference);
+        if (symbol === null) continue;
+        const list = bySymbol.get(symbol);
+        if (list) list.push(reference);
+        else bySymbol.set(symbol, [reference]);
+      }
+      this.symbolReferences.set(root.name, bySymbol);
+    }
+    return bySymbol.get(root.symbol) ?? [];
   }
 
   private ownedUse(reference: ts.Node, root: Root): boolean {

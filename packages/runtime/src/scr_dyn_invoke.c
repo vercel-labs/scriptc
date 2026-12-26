@@ -2142,7 +2142,9 @@ static ScrDyn *scr_dyn_invoke_impl(
    * other Promise.prototype name is `then`-adjacent sugar JS doesn't
    * have, so the not-a-function answer IS the JS answer. */
   if (recv->kind == SCR_DYN_PROMISE) {
-#ifdef SCR_LIB
+#if defined(SCR_LIB) && !defined(SCR_HOST_LOOP)
+    /* The async_free library archive carries no promise unit; a host-loop
+     * library links it and answers then/catch/finally through it. */
     scr_trap("scriptc: promise dispatch is unavailable in library mode\n");
 #else
     if ((mid == DYN_M_then)) {
@@ -2378,10 +2380,24 @@ static ScrDyn *dyn_prototype_link(ScrDyn *value, bool *builtin_tail) {
     *builtin_tail = true;
     return NULL;
   case SCR_DYN_PROXY: {
+    /* A revoked Proxy has no handler: Node throws before any prototype
+     * link is asked for. */
+    if (value->v.proxy.handler == NULL) {
+      scr_dyn_proxy_revoked("getPrototypeOf");
+      return NULL;
+    }
     ScrDyn *trap = scr_dyn_obj_read(value->v.proxy.handler, "getPrototypeOf", 14);
     bool none = !trap || trap->kind == SCR_DYN_UNDEF || trap->kind == SCR_DYN_NULL;
     scr_dyn_release(trap);
     if (scr_exc_pending()) return NULL;
+    /* The read above runs the handler's own getter for the trap, which can
+     * revoke the Proxy the walk is reading. Node validates the Proxy again
+     * before it reads the target, so the walk reports the revocation
+     * instead of reaching a target that is gone. */
+    if (value->v.proxy.handler == NULL) {
+      scr_dyn_proxy_revoked("getPrototypeOf");
+      return NULL;
+    }
     if (none) return scr_dyn_get_prototype_for_identity(value->v.proxy.target);
     scr_dyn_proxy_unsupported("getPrototypeOf traps");
     return NULL;

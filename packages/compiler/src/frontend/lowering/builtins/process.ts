@@ -2785,6 +2785,29 @@ export function lowerProcessProperty(
   return null;
 }
 
+/** process.execve(file[, args[, env]]): POSIX execve(2) behind Node's
+ * validation ladder, which the runtime runs itself, so the three values cross
+ * as checked-dynamic values and an omitted one as undefined. The call answers
+ * only when it throws, because a replaced image never returns. */
+export function lowerProcessExecve(lowerer: Lowerer, call: ts.CallExpression): IrExpr {
+  const nodes = call.arguments.nodes;
+  if (nodes.slice(0, 3).some(ts.isSpreadElement)) {
+    lowerer.noLowering("process.execve with a spread argument", call);
+  }
+  const loc = locOf(call);
+  const arg = (index: number): IrExpr => {
+    const node = nodes[index];
+    return node ? lowerer.lowerExprExpecting(node, DYN) : dynUndefinedExpr(loc);
+  };
+  return withIgnoredArguments(lowerer, [arg(0), arg(1), arg(2)], nodes.slice(3), (args) => ({
+    kind: "libCall",
+    fn: "process.execve",
+    args,
+    type: VOID,
+    loc,
+  }));
+}
+
 /** `process.exit(code)` / `process.cwd()` → libCall. The fallback
  * declaration makes exit's code required; @types/node declares it
  * optional. A bare `process.exit()` uses the current exitCode, or zero
@@ -2955,6 +2978,7 @@ export function lowerProcessMethodCall(
   }
   if (directProcessMember === "send") return lowerProcessIpcSend(lowerer, call);
   if (directProcessMember === "disconnect") return lowerProcessIpcDisconnect(lowerer, call);
+  if (directProcessMember === "execve") return lowerProcessExecve(lowerer, call);
   // process.stdout.write(s[, encoding][, callback]) and stderr's twin:
   // raw bytes, no newline or formatting. stdout shares console.log's
   // promptly-submitted stream, preserving source order. Node's boolean
@@ -3934,6 +3958,30 @@ export function lowerProcessMethodCall(
         kind: "libCall",
         fn: isOff ? "process.offWarning" : "process.onWarning",
         args: [cb],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "workerMessage" && (member === "on" || member === "once" || isOff)) {
+      if (isPrepend) {
+        lowerer.noLowering(
+          'process.prependListener("workerMessage", ...)',
+          call,
+          "prependListener is supported for signals, 'exit', and 'uncaughtException' (register this family with on/once)",
+        );
+      }
+      if (!resultIsDiscarded(call)) {
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          "chaining process listener registration (the result is void here — register each listener as its own statement)",
+        );
+      }
+      const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
+      return {
+        kind: "libCall",
+        fn: isOff ? "process.offWorkerMessage" : "process.onWorkerMessage",
+        args: isOff ? [cb] : [cb, boolLit(member === "once", loc)],
         type: VOID,
         loc,
       };

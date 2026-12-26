@@ -225,6 +225,11 @@ export const processSignatures = defineLibFnSignatures({
    * disposition (Node's dump names its own frames, so the compiled binary
    * raises the signal without it). Never returns. */
   "process.abort": { argTypes: [], result: VOID },
+  /** process.execve(file[, args[, env]]): POSIX execve(2) behind Node's
+   * validation ladder, with the three values crossing as checked-dynamic
+   * values. Never returns: the image is replaced, or a failed call reports
+   * and aborts. */
+  "process.execve": { argTypes: [DYN, DYN, DYN], result: VOID },
   /** process.finalization: the stable register/registerBeforeExit/
    * unregister object (fresh +1 reference to one cached value). */
   "process.finalization": { argTypes: [], result: DYN },
@@ -429,6 +434,8 @@ export const processSignatures = defineLibFnSignatures({
    * then the listeners. */
   "process.onWarning": { argTypes: [DYN], result: VOID },
   "process.offWarning": { argTypes: [DYN], result: VOID },
+  "process.onWorkerMessage": { argTypes: [DYN, BOOL], result: VOID },
+  "process.offWorkerMessage": { argTypes: [DYN], result: VOID },
   /** process.emit(event, ...args): Node's EventEmitter emit on process,
    * for the events whose listeners cross as checked-dynamic callbacks. The
    * event name and its argument vector arrive as checked values; the

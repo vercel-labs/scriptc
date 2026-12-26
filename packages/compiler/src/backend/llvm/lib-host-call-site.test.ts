@@ -93,3 +93,57 @@ test("a thread-instanced library declares the state thread-local", () => {
   const llvm = emitLlvmModule(moduleFor(true));
   expect(llvm).toContain("@scr_library_host_state = external thread_local global %ScrLibHostState");
 });
+
+/** The same library as a host-loop one, with one function that calls itself
+ * other than in tail position: its recursion gets a stack check. */
+function recursiveModule(threadInstances: boolean): IrModule {
+  const mod = moduleFor(threadInstances);
+  return {
+    ...mod,
+    lib: {
+      ...mod.lib!,
+      hostLoop: {
+        initSymbol: "hc_init_loop",
+        stepSymbol: "hc_step_loop",
+        nextDeadlineSymbol: "hc_next_deadline",
+        pollFdsSymbol: "hc_poll_fds",
+        shutdownSymbol: "hc_shutdown_loop",
+      },
+    },
+    functions: [
+      ...mod.functions,
+      {
+        name: "walk",
+        params: [],
+        returnType: F64,
+        locals: [],
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "bin",
+              op: "+",
+              left: { kind: "numLit", value: 1, type: F64, loc },
+              right: { kind: "call", callee: "walk", args: [], type: F64, loc },
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  };
+}
+
+test("the stack guard a host-loop library reads carries the runtime's thread-localness", () => {
+  const triple = "x86_64-unknown-linux-gnu";
+  const classic = emitLlvmModule(recursiveModule(false), { targetTriple: triple });
+  expect(classic).toContain("@scr_stack_guard = external global ptr");
+  // The runtime compiles the guard with SCR_TL, which a thread-instanced
+  // (instance_per_thread) archive makes thread-local: a declaration without
+  // thread_local fails to link against it.
+  const threadInstanced = emitLlvmModule(recursiveModule(true), { targetTriple: triple });
+  expect(threadInstanced).toContain("@scr_stack_guard = external thread_local global ptr");
+});

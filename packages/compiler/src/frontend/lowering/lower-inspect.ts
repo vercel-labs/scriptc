@@ -2193,6 +2193,18 @@ export function typeReachesCustomInspect(lowerer: Lowerer, t: IrType): boolean {
   return walk(t);
 }
 
+function typeReachesBytes(lowerer: Lowerer, t: IrType): boolean {
+  const seen = new Set<string>();
+  const walk = (u: IrType): boolean => {
+    const k = typeKey(u);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    if (u.kind === "bytes") return true;
+    return typeConstituents(lowerer, u).some(walk);
+  };
+  return walk(t);
+}
+
 /** Whether a `t` value can reach a TextEncoder or TextDecoder, whose
  * handles print through Node's custom inspectors. */
 function typeReachesTextCodec(lowerer: Lowerer, t: IrType): boolean {
@@ -4802,15 +4814,8 @@ export function lowerInspectValue(
       lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(valueNode)),
     );
     const isBuffer = isBufferTypeName(tname);
-    if (dir && isBuffer) {
-      lowerer.noLowering(
-        `console.dir of '${tname}' values`,
-        valueNode,
-        "console.dir disables custom inspection, and the typed-array rendering it falls back to has no lowering yet — use console.log",
-      );
-    }
     const options = parseInspectOptions(lowerer, optionsNode, false, dir);
-    if (!isBuffer) {
+    if (!isBuffer || dir) {
       // A numeric typed array or a DataView: Uint8Array(n) [ ... ] and
       // DataView { ... } under the depth and layout options.
       return withInspectLayout(
@@ -4822,7 +4827,9 @@ export function lowerInspectValue(
           kind: "libCall",
           fn:
             value.type.kind === "bytes" && value.type.elem === "u8"
-              ? "insp.bytes"
+              ? dir
+                ? "insp.bytesPlain"
+                : "insp.bytes"
               : "insp.typedArray",
           args: [input, numLit(0, loc), numLit(options.depth, loc)],
           type: STRING,
@@ -4857,7 +4864,8 @@ export function lowerInspectValue(
   const reachesCustom =
     typeReachesCustomInspect(lowerer, value.type) ||
     typeReachesDyn(lowerer, value.type) ||
-    typeReachesTextCodec(lowerer, value.type);
+    typeReachesTextCodec(lowerer, value.type) ||
+    typeReachesBytes(lowerer, value.type);
   const depthContext = reachesCustom && depth === Infinity && options.depthKind !== 1;
   const customContext = reachesCustom && !options.customInspect;
   if (depthContext || customContext) {

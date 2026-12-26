@@ -1,0 +1,59 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-basic",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "hl_",
+    "init_symbol": "hl_init",
+    "sink_register_symbol": "hl_set_panic_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null
+  },
+  "host_loop": {
+    "init_symbol": "hl_loop_init",
+    "step_symbol": "hl_loop_step",
+    "next_deadline_symbol": "hl_loop_next_deadline",
+    "poll_fds_symbol": "hl_loop_poll_fds",
+    "wait_handles_symbol": null,
+    "shutdown_symbol": "hl_loop_shutdown"
+  },
+  "exports": [
+    {
+      "export": "start",
+      "symbol": "hl_start",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "drain",
+      "symbol": "hl_drain",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "later",
+      "symbol": "hl_later",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "refresh",
+      "symbol": "hl_refresh",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "stuck",
+      "symbol": "hl_stuck",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "micThrow",
+      "symbol": "hl_mic_throw",
+      "params": [],
+      "returns": "void"
+    }
+  ]
+}

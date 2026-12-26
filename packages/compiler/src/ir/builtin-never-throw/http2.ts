@@ -37,6 +37,7 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   // Copies the values a name has in a string pairs array.
   "http2.pairsValues",
   "http2.sessionOnAltsvc",
+  "http2.serverOnUnknownProtocol",
   "http2.sessionOnOrigin",
   "http2.statusMessageUnsupported",
   "http2.statusMessageRead",
@@ -70,4 +71,5 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   "http2.sessionOnTimeout",
   "http2.sessionRef",
   "http2.sessionUnref",
+  "http2.sensitiveSymbol",
 ];

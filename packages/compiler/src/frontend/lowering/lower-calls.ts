@@ -1,5 +1,6 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
+import { lowerEventEmitterAsyncResourceMethodCall } from "./builtins/async-context.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
@@ -76,6 +77,7 @@ import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
+import { fsDirCalleeOf, type FsDirMember } from "../fs-dir-import.js";
 import {
   islandArgument,
   lowerIslandSuperCall,
@@ -98,6 +100,7 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
+import { lowerNativeProxyRevocable } from "./expressions/native-proxy.js";
 import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import {
   isZlibStreamMember,
@@ -452,7 +455,11 @@ import {
   genericCallInstance,
 } from "./generic-functions.js";
 
-import { codeGenerationCalleeOf, lowerCodeGenerationCall } from "./code-generation.js";
+import {
+  codeGenerationCalleeOf,
+  lowerCodeGenerationCall,
+  lowerReturnThisProbeCall,
+} from "./code-generation.js";
 import { lowerRecordInheritedCall } from "./record-inherited.js";
 import { builtinConstructorNames, builtinConstructorText } from "./held-constructors.js";
 import { fenceDatePrototypeWriteCall } from "./expressions/property-access.js";
@@ -1030,6 +1037,13 @@ function callableHybridClosure(lowerer: Lowerer, value: IrExpr): IrExpr | null {
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
+  // `Function("return this")()`: the receiver-free immediate call of the
+  // global-object probe answers the global object (code-generation.ts). A
+  // probe whose result escapes keeps Node's EvalError below.
+  {
+    const probe = lowerReturnThisProbeCall(lowerer, expr);
+    if (probe !== null) return probe;
+  }
   // node:cluster's own event registration (`cluster.on('exit', ...)`) is a
   // method of the exports object, not one of the module's named exports, so
   // it is claimed before the checked-dynamic member path can read the
@@ -1166,6 +1180,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     if (object) return object;
   }
 
+  // Proxy.revocable(target, handler): the same argument lowering as
+  // `new Proxy`, answered as a checked-dynamic { proxy, revoke } object.
+  if (
+    ts.isPropertyAccessExpression(expr.expression) &&
+    expr.expression.name.text === "revocable" &&
+    ts.isIdentifier(expr.expression.expression) &&
+    expr.expression.expression.text === "Proxy" &&
+    lowerer.isStdlibGlobal(expr.expression.expression, "Proxy")
+  ) {
+    return lowerNativeProxyRevocable(lowerer, expr);
+  }
+
   // `EventEmitter.call(this)` in a constructor function: the untyped
   // EventEmitter constructor initializes the receiver.
   const builtinClassCall = lowerBuiltinClassCall(lowerer, expr);
@@ -1201,6 +1227,12 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   {
     const codeGeneration = codeGenerationCalleeOf(lowerer, expr.expression);
     if (codeGeneration !== null) return lowerCodeGenerationCall(lowerer, expr, codeGeneration);
+  }
+  // @scriptc/fs-dir: descriptor-relative filesystem calls the compiler owns
+  // (fs-dir-import.ts). The module is internal; its Node.js body never runs.
+  {
+    const dir = fsDirCalleeOf(lowerer.program, expr.expression);
+    if (dir !== null) return lowerFsDirCall(lowerer, expr, dir, loc);
   }
   // @scriptc/node call/callSync: a call into the Node island helper
   // (lower-node-island.ts).
@@ -2562,6 +2594,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           loc,
         };
       }
+    }
+  }
+  {
+    const wrapped = withoutParenthesesTypeWrappers(expr.expression);
+    if (
+      wrapped !== expr.expression &&
+      ts.isPropertyAccessExpression(wrapped) &&
+      !wrapped.questionDotToken &&
+      lowerer.stdlibGlobalMember(wrapped, "process") === "execve"
+    ) {
+      const viaProcess = lowerer.lowerProcessMethodCall(expr, wrapped);
+      if (viaProcess) return viaProcess;
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
@@ -15650,6 +15694,10 @@ function lowerObjectMethodCallOn(
     const stream = lowerStreamMethodCall(lowerer, call, access, info);
     if (stream) return stream;
   }
+  if (!found) {
+    const asyncDestroy = lowerEventEmitterAsyncResourceMethodCall(lowerer, call, access);
+    if (asyncDestroy !== null) return asyncDestroy;
+  }
   // The EventEmitter surface: API-named calls on emitter-rooted
   // receivers lower through the emitter spoke (subclass members with
   // these names are fenced at collection, so `found` never shadows).
@@ -17271,4 +17319,42 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+/** `@scriptc/fs-dir` calls: the descriptor is evaluated first, then the name,
+ *  and the runtime call takes them in that order. `mode` is Node's 0o666
+ *  default when the program leaves it out. */
+function lowerFsDirCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  member: FsDirMember,
+  loc: SrcLoc,
+): IrExpr {
+  const args = call.arguments.nodes;
+  const dirOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, F64);
+  const textOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, STRING);
+  switch (member) {
+    case "openDirNoFollow":
+      return { kind: "libCall", fn: "fs.dirOpenNoFollow", args: [textOf(0)], type: F64, loc };
+    case "openChild":
+      return {
+        kind: "libCall",
+        fn: "fs.dirOpenChild",
+        args: [dirOf(0), textOf(1), dirOf(2), args.length > 3 ? dirOf(3) : numLit(0o666, loc)],
+        type: F64,
+        loc,
+      };
+    case "names": {
+      const type: IrType = { kind: "array", elem: STRING };
+      return { kind: "libCall", fn: "fs.dirNames", args: [dirOf(0)], type, loc };
+    }
+    case "childKind":
+      return {
+        kind: "libCall",
+        fn: "fs.dirChildKind",
+        args: [dirOf(0), textOf(1)],
+        type: F64,
+        loc,
+      };
+  }
 }

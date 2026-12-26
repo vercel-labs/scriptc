@@ -119,7 +119,9 @@ static ScrStr *scr_fs_blob_type(const ScrDyn *options) {
  * classify a value the way Node's does at the call they protect. */
 static bool scr_fs_blob_options_is_object(const ScrDyn *options) {
   const ScrDyn *value = options;
-  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
+  while (value != NULL && value->kind == SCR_DYN_PROXY)
+    value = scr_dyn_proxy_target(value, "IsArray");
+  if (value == NULL) return false;
   switch (value->kind) {
     case SCR_DYN_OBJ:
     case SCR_DYN_BYTES:
@@ -144,8 +146,11 @@ static bool scr_fs_blob_options_is_object(const ScrDyn *options) {
  * rejected value is named directly: an array and a primitive have no program
  * code the Received tail could run. */
 static void scr_fs_blob_options_type_fail(const ScrDyn *options) {
+  if (scr_exc_pending()) return;
   const ScrDyn *target = options;
-  while (target->kind == SCR_DYN_PROXY) target = target->v.proxy.target;
+  while (target != NULL && target->kind == SCR_DYN_PROXY)
+    target = scr_dyn_proxy_target(target, "IsArray");
+  if (target == NULL) return;
   if (target->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("options", "of type object", target);
     return;

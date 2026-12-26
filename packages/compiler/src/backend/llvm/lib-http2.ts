@@ -115,6 +115,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.createServer": "scr_http2_create_server",
     "http2.createServerOpts": "scr_http2_create_server_opts",
     "http2.sessionRequest": "scr_http2_session_request",
+    "http2.sensitiveSymbol": "scr_http2_sensitive_symbol",
     "http2.sessionDestroy": "scr_http2_session_destroy",
     "http2.sessionSetLocalWindowSize": "scr_http2_session_set_local_window_size",
     "http2.serverUpdateSettings": "scr_http2_server_update_settings",
@@ -214,6 +215,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         ...rawBytes(host, args[0]!),
         ...rawBytes(host, args[1]!),
         a[2]!,
+        a[3]!,
       ]);
     case "http2.createSecureServerH2Req":
       return finishRuntimeCall(host, e, "scr_http2_create_secure_server_req", [
@@ -221,6 +223,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         ...rawBytes(host, args[1]!),
         ...requestHandler(host, args[2]!),
         a[3]!,
+        a[4]!,
       ]);
     case "http2.createSecureServer":
     case "http2.createSecureServerReq":
@@ -235,6 +238,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         ...handler,
         ...sni,
         a[e.fn === "http2.createSecureServer" ? 2 : 3]!,
+        a[e.fn === "http2.createSecureServer" ? 3 : 4]!,
       ]);
     }
     case "http2.performServerHandshake":
@@ -277,7 +281,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         e.fn === "http2.streamRespondWithFile"
           ? "scr_http2_stream_respond_with_file"
           : "scr_http2_stream_respond_with_fd",
-        [...a.slice(0, 10)],
+        [...a.slice(0, 12)],
       );
     }
     case "http2.sessionClose":
@@ -459,6 +463,10 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
       break;
     case "http2.streamOnAborted":
       runtime = "scr_http2_stream_on_aborted";
+      break;
+    case "http2.serverOnUnknownProtocol":
+      runtime = "scr_http2_server_on_unknown_protocol";
+      thunk = arity === 0 ? "scr_net_conn_thunk0" : "scr_net_conn_thunk_sock";
       break;
     default:
       throw new InternalCompilerError(`unhandled HTTP/2 listener ${e.fn}`);

@@ -53,6 +53,10 @@ __attribute__((import_module("scriptc"), import_name("panic")))
 extern void scr_wasm_panic(const uint8_t *message, size_t length);
 #endif
 
+#ifdef SCR_HOST_LOOP
+bool scr_library_poisoned_check(void) { return scr_library_poisoned; }
+#endif
+
 void scr_library_set_sink(ScrLibSinkFn fn, void *ctx) {
   /* Latest registration wins; re-registration is permitted before a trap.
    * Deliberately NOT poison-guarded: a pure store, touching no runtime
@@ -300,6 +304,10 @@ static void scr_library_heap_abandon(void) {
  * NULL (never entered) renders as the empty symbol field. */
 static SCR_TL const char *scr_library_entry_symbol = NULL;
 
+#ifdef SCR_HOST_LOOP
+void scr_library_set_entry_symbol(const char *symbol) { scr_library_entry_symbol = symbol; }
+#endif
+
 /* Detected-trap classification: the runtime's trap sites self-classify
  * through their message conventions (the exact bytes the executable lane
  * prints), so the kind → code mapping keys on those prefixes. The codes are
@@ -331,8 +339,19 @@ static const char *scr_library_trap_code(const char *msg, size_t len) {
   return "SC4019"; /* other detected trap */
 }
 
+#ifdef SCR_HOST_LOOP
+void scr_host_loop_ops_shutdown_owner(void);
+#endif
+
 static _Noreturn void scr_library_trap_deliver(const char *msg, size_t len, uint64_t addr) {
   scr_library_poisoned = true;
+#ifdef SCR_HOST_LOOP
+  /* A poisoned instance keeps no reserved host-operation capacity: the
+   * host may abandon it without a loop_shutdown, and a few failures must
+   * not exhaust the process-wide registry for healthy instances. The
+   * teardown call is idempotent, so a later shutdown finds nothing left. */
+  scr_host_loop_ops_shutdown_owner();
+#endif
 #ifdef SCR_RC_AUDIT
   /* Before delivery: the sink may longjmp out of the entry, leaving the
    * heap it held live abandoned for good. Register those blocks as
@@ -434,8 +453,25 @@ static _Noreturn void scr_library_callback_reentry(const char *entry_symbol) {
   scr_trap_fmt("scriptc: library entry '%s' invoked from a host callback\n", entry_symbol);
 }
 
+#if defined(__wasi__)
+/* A Wasm host settles a host operation from inside its import callback
+ * and needs the allocator exports to pass bytes back. Those two ABI
+ * entries touch only the memory allocator, never program state, so they
+ * stay legal inside a callback; every ordinary export still traps. */
+static bool scr_library_allocator_entry(const char *entry_symbol) {
+  return entry_symbol != NULL &&
+         (strcmp(entry_symbol, "scriptc_alloc") == 0 ||
+          strcmp(entry_symbol, "scriptc_free") == 0);
+}
+#endif
+
 void scr_library_callback_entry_guard(const char *entry_symbol) {
+#if defined(__wasi__)
+  if (scr_library_host_state.cb_depth != 0 && !scr_library_allocator_entry(entry_symbol))
+    scr_library_callback_reentry(entry_symbol);
+#else
   if (scr_library_host_state.cb_depth != 0) scr_library_callback_reentry(entry_symbol);
+#endif
 }
 
 void scr_library_entry(bool reset_arena, const char *entry_symbol) {
@@ -444,8 +480,14 @@ void scr_library_entry(bool reset_arena, const char *entry_symbol) {
   * included) then reports the right symbol. */
   scr_library_entry_symbol = entry_symbol;
   /* Re-entry must win over poison and reset: no inner ABI entry may mutate
-   * globals, release arena data, collect, or replace state from a callback. */
+   * globals, release arena data, collect, or replace state from a callback.
+   * On WASI the allocator entries have no program state and are exempt. */
+#if defined(__wasi__)
+  if (scr_library_host_state.cb_depth != 0 && !scr_library_allocator_entry(entry_symbol))
+    scr_library_callback_reentry(entry_symbol);
+#else
   if (scr_library_host_state.cb_depth != 0) scr_library_callback_reentry(entry_symbol);
+#endif
   /* A poisoned library's entries abort deterministically — never through the
    * sink again (it received its exactly-once message when the trap fired),
    * never into a heap whose invariants already failed. */
@@ -539,6 +581,20 @@ void scr_library_bytes_out(ScrBytes *b, const uint8_t **out, size_t *out_len) {
   *out = b->data; /* elem is always u8 at the boundary (v1 bytes class) */
   *out_len = b->len;
 }
+
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+/* The host-loop export epilogue copies a returned bytes value before the
+ * return checkpoint runs. The checkpoint's microtasks can transfer or
+ * resize the returned view's ArrayBuffer, moving the storage out from
+ * under the pointer the host is about to receive; this snapshot owns
+ * plain storage the object-model registry cannot move. A view already
+ * detached when it reaches the boundary is a host-contract fault. */
+ScrBytes *scr_library_bytes_snapshot(ScrBytes *b) {
+  if (!scr_bytes_view_usable(b))
+    scr_trap("scriptc: library export returned a detached bytes view\n");
+  return scr_bytes_copy(b);
+}
+#endif
 
 ScrStr *scr_library_cstr_in(const char *p, const char *trap_msg) {
   if (p == NULL) scr_trap(trap_msg);

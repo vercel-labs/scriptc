@@ -5478,6 +5478,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   const provenance = psym === undefined ? null : provenanceOf(psym, ctx);
   const isStdlibInterface = (name: string): boolean =>
     provenance !== null && name === psymName && provenance.stdlibInterface;
+  // ProxyHandler<T>: a handler is a table of trap methods read through the
+  // checked-dynamic tree at construction and again on every operation, so
+  // the declared type holds a dynamic value rather than a record layout
+  // (an annotated handler literal then builds an ordinary dynamic object,
+  // and a class-instance or union-typed handler boxes as its capsule).
+  if (isStdlibInterface("ProxyHandler")) return DYN;
   // The async iteration protocols a `for await` source is annotated with
   // (and the older spelling of an async generator's iterator object). Node's
   // typings declare an interface named AsyncIterator too — the native handle
@@ -5539,6 +5545,30 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     )
   ) {
     return F64;
+  }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isClassDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return { kind: "object", className: RUNTIME_EMITTER_CLASS };
+  }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterReferencingAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isInterfaceDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return DYN;
   }
   // events.EventEmitter: the runtime-provided emitter base class (the
   // Error-hierarchy precedent — user subclasses resolved through the

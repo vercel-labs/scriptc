@@ -8,8 +8,8 @@
  * variable, or that holds a value computed at run time, needs nothing from
  * the compiler. The locale is decided here: the default locale (no
  * argument, or undefined) and the tags below. Locale negotiation over
- * other tags, lists of locales, and every formatter member but `format`
- * stay refused by name. */
+ * other tags, lists of locales, and the remaining formatter members stay
+ * refused by name. */
 import * as ts from "../../ts7/adapter.js";
 import type { Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
@@ -36,7 +36,7 @@ export type IntlFormatter = "NumberFormat" | "DateTimeFormat" | "ListFormat";
 export const INTL_DEFAULT_LOCALE = "\u0001scriptc-default-locale";
 
 export const INTL_FORMATTER_HINT =
-  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales and DateTimeFormat/ListFormat resolvedOptions remain unsupported; formatToParts, formatRange and formatRangeToParts compile for NumberFormat and DateTimeFormat, and NumberFormat resolvedOptions does";
+  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales and DateTimeFormat/ListFormat resolvedOptions remain unsupported; formatToParts compiles for NumberFormat, DateTimeFormat and ListFormat, formatRange and formatRangeToParts compile for NumberFormat and DateTimeFormat, and NumberFormat resolvedOptions does";
 
 /** The formatter interface of the standard library that `type` names, or
  * null. */
@@ -397,11 +397,11 @@ export function lowerIntlFormatterMethodCall(
       loc,
     };
   }
-  if (name === "formatToParts" && which === "NumberFormat") {
+  if (name === "formatToParts") {
     const args = call.arguments.nodes;
     if (args.length > 1 || args.some((arg) => ts.isSpreadElement(arg)))
       lowerer.noLowering(
-        `Intl.NumberFormat.prototype.formatToParts with ${args.length} arguments`,
+        `Intl.${which}.prototype.formatToParts with ${args.length} arguments`,
         call,
       );
     const receiver = lowerer.lowerExpr(access.expression);
@@ -425,39 +425,7 @@ export function lowerIntlFormatterMethodCall(
       kind: "dynInvoke",
       recv: receiver,
       method: "formatToParts",
-      calleeName: "Intl.NumberFormat.prototype.formatToParts",
-      args: [arg],
-      type: DYN,
-      loc,
-    };
-  }
-  if (name === "formatToParts" && which === "DateTimeFormat") {
-    const args = call.arguments.nodes;
-    if (args.length > 1 || args.some((arg) => ts.isSpreadElement(arg)))
-      lowerer.noLowering(
-        `Intl.DateTimeFormat.prototype.formatToParts with ${args.length} arguments`,
-        call,
-      );
-    const receiver = lowerer.lowerExpr(access.expression);
-    if (receiver.type.kind !== "dyn")
-      lowerer.badType(access.expression, lowerer.typeOf(access.expression));
-    const argNode = args[0];
-    const arg: IrExpr =
-      argNode === undefined
-        ? lowerer.coerceToExpected(
-            { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
-            DYN,
-          )
-        : (() => {
-            const value = lowerer.lowerExprExpecting(argNode, DYN);
-            if (value.type.kind === "void") lowerer.badType(argNode, lowerer.typeOf(argNode));
-            return value.type.kind === "dyn" ? value : lowerer.coerceInto(argNode, value, DYN);
-          })();
-    return {
-      kind: "dynInvoke",
-      recv: receiver,
-      method: "formatToParts",
-      calleeName: "Intl.DateTimeFormat.prototype.formatToParts",
+      calleeName: `Intl.${which}.prototype.formatToParts`,
       args: [arg],
       type: DYN,
       loc,

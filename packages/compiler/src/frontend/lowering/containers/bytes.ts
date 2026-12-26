@@ -881,70 +881,8 @@ export function lowerBytesStaticCall(
   }
   const node = call.arguments.nodes[0]!;
   const source = lowerer.lowerExpr(node);
-  if (call.arguments.nodes.length > 1) {
-    if (!["string", "array", "bytes"].includes(source.type.kind))
-      lowerer.noLowering("TypedArray.from mapper over this source representation", call);
-    const loc = locOf(call);
-    const key = `%builtin.${elem}.fromMapped`;
-    if (lowerer.liftedFnNamed(key) === undefined) {
-      const context = newFnCtx(false, null, null, bytesOf(elem));
-      lowerer.fnStack.push(context);
-      try {
-        const locals = ["source", "mapper", "receiver"].map((name) =>
-          lowerer.declareHiddenLocal(name, DYN),
-        );
-        const [input, mapper, receiver] = locals.map((local) => varRef(local.id, DYN, loc));
-        const collected = lowerCheckedArrayFrom(lowerer, input!, loc);
-        const mapped = lowerCheckedArrayFrom(
-          lowerer,
-          collected.result,
-          loc,
-          mapper!,
-          receiver!,
-          true,
-        );
-        // Consume the iterable before mapping, but validate the mapper first.
-        lowerer.liftedFns.push({
-          name: key,
-          params: locals.map((local) => ({ localId: local.id, name: local.name, type: DYN })),
-          returnType: bytesOf(elem),
-          locals: context.locals,
-          loc,
-          body: [
-            mapped.stmts[0]!,
-            ...collected.stmts,
-            ...mapped.stmts.slice(1),
-            {
-              kind: "return",
-              value: {
-                kind: "bytesNew",
-                source: mapped.result,
-                from: true,
-                type: bytesOf(elem),
-                loc,
-              },
-              loc,
-            },
-          ],
-        });
-      } finally {
-        lowerer.fnStack.pop();
-      }
-    }
-    return {
-      kind: "call",
-      callee: key,
-      args: [
-        lowerer.coerceInto(node, source, DYN),
-        lowerer.lowerExprExpecting(call.arguments.nodes[1]!, DYN),
-        call.arguments.nodes[2]
-          ? lowerer.lowerExprExpecting(call.arguments.nodes[2], DYN)
-          : dynUndefinedExpr(loc),
-      ],
-      type: bytesOf(elem),
-      loc,
-    };
-  }
+  if (call.arguments.nodes.length > 1)
+    return lowerBytesFromMapped(lowerer, call, elem, node, source);
   if (
     source.type.kind === "bytes" ||
     (source.type.kind === "array" && source.type.elem.kind === "f64")
@@ -957,6 +895,264 @@ export function lowerBytesStaticCall(
     from: true,
     type: bytesOf(elem),
     loc: locOf(call),
+  };
+}
+
+/** `%TypedArray%.from(source, mapFn)`: the two source kinds are read
+ * differently, and a value's kind is decided once, by the @@iterator method
+ * read, after the mapper's callability is tested (steps 3-4).
+ *
+ * - A real iterable is COLLECTED completely first (step 6) and its values
+ *   are mapped afterwards (step 10.b), so the mapper runs only once the
+ *   source is exhausted. A mapper that throws has already consumed the
+ *   source, and the collection closes the iterator, as `Array.from` does.
+ * - An array-like object has its `length` read ONCE (step 7.c) and the
+ *   result allocated (step 8) before the loop; then each element is read,
+ *   mapped, converted and stored in one step (steps 10.c-e). A mapper that
+ *   mutates a later element therefore has that element read afterwards, and
+ *   one that throws at index 0 has read only index 0.
+ *
+ * Both paths convert each mapped value with ToNumber (step 10.d.ii) — the
+ * store then wraps it to the element kind — and neither refuses a source
+ * representation, which is what a mapper over a `{ length: n }` table
+ * needs (#5646). */
+function lowerBytesFromMapped(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  elem: IrBytesElem,
+  node: ts.Expression,
+  source: IrExpr,
+): IrExpr {
+  const loc = locOf(call);
+  const type = bytesOf(elem);
+  const name = `%builtin.${elem}.fromMapped`;
+  if (lowerer.liftedFnNamed(name) === undefined) {
+    const context = newFnCtx(false, null, null, type);
+    lowerer.fnStack.push(context);
+    try {
+      const params = ["source", "mapper", "receiver"].map((param) => {
+        const local = lowerer.declareHiddenLocal(param, DYN);
+        return { local, ref: varRef(local.id, DYN, loc) };
+      });
+      const input = params[0]!.ref;
+      const mapper = params[1]!.ref;
+      const receiver = params[2]!.ref;
+      const dynOf = (value: IrExpr): IrExpr => lowerer.coerceToExpected(value, DYN);
+      // The iterable path (steps 5-6 and 10.b): read and invoke @@iterator
+      // once, collect every value from that iterator, then map.
+      const opened = lowerer.declareHiddenLocal("%fromOpened", DYN);
+      const openedRef = (): IrExpr => varRef(opened.id, DYN, loc);
+      const collect = lowerCheckedArrayFrom(
+        lowerer,
+        input!,
+        loc,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        openedRef(),
+      );
+      const map = lowerCheckedArrayFrom(lowerer, collect.result, loc, mapper, receiver, true);
+      // The array-like path (steps 7.c, 8 and 10.c-e): its slots are bound to
+      // locals, so `length` is read once and neither an element read nor the
+      // mapper call is duplicated by the ToLength and the mapping branch.
+      const raw = lowerer.declareHiddenLocal("%fromLength", F64);
+      const count = lowerer.declareHiddenLocal("%fromCount", F64);
+      const index = lowerer.declareHiddenLocal("%fromIndex", F64, true);
+      const element = lowerer.declareHiddenLocal("%fromValue", DYN);
+      const out = lowerer.declareHiddenLocal("%fromBytes", type);
+      const rawRef = (): IrExpr => varRef(raw.id, F64, loc);
+      const countRef = (): IrExpr => varRef(count.id, F64, loc);
+      const indexRef = (): IrExpr => varRef(index.id, F64, loc);
+      const elementRef = (): IrExpr => varRef(element.id, DYN, loc);
+      const outRef = (): IrExpr => varRef(out.id, type, loc);
+      // ToLength(Get(source, "length")): NaN and anything at or below 0 give
+      // 0, a value past 2^53 - 1 clamps there, and a fractional one floors.
+      const toLength: IrExpr = {
+        kind: "ternary",
+        cond: { kind: "bin", op: "!==", left: rawRef(), right: rawRef(), type: BOOL, loc },
+        then: numLit(0, loc),
+        else_: {
+          kind: "ternary",
+          cond: { kind: "bin", op: "<=", left: rawRef(), right: numLit(0, loc), type: BOOL, loc },
+          then: numLit(0, loc),
+          else_: {
+            kind: "ternary",
+            cond: {
+              kind: "bin",
+              op: ">=",
+              left: rawRef(),
+              right: numLit(Number.MAX_SAFE_INTEGER, loc),
+              type: BOOL,
+              loc,
+            },
+            then: numLit(Number.MAX_SAFE_INTEGER, loc),
+            else_: { kind: "libCall", fn: "math.floor", args: [rawRef()], type: F64, loc },
+            type: F64,
+            loc,
+          },
+          type: F64,
+          loc,
+        },
+        type: F64,
+        loc,
+      };
+      // Steps 10.c-e for one index: Get(arrayLike, ToString(k)), the mapper
+      // call (absent when the argument is undefined), ToNumber, then the
+      // element-kind store.
+      const store: IrStmt = {
+        kind: "bytesSet",
+        arr: outRef(),
+        index: indexRef(),
+        value: {
+          kind: "libCall",
+          fn: "dyn.toNumberCoerce",
+          args: [
+            {
+              kind: "ternary",
+              cond: { kind: "dynTest", test: "undefined", value: mapper, type: BOOL, loc },
+              then: elementRef(),
+              else_: {
+                kind: "dynCall",
+                callee: mapper,
+                receiver,
+                calleeName: "TypedArray.from mapper",
+                args: [elementRef(), dynOf(indexRef())],
+                type: DYN,
+                loc,
+              },
+              type: DYN,
+              loc,
+            },
+          ],
+          type: F64,
+          loc,
+        },
+        loc,
+      };
+      const readElement: IrStmt = {
+        kind: "varDecl",
+        localId: element.id,
+        init: {
+          kind: "dynKeyGet",
+          key: {
+            kind: "libCall",
+            fn: "dyn.toStringCoerce",
+            args: [dynOf(indexRef())],
+            type: STRING,
+            loc,
+          },
+          value: input,
+          type: DYN,
+          loc,
+        },
+        loc,
+      };
+      const arrayLike: IrStmt[] = [
+        {
+          kind: "varDecl",
+          localId: raw.id,
+          init: {
+            kind: "libCall",
+            fn: "dyn.toNumberCoerce",
+            args: [{ kind: "dynKeyGet", key: strLit("length", loc), value: input, type: DYN, loc }],
+            type: F64,
+            loc,
+          },
+          loc,
+        },
+        { kind: "varDecl", localId: count.id, init: toLength, loc },
+        // Step 8: the result is allocated before any element is read, so a
+        // length no typed array can hold throws before the mapper runs.
+        {
+          kind: "varDecl",
+          localId: out.id,
+          init: { kind: "bytesNew", source: countRef(), type, loc },
+          loc,
+        },
+        {
+          kind: "for",
+          init: { kind: "varDecl", localId: index.id, init: numLit(0, loc), loc },
+          cond: { kind: "bin", op: "<", left: indexRef(), right: countRef(), type: BOOL, loc },
+          update: {
+            kind: "assign",
+            localId: index.id,
+            value: {
+              kind: "bin",
+              op: "+",
+              left: indexRef(),
+              right: numLit(1, loc),
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+          body: [readElement, store],
+          loc,
+        },
+        { kind: "return", value: outRef(), loc },
+      ];
+      lowerer.liftedFns.push({
+        name,
+        params: params.map((param) => ({
+          localId: param.local.id,
+          name: param.local.name,
+          type: DYN,
+        })),
+        returnType: type,
+        locals: context.locals,
+        loc,
+        body: [
+          // Validate the mapper before the source is read (steps 3-4).
+          map.stmts[0]!,
+          // Read and invoke @@iterator once (steps 5-6): undefined falls through
+          // to the array-like path.
+          {
+            kind: "varDecl",
+            localId: opened.id,
+            init: { kind: "libCall", fn: "dyn.tryIterator", args: [input], type: DYN, loc },
+            loc,
+          },
+          {
+            kind: "if",
+            cond: {
+              kind: "unary",
+              op: "!",
+              operand: { kind: "dynTest", test: "undefined", value: openedRef(), type: BOOL, loc },
+              type: BOOL,
+              loc,
+            },
+            then: [
+              ...collect.stmts,
+              ...map.stmts.slice(1),
+              {
+                kind: "return",
+                value: { kind: "bytesNew", source: map.result, from: true, type, loc },
+                loc,
+              },
+            ],
+            else_: null,
+            loc,
+          },
+          ...arrayLike,
+        ],
+      });
+    } finally {
+      lowerer.fnStack.pop();
+    }
+  }
+  return {
+    kind: "call",
+    callee: name,
+    args: [
+      lowerer.coerceInto(node, source, DYN),
+      lowerer.lowerExprExpecting(call.arguments.nodes[1]!, DYN),
+      call.arguments.nodes[2]
+        ? lowerer.lowerExprExpecting(call.arguments.nodes[2], DYN)
+        : dynUndefinedExpr(loc),
+    ],
+    type,
+    loc,
   };
 }
 

@@ -452,7 +452,20 @@ ScrBytes *scr_bytes_new(ScrBytesElem elem, double n) {
     scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
     return NULL;
   }
-  return scr_bytes_alloc(elem, (size_t)t);
+  size_t len = (size_t)t;
+  size_t width = scr_bytes_elem_size(elem);
+  if (len > SIZE_MAX / width || len * width > ((size_t)1 << 32)) {
+    static const char msg[] = "Array buffer allocation failed";
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+    return NULL;
+  }
+  uint8_t *data = calloc(len ? len : 1, width);
+  if (!data) {
+    static const char msg[] = "Array buffer allocation failed";
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+    return NULL;
+  }
+  return scr_bytes_own(data, len, elem, len * width);
 }
 
 ScrBytes *scr_bytes_from_data(const uint8_t *data, size_t len) {

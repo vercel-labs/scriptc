@@ -16857,6 +16857,27 @@ ScrDyn *scr_dyn_array_from_iterator(const ScrDyn *source) {
   return checked;
 }
 
+/* GetMethod(source, @@iterator), opened once if present: the single @@iterator
+ * read %TypedArray%.from's mapper form makes to choose between its iterable
+ * path (collect every value from this iterator, then map) and its array-like
+ * path (read `length` once, then Get/map/coerce/store per element). Returns
+ * the checked iterator (+1), undefined (+1) when the method is null or
+ * undefined, or NULL with an exception pending. */
+ScrDyn *scr_dyn_try_iterator(const ScrDyn *source) {
+  ScrDyn *method = scr_iterator_method(source);
+  if (!method) return NULL;
+  if (method->kind == SCR_DYN_UNDEF || method->kind == SCR_DYN_NULL) {
+    scr_dyn_release(method);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  ScrDyn *iterator = scr_iterator_call(method, source, "value[Symbol.iterator]");
+  scr_dyn_release(method);
+  if (!iterator) return NULL;
+  ScrDyn *checked = scr_dyn_iterator_result(iterator);
+  scr_dyn_release(iterator);
+  return checked;
+}
+
 static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn *key,
                                                bool optional, const ScrDyn *receiver);
 

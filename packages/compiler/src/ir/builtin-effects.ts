@@ -1456,6 +1456,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.mathFoldMany",
   "dyn.destructureRest",
   "dyn.arrayFromIterator",
+  // The @@iterator method read that decides %TypedArray%.from's two paths can
+  // run a user getter and invoke the iterator method.
+  "dyn.tryIterator",
   "dyn.iterator",
   "dyn.asyncIteratorOpen",
   "dyn.iteratorResult",

@@ -241,18 +241,6 @@
       "signature": "exit 1, Node 0: Error: for-in over this checked-dynamic kind is not supported yet"
     }
   },
-  "npm/hot-shots-buffered": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-tcp": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/import-refusal": {
     "island:brokenrt": {
       "category": "build",

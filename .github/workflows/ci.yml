@@ -1924,9 +1924,19 @@ jobs:
           helper: "false"
       - run: pnpm build
       - name: WASI runtime-pack and differential lanes
+        # The report lets a quarantined test pass this lane the way it does the
+        # sharded lanes: ci-test.mjs applies the verdict there, and this lane
+        # runs vitest directly, so it applies it with scripts/ci-quarantine-check.mjs.
+        env:
+          SCRIPTC_CI_FAILURES: ${{ runner.temp }}/wasi-failures.json
         # Every test that needs this job's wasm32-wasi runtime pack says so in its source
         # (@requires-wasi-runtime-pack); the fast tier does not build the pack, so it leaves them out.
-        run: pnpm test $(node scripts/ci-fast-tests.mjs --wasi-tests)
+        run: |
+          set +e
+          pnpm test $(node scripts/ci-fast-tests.mjs --wasi-tests)
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then node scripts/ci-quarantine-check.mjs; fi
       - name: Keep the failure report
         if: failure()
         uses: ./.github/actions/failure-report

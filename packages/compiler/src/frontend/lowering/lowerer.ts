@@ -389,7 +389,12 @@ import { finalizePrivateBrands } from "./private-brands.js";
 import { finalizeFunctionNames } from "./function-names.js";
 import { finalizeFunctionSourceText } from "./function-source-text.js";
 import { analyzeOpenEnumerations } from "./open-enumerations.js";
-import { type ClassSymbolKey, INSPECT_CUSTOM_MEMBER, tableKeyFieldType } from "./symbol-fields.js";
+import {
+  type ClassSymbolKey,
+  INSPECT_CUSTOM_MEMBER,
+  type StaticTableFacts,
+  tableKeyFieldType,
+} from "./symbol-fields.js";
 import type { HttpClientFnBinding } from "./lower-server.js";
 export type { WidthLift } from "./width-lift.js";
 export { newFnCtx, type FnCtx } from "./function-context.js";
@@ -3834,6 +3839,9 @@ export class Lowerer {
 
   /** The folded static-string memo this lowering pass fills (lower-exprs.ts). */
   readonly staticStringMemos = new Map<ts.Node, string>();
+  /** The static-table census, computed once on first ask and shared by every
+   * immutability proof (symbol-fields.ts#tableFacts). */
+  staticTableFacts: StaticTableFacts | undefined;
   /** Per file: whether it assigns `exports` and `module.exports`
    * (cjs-exports-object.ts). */
   readonly cjsExportsAssignments = new Map<
@@ -4378,7 +4386,6 @@ export class Lowerer {
   /** These caches belong to this lowering pass. The program already owns
    * their symbol/node keys; no module-level cache should retain a pass. */
   readonly classSymbolKeys = new Map<ts.Symbol, ClassSymbolKey | null>();
-  readonly registeredClassSymbols = new Map<string, ts.Symbol>();
   /** Symbol-key identities by description, in resolution order (the slot
    * ordinals of key-table keys — symbolKeyOf). */
   readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
@@ -6251,6 +6258,12 @@ export class Lowerer {
   /** The class whose members are lowering — `super` binds lexically to it
    * (arrows inside methods lower within this window, so they see it too). */
   currentClass: ClassInfo | null = null;
+  /** True while lowering the body of a static `[Symbol.hasInstance]` hook:
+   * the runtime calls it with the tested constructor as `this` (a dynamic
+   * class value), so its `this.member` reads go through `dyn.this` and the
+   * receiver class's static chain instead of the declaring class's folded
+   * storage. */
+  inStaticHasInstanceHook = false;
   readonly globalsBySymbol = new Map<ts.Symbol, IrGlobal>();
   /** Expando function members (`foo.bar = 12` on a module-level function
    * or callable const): per function symbol, each written member's module
@@ -6977,6 +6990,16 @@ export class Lowerer {
    * storage and are only ever called (cycle-initialization.ts). */
   readonly calledBindingInitFlags: CycleInitFlag[] = [];
   readonly cycleInitDeclarations = new Map<ts.Statement, CycleInitFlag[]>();
+  /** Functions whose body returns a module `var` a cycle program widened
+   * to hold undefined: their result can be undefined before that var's
+   * declaration runs, so the return type admits it too
+   * (cycle-initialization.ts, declaredReturnType). */
+  readonly cycleVarReturnWidening = new Set<ts.SignatureDeclaration>();
+  /** `<IR class name>\0<symbol global id>` pairs whose class statement
+   * carries the initialization check for a cyclic symbol-keyed member
+   * (cycle-initialization.ts): the layout reads the module global that
+   * holds the symbol when the class statement evaluates. */
+  readonly cycleSymbolKeyChecks = new Set<string>();
   /** Each class's constructor return plan by class name
    * (constructor-returns.ts); null when no return can yield an object. */
   readonly constructorReturnPlans = new Map<string, ConstructorReturnPlan | null>();
@@ -7365,7 +7388,6 @@ export class Lowerer {
       checkedTable("dynParamLambdas", () => this.dynParamLambdas.size),
       checkedTable("aliasNarrowTypes", () => this.aliasNarrowTypes.size),
       checkedTable("classSymbolKeys", () => this.classSymbolKeys.size),
-      checkedTable("registeredClassSymbols", () => this.registeredClassSymbols.size),
       checkedTable("symbolFieldIdentities", () => this.symbolFieldIdentities.size),
       checkedTable("httpClientFnBindings", () => this.httpClientFnBindings.size),
       checkedTable("emitterComputedPatterns", () => this.emitterComputedPatterns.length),
@@ -7645,6 +7667,13 @@ export class Lowerer {
     // whether one is computed): a program fact derived from the sources and
     // recomputed when asked.
     "fetchAdditions",
+    // The static-table census (symbol-fields.ts#tableFacts): one pass over
+    // the implementation files, a program fact rebuilt when asked.
+    "staticTableFacts",
+    // The functions whose returned read of a widened module var admits
+    // undefined (cycle-initialization.ts#markCycleVarReturns): a program
+    // fact settled before any unit lowers.
+    "cycleVarReturnWidening",
     // Function-local classes by the class node they extend, built on first
     // use from the class graph.
     "localSubclassIndex",

@@ -861,6 +861,36 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     tracked: null,
     lowererFields: ["streamHookShadowsNeeded"],
   },
+  {
+    name: "static-table-immutability",
+    file: `${SRC}/frontend/lowering/symbol-fields.ts`,
+    symbol: "computeTableImmutability",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "any write, `delete`, `Object.assign`/`defineProperty`/`set` on a value whose symbol is a class's static table property, or any use that hands the class value to code the compiler does not follow (an argument, an alias, a stored reference), anywhere in the program",
+    gates:
+      "whether every read of that one static table property folds to its value; a table with one such use keeps its reads as property reads",
+    narrower:
+      "the table property's symbol and the symbols its readers resolve to, which is what the census indexes; a reachability analysis of the class value would replace the escape list",
+    tracked: null,
+    lowererFields: ["staticTableFacts"],
+  },
+  {
+    name: "cycle-var-return-widening",
+    file: `${SRC}/frontend/lowering/cycle-initialization.ts`,
+    symbol: "markCycleVarReturns",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a module `var` binding in an import cycle whose early read answers undefined before its declaration runs, and every function whose return value is such a read, directly or through a call to a function already marked",
+    gates:
+      "the declared return type of those functions admits undefined, so a caller checks the value instead of reading it as its declared type",
+    narrower:
+      "the return expression's own type: a return that consumes the read (a template, `String(x)`) keeps the type of what it builds, and only functions that can run before the declaring module's body need marking at all",
+    tracked: null,
+    lowererFields: ["cycleVarReturnWidening"],
+  },
 ];
 
 /** Why a whole-program scan decides no registered fact.
@@ -1241,6 +1271,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     2,
     "closed-world",
     "whether one property of one export table is written",
+  ),
+  decides("frontend/lowering/symbol-fields.ts#tableFacts", 1, "static-table-immutability"),
+  decides(
+    "frontend/lowering/cycle-initialization.ts#markCycleVarReturns",
+    1,
+    "cycle-var-return-widening",
   ),
   decides(
     "frontend/lowering/thenables.ts#programMayDefineThenables",

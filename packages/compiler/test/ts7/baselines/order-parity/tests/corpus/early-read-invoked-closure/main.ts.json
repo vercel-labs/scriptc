@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/early-read-invoked-closure/main.ts"
+ ],
+ "diags": []
+}

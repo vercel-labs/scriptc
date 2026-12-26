@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cycle-symbol-for-field-key/a.ts",
+  "<repo>/tests/corpus/cycle-symbol-for-field-key/b.ts",
+  "<repo>/tests/corpus/cycle-symbol-for-field-key/main.ts"
+ ],
+ "diags": []
+}

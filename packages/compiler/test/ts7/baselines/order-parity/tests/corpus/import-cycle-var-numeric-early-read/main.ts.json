@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-var-numeric-early-read/b.ts",
+  "<repo>/tests/corpus/import-cycle-var-numeric-early-read/a.ts",
+  "<repo>/tests/corpus/import-cycle-var-numeric-early-read/main.ts"
+ ],
+ "diags": []
+}

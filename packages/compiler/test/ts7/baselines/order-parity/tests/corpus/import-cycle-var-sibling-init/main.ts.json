@@ -1,0 +1,9 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-var-sibling-init/b.ts",
+  "<repo>/tests/corpus/import-cycle-var-sibling-init/c.ts",
+  "<repo>/tests/corpus/import-cycle-var-sibling-init/a.ts",
+  "<repo>/tests/corpus/import-cycle-var-sibling-init/main.ts"
+ ],
+ "diags": []
+}

@@ -6,7 +6,7 @@
  * temporal-dead-zone ReferenceError, with the same message. */
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
-import type { ClassInfo } from "./lower-classes.js";
+import { symbolFieldBindingGroupOf, symbolFieldBindingSymbols, type ClassInfo } from "./lower-classes.js";
 import {
   cycleEarlyBindings,
   isJsSourceFile,
@@ -20,6 +20,7 @@ import {
   DYN,
   STRING,
   VOID,
+  typeEquals,
   type IrExpr,
   type IrFunction,
   type IrGlobal,
@@ -29,6 +30,7 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { everyStmt, mapExprChildren, mapStmtChildren } from "../../ir/traverse.js";
+import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { jsTypeTagIn } from "../tsc-codes.js";
 import type { UsingMarker } from "./lower-stmts.js";
 
@@ -118,10 +120,47 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     if (lowerer.remainder) return;
     lowerer.pushDiag(unsupportedDiag("SC1016", locOf(node), `circular imports (${reason})`));
   };
+  // ECMAScript instantiates every module of the graph before any body
+  // evaluates: a module `var` already holds undefined while the module it
+  // belongs to has not been entered. A cycle lets a hoisted function run
+  // before its own module's body does, and that function can read a var of
+  // a module outside the cycle too (the exact rule below only names the
+  // cycle's own bindings). When an exact cycle exists, widen every module
+  // var slot so it can hold undefined; buildMain fills them all before the
+  // entry %init runs, and each declaration site narrows/stores normally.
+  // Acyclic programs keep their slots exactly as inferred.
+  const widenedVarIds = new Set<string>();
+  if (lowerer.program.analysis.exactCycleMembers.size > 0) {
+    for (const globals of lowerer.varGlobalEntryInits.values()) {
+      for (const global of globals) {
+        const widened = lowerer.withUndefinedArmOf(global.type) ?? DYN;
+        if (!typeEquals(widened, global.type)) {
+          global.type = widened;
+          widenedVarIds.add(global.id);
+        }
+      }
+    }
+  }
   for (const binding of early) {
     const where = `'${binding.name.text}' declared in ${binding.module.fileName} can be accessed before its declaration runs`;
     if (binding.kind === "var") {
-      refuse(binding.reference, `the var binding ${where}, where Node reads undefined`);
+      // ECMAScript hoists module `var` bindings and initializes them to
+      // undefined at module linking time, before any module of the cycle
+      // evaluates (§16.2.1.6.4): an early read observes undefined, and an
+      // early write is an ordinary store. The slot must be able to hold
+      // undefined for the whole program, and the declaring module's %init
+      // fills it at entry (noteVarGlobalEntryInit already registered every
+      // var global; the type settled by then decides the store).
+      const global = lowerer.globalsBySymbol.get(binding.symbol);
+      if (global === undefined) {
+        refuse(binding.reference, `the var binding ${where}, and it has no module storage`);
+        continue;
+      }
+      const widened = lowerer.withUndefinedArmOf(global.type) ?? DYN;
+      if (!typeEquals(widened, global.type)) {
+        global.type = widened;
+        widenedVarIds.add(global.id);
+      }
       continue;
     }
     if (binding.kind === "class") {
@@ -167,14 +206,67 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
         refuse(binding.reference, `the binding ${where}, and it has no module storage to check`);
       continue;
     }
-    if (binding.folded !== undefined) {
-      refuse(
-        binding.folded,
-        `the binding ${where}, and this use is resolved from its type rather than its storage`,
-      );
-      continue;
-    }
+    // A use the lowering may resolve from the binding's type instead of its
+    // storage (`typeof x`, a computed property key) still needs the flag:
+    // the lowering of that use emits a storage read of the flagged global
+    // (withCycleBindingRead, the class-layout check) so the TDZ check runs
+    // at the expression's own position, exactly where Node throws.
     registerInitFlag(lowerer, binding, global, true);
+  }
+  if (widenedVarIds.size > 0) markCycleVarReturns(lowerer, widenedVarIds);
+  // A class layout that evaluates a symbol-keyed member reads the module
+  // global holding the symbol when the class statement runs. A cyclic global
+  // gets its initialization check at that statement (withClassInitFlag),
+  // exactly where Node evaluates the computed key; the immutable class
+  // struct then uses the symbol the check admitted. The collection pass ran
+  // before the flags existed, so the classes are scanned here.
+  for (const info of lowerer.classes.values()) {
+    const decl = info.decl;
+    if (info.symbolFields === undefined || decl == null) continue;
+    if (info.genericInstance !== undefined) continue;
+    for (const identity of info.symbolFields.keys()) {
+      // A subclass's map carries the base's entries: the base's declaration
+      // evaluated those keys, and its own scan already checked them here. A
+      // class that REDECLARES the identity evaluates its own key, though: that
+      // key reads this class's binding, which can still be uninitialized in a
+      // cycle, so its check belongs to this statement.
+      if (
+        info.base !== null &&
+        info.base.symbolFields !== undefined &&
+        info.base.symbolFields.has(identity) &&
+        info.ownSymbolFields?.has(identity) !== true
+      )
+        continue;
+      // A registry identity is a string, but each field still READ the binding
+      // its own key spelled: an imported `Symbol.for` binding, or a class
+      // whose static table holds it. Each of those bindings gets its TDZ check
+      // at the class statement, as a symbol identity's does. The bindings are
+      // the ones this class's fields read, never every binding of the entry:
+      // that would put each one on every class that names the entry, and N
+      // cyclic bindings with N classes then hold N² checks.
+      let declared: readonly ts.Symbol[];
+      if (typeof identity === "string") {
+        const group = symbolFieldBindingGroupOf(info, identity);
+        declared = group !== undefined ? symbolFieldBindingSymbols(group) : [];
+      } else {
+        declared = [identity];
+      }
+      for (const symbol of declared) {
+        const global = lowerer.globalsBySymbol.get(symbol);
+        if (global === undefined) continue;
+        const flag = lowerer.cycleInitFlags.get(global.id);
+        if (flag === undefined || !flag.cycle) continue;
+        // One check per (class, flag): the string key is the flag's identity
+        // here, so the dedupe is a Set lookup instead of a linear scan of the
+        // class's checks on every computed key it declares.
+        const key = `${info.def.name}\0${global.id}`;
+        if (lowerer.cycleSymbolKeyChecks.has(key)) continue;
+        const checks = lowerer.heritageClassChecks.get(decl) ?? [];
+        checks.push(flag);
+        lowerer.heritageClassChecks.set(decl, checks);
+        lowerer.cycleSymbolKeyChecks.add(key);
+      }
+    }
   }
   // A module's own function declarations are callable before its later
   // bindings are declared. Only bindings that such early-running code can
@@ -543,6 +635,340 @@ function coversReference(flag: CycleInitFlag, loc: SrcLoc): boolean {
   return coveredReference(flag, loc) !== undefined;
 }
 
+/** The returned expressions the cycle-return widening has walked, in nodes,
+ * since the last read. A nested function body is not walked (it cannot
+ * forward the answer), so the count follows the code that runs at a return
+ * and not the bodies nested inside it; a scaling test reads this count
+ * instead of timing the compile. */
+let cycleReturnWalk = 0;
+
+/** The calls the cycle-return widening collected since the last read: its
+ * answers, not the nodes it walked. A cache entry that copied a nested
+ * function's answer into its own made a nest of N immediately-invoked
+ * functions collect Θ(N²) calls; the entries hold their own calls and their
+ * at-once callees instead, and only a query flattens them, once. */
+let cycleReturnSymbols = 0;
+
+/** The nodes the cycle-return widening walked since the last read. */
+export function takeCycleReturnWalk(): number {
+  const count = cycleReturnWalk;
+  cycleReturnWalk = 0;
+  return count;
+}
+
+/** The calls the cycle-return widening collected since the last read. */
+export function takeCycleReturnSymbols(): number {
+  const count = cycleReturnSymbols;
+  cycleReturnSymbols = 0;
+  return count;
+}
+
+/** The parent links the widening walked to find an anonymous function's named
+ * caller since the last read. A scaling test reads this count. */
+let cycleReturnAncestorSteps = 0;
+
+/** The parent links the widening walked since the last read. */
+export function takeCycleReturnAncestorSteps(): number {
+  const count = cycleReturnAncestorSteps;
+  cycleReturnAncestorSteps = 0;
+  return count;
+}
+
+/** Marks every function whose body returns a read of a widened module `var`
+ * — directly, or by calling a function already marked here (a forwarding
+ * function). Before that var's declaration runs the slot holds Node's
+ * undefined, so the function's result type admits it too (declaredReturnType
+ * consults this set); a return that consumes the read (a template,
+ * String(x)) keeps the type of what it builds. */
+function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>): void {
+  const readsWidenedVar = (expr: ts.Expression): boolean => {
+    const tested = withoutParenthesesTypeWrappers(expr);
+    if (!ts.isIdentifier(tested)) return false;
+    const symbol = lowerer.resolveValueSymbol(tested);
+    const global = symbol === null ? undefined : lowerer.globalsBySymbol.get(symbol);
+    return global !== undefined && widenedIds.has(global.id);
+  };
+  // Every function-like with a body; a constructor's result is its object,
+  // not the returned value.
+  const fns: ts.SignatureDeclaration[] = [];
+  for (const sf of lowerer.program.getSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (ts.isFunctionLike(node) && node.body !== undefined && !ts.isConstructorDeclaration(node))
+        fns.push(node);
+      return undefined;
+    });
+  }
+  const marked = new Set<ts.SignatureDeclaration>();
+  const markedSymbols = new Set<ts.Symbol>();
+  const symbolOf = (node: ts.SignatureDeclaration): ts.Symbol | undefined => {
+    const name = (node as ts.FunctionLikeDeclaration).name;
+    if (name !== undefined) {
+      const symbol = lowerer.checker.getSymbolAtLocation(name);
+      if (symbol !== undefined) return symbol;
+    }
+    // `const f = () => …` / `const f = function () {…}`: the initializer's
+    // signature is reached through the variable's symbol.
+    const parent = node.parent;
+    if (parent !== undefined && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name))
+      return lowerer.checker.getSymbolAtLocation(parent.name);
+    return undefined;
+  };
+  const returnValues = (node: ts.SignatureDeclaration): ts.Expression[] => {
+    const body = (node as ts.FunctionLikeDeclaration).body;
+    if (body === undefined) return [];
+    if (!ts.isBlock(body)) return [body as ts.Expression];
+    const values: ts.Expression[] = [];
+    ts.walkPreorder(body, (inner) => {
+      if (inner !== body && ts.isFunctionLike(inner)) return "skip";
+      if (ts.isReturnStatement(inner) && inner.expression !== undefined)
+        values.push(inner.expression);
+      return undefined;
+    });
+    return values;
+  };
+  const queue: ts.SignatureDeclaration[] = [];
+  /** The nearest function above each node that has a symbol, worked out once per
+   * node. Every level of a nest of N immediately-invoked closures can answer the
+   * early read, so every level asks for its caller: a chain walked per level is
+   * N² parent steps, and one checker lookup per step. The answer is the same for
+   * every node between a function and its nearest named ancestor, so the walk
+   * fills each node it passes; a later ask stops at the first node already
+   * filled. */
+  const namedAncestorOf = new Map<ts.Node, ts.SignatureDeclaration | null>();
+  const namedAncestor = (node: ts.Node): ts.SignatureDeclaration | undefined => {
+    const trail: ts.Node[] = [];
+    let found: ts.SignatureDeclaration | null = null;
+    for (let parent: ts.Node | undefined = node.parent; parent; parent = parent.parent) {
+      const cached = namedAncestorOf.get(parent);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      trail.push(parent);
+      if (ts.isFunctionLike(parent) && !ts.isConstructorDeclaration(parent)) {
+        const candidate = parent as ts.SignatureDeclaration;
+        if (symbolOf(candidate) !== undefined) {
+          found = candidate;
+          break;
+        }
+      }
+    }
+    for (const visited of trail) {
+      namedAncestorOf.set(visited, found);
+      cycleReturnAncestorSteps++;
+    }
+    return found ?? undefined;
+  };
+  const mark = (node: ts.SignatureDeclaration): void => {
+    marked.add(node);
+    const symbol = symbolOf(node);
+    if (symbol !== undefined) {
+      markedSymbols.add(symbol);
+      return;
+    }
+    /* An anonymous function hands its answer to the function above it: an
+     * immediately-invoked closure that returns the early read makes the
+     * enclosing return answer the undefined too, so that function is marked
+     * and its own declared return type widens. Reaching it through a call edge
+     * is not possible — the edge would have to be keyed by a symbol the
+     * closure does not have. */
+    const enclosing = namedAncestor(node);
+    if (enclosing !== undefined && !marked.has(enclosing)) {
+      mark(enclosing);
+      queue.push(enclosing);
+    }
+  };
+  // A forwarding function answers what the function it calls answers:
+  // `return readC()` returns the widened var's undefined too. The fixed point
+  // runs as a worklist over inverted edges instead of a fresh body scan per
+  // sweep: every body is walked once into `returns`, every call edge into
+  // `callersOfSymbol` once, and propagation then visits each function and each
+  // edge at most once — O(functions + edges) even for a reverse-ordered chain
+  // of forwarders, where the sweep version was quadratic.
+  const returns = new Map<ts.SignatureDeclaration, ts.Expression[]>();
+  for (const node of fns) returns.set(node, returnValues(node));
+  // A returned expression is walked for the calls it makes, but a nested
+  // function body is not: it runs when that function is called, not when this
+  // one returns, so it cannot forward this answer. Walking it made the cost of
+  // one function's return the size of every body nested in it, and a program
+  // of N such functions Θ(N·M). A nested function the expression calls at once
+  // does run here, so its body is walked.
+  const calledAtOnce = (fn: ts.Node): boolean => {
+    let node = fn;
+    for (;;) {
+      const parent = node.parent;
+      if (parent === undefined) return false;
+      if (
+        ts.isParenthesizedExpression(parent) ||
+        ts.isAsExpression(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isNonNullExpression(parent)
+      ) {
+        node = parent;
+        continue;
+      }
+      return ts.isCallExpression(parent) && parent.expression === node && !parent.questionDotToken;
+    }
+  };
+  /** What one subtree calls itself: the call symbols its own nodes spell, and
+   * the nested functions it invokes at once (their bodies run as part of this
+   * return). The two lists stay apart so a nest of immediately-invoked
+   * functions files each node's calls once: flattening a nested function's
+   * answer into its caller copied the leaf calls once per level, Θ(N²) for a
+   * nest of N. */
+  interface DirectCalls {
+    own: ts.Symbol[];
+    nested: ts.Node[];
+  }
+  const bodyCalls = new Map<ts.Node, DirectCalls>();
+  const directCalls = (root: ts.Node): DirectCalls => {
+    const cached = bodyCalls.get(root);
+    if (cached !== undefined) return cached;
+    const found: DirectCalls = { own: [], nested: [] };
+    bodyCalls.set(root, found);
+    ts.walkPreorder(root, (node) => {
+      cycleReturnWalk++;
+      if (node !== root && ts.isFunctionLike(node)) {
+        if (calledAtOnce(node)) found.nested.push(node);
+        return "skip";
+      }
+      if (ts.isCallExpression(node)) {
+        const callee = withoutParenthesesTypeWrappers(node.expression);
+        if (ts.isIdentifier(callee)) {
+          const symbol = lowerer.resolveValueSymbol(callee);
+          if (symbol !== null) {
+            cycleReturnSymbols++;
+            found.own.push(symbol);
+          }
+        }
+      }
+      return undefined;
+    });
+    return found;
+  };
+  /** The calls a subtree makes, the bodies of the functions it invokes at once
+   * included. Each subtree is read once (directCalls) and every nesting level
+   * is read from its own entry, so a return holding a nest of N
+   * immediately-invoked functions costs O(N) instead of Θ(N²): neither the
+   * cache entry nor the answer copies a level below whole. */
+  const callSymbolsOfSubtree = (root: ts.Node): ts.Symbol[] => {
+    const symbols: ts.Symbol[] = [];
+    const seen = new Set<ts.Node>();
+    const pending: ts.Node[] = [root];
+    while (pending.length > 0) {
+      const node = pending.pop()!;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      const found = directCalls(node);
+      for (const symbol of found.own) {
+        cycleReturnSymbols++;
+        symbols.push(symbol);
+      }
+      for (const nested of found.nested) pending.push(nested);
+    }
+    return symbols;
+  };
+  const calledSymbolsOf = (expr: ts.Expression): ts.Symbol[] => callSymbolsOfSubtree(expr);
+  // Only a function with a symbol can be an edge: the propagation is keyed by
+  // the symbol a call names, so an anonymous function (the arrow an immediately
+  // -invoked nest is built from) is reached through the return that calls it,
+  // never through an edge of its own. Reading its answer anyway made every
+  // level of a nest flatten the levels below it, Θ(N²) for a nest of N.
+  const callersOfSymbol = new Map<ts.Symbol, ts.SignatureDeclaration[]>();
+  for (const node of fns) {
+    if (symbolOf(node) === undefined) continue;
+    for (const value of returns.get(node)!) {
+      for (const symbol of calledSymbolsOf(value)) {
+        const callers = callersOfSymbol.get(symbol);
+        if (callers === undefined) callersOfSymbol.set(symbol, [node]);
+        else callers.push(node);
+      }
+    }
+  }
+  /** Whether a function's returns — or those of a function it invokes at
+   * once — read the widened var. An anonymous immediately-invoked arrow has
+   * no symbol, so it is never an edge in the graph: without this walk its
+   * early read inside the closure narrowed back and the caller threw instead
+   * of answering undefined. */
+  /* Memoized per function: once the returns are collected an answer cannot
+   * change, so a nest of N immediately-invoked functions costs N evaluations
+   * in total instead of one walk of the whole nest per query. The entry is
+   * written before descending so an immediately-invoked self-recursion (a
+   * function that calls itself at once) terminates at its own `false`. */
+  const widenedAtOnceAnswers = new Map<ts.Node, boolean>();
+  const readsWidenedAtOnce = (node: ts.SignatureDeclaration): boolean => {
+    const known = widenedAtOnceAnswers.get(node);
+    if (known !== undefined) return known;
+    widenedAtOnceAnswers.set(node, false);
+    const values = returns.get(node) ?? returnValues(node);
+    let answer = values.some(readsWidenedVar);
+    if (!answer) {
+      for (const value of values) {
+        for (const nested of directCalls(value).nested) {
+          if (ts.isFunctionLike(nested) && readsWidenedAtOnce(nested as ts.SignatureDeclaration)) {
+            answer = true;
+            break;
+          }
+        }
+        if (answer) break;
+      }
+    }
+    widenedAtOnceAnswers.set(node, answer);
+    return answer;
+  };
+  for (const node of fns) {
+    if (!readsWidenedAtOnce(node)) continue;
+    mark(node);
+    queue.push(node);
+  }
+  while (queue.length > 0) {
+    const node = queue.pop()!;
+    const symbol = symbolOf(node);
+    if (symbol === undefined) continue;
+    for (const caller of callersOfSymbol.get(symbol) ?? []) {
+      if (marked.has(caller)) continue;
+      mark(caller);
+      queue.push(caller);
+    }
+  }
+  for (const node of marked) {
+    lowerer.cycleVarReturnWidening.add(node);
+    // The signature was collected before the widening settled (the
+    // collection pass runs before this one), so widen the cached call-site
+    // result too; the function's own lowering reads it.
+    const symbol = symbolOf(node);
+    const signature = symbol === undefined ? undefined : lowerer.fnSigsBySymbol.get(symbol);
+    if (signature !== undefined)
+      signature.returnType =
+        signature.returnType.kind === "promise"
+          ? {
+              ...signature.returnType,
+              inner: lowerer.runtimeOptionalType(signature.returnType.inner),
+            }
+          : lowerer.runtimeOptionalType(signature.returnType);
+  }
+}
+
+/** The storage READ of a flagged cycle binding that `expr` names, or null.
+ * A lowering that would otherwise resolve an expression from its TYPE (a
+ * folded computed property key) includes this read so the initialization
+ * check lands at the expression's own position: Node throws the binding's
+ * ReferenceError there. */
+export function cycleBindingStorageRead(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (lowerer.cycleInitFlags.size === 0) return null;
+  const tested = withoutParenthesesTypeWrappers(expr);
+  if (!ts.isIdentifier(tested)) return null;
+  const symbol = lowerer.resolveValueSymbol(tested);
+  const global = symbol === null ? undefined : lowerer.globalsBySymbol.get(symbol);
+  if (global === undefined || !lowerer.cycleInitFlags.has(global.id)) return null;
+  return { kind: "varRef", localId: global.id, type: global.type, loc };
+}
+
 /** The class statement's static initialization, followed by the store of
  * its initialization flag when it has one. A statement whose own `extends`
  * clause reads a flagged class checks that flag first — Node evaluates the
@@ -714,15 +1140,11 @@ export function withCycleInitFlags(
         if (nested && !flag.cycle) {
           // Unmarkable store of a same-module binding: keep it unchecked.
           lowerer.cycleInitFlags.delete(id);
-        } else if (nested && !lowerer.remainder) {
-          lowerer.pushDiag(
-            unsupportedDiag(
-              "SC1016",
-              locOf(stmt),
-              `circular imports (the declaration of '${flag.name}' stores it inside an expression, where its initialization cannot be marked)`,
-            ),
-          );
         }
+        // A destructured or compound declaration of a cycle binding stores
+        // inside the statement's expression rather than in one top-level
+        // `assign`; the flag is set right after the construct, still before
+        // any statement that could run user code observes the binding.
         if (stores || nested) {
           out.push(setFlag(flag, s.loc));
           pending.delete(id);
@@ -1261,15 +1683,23 @@ function rewriteFunction(
 export function refuseUncheckedCycleReads(
   lowerer: Lowerer,
   classes: readonly {
+    name: string;
     baseValueGlobal?: string;
     symbolFields?: readonly ({ globalId: string } | { wellKnown: string } | { registry: string })[];
   }[],
 ): void {
   if (lowerer.cycleInitFlags.size === 0) return;
   for (const cls of classes) {
+    // A symbol-keyed member whose global the class statement now checks
+    // (markCycleEarlyBindings registered it) is safe: the layout reads the
+    // symbol only at that statement's checked position.
     const ids = [
       cls.baseValueGlobal,
-      ...(cls.symbolFields ?? []).map((f) => ("globalId" in f ? f.globalId : undefined)),
+      ...(cls.symbolFields ?? []).flatMap((f) =>
+        "globalId" in f && !lowerer.cycleSymbolKeyChecks.has(`${cls.name}\0${f.globalId}`)
+          ? [f.globalId]
+          : [],
+      ),
     ];
     for (const id of ids) {
       const flag = id === undefined ? undefined : lowerer.cycleInitFlags.get(id);

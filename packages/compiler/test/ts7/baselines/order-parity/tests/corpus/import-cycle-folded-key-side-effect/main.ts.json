@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-folded-key-side-effect/b.ts",
+  "<repo>/tests/corpus/import-cycle-folded-key-side-effect/a.ts",
+  "<repo>/tests/corpus/import-cycle-folded-key-side-effect/main.ts"
+ ],
+ "diags": []
+}

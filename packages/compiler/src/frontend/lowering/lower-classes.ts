@@ -963,6 +963,47 @@ export interface ClassMethodSignature {
   gen?: NonNullable<IrFunction["generator"]>;
 }
 
+/** What one class's symbol-keyed fields read for one identity: the bindings its
+ * own keys spelled (`own`), over what the classes above it read (`above`). A
+ * subclass shares its base's groups and adds only the bindings its own fields
+ * spell, so sibling subclasses that each declare a computed field over one
+ * base copy nothing; a chain of them costs one group per binding added, not a
+ * copy of the base's list per subclass. */
+export interface SymbolFieldBindingGroup {
+  readonly own: ReadonlySet<ts.Symbol>;
+  readonly above: SymbolFieldBindingGroup | null;
+}
+
+/** The group `info`'s line holds for `identity`: its own first, then the
+ * nearest ancestor's. The maps hold a class's OWN entries only. */
+export function symbolFieldBindingGroupOf(
+  info: ClassInfo,
+  identity: ClassSymbolIdentity,
+): SymbolFieldBindingGroup | undefined {
+  for (let link: ClassInfo | undefined = info; link !== undefined; link = link.base ?? undefined) {
+    const group = link.symbolFieldBindings?.get(identity);
+    if (group !== undefined) return group;
+  }
+  return undefined;
+}
+
+/** The bindings a group chain holds, the classes above first, in the order the
+ * class statements evaluate them. The runtime checks are the same for any
+ * order; the order is kept so a table of them reads as the declarations do. */
+export function symbolFieldBindingSymbols(group: SymbolFieldBindingGroup): ts.Symbol[] {
+  const below: SymbolFieldBindingGroup[] = [];
+  for (
+    let current: SymbolFieldBindingGroup | null = group;
+    current !== null;
+    current = current.above
+  )
+    below.push(current);
+  const symbols: ts.Symbol[] = [];
+  for (let i = below.length - 1; i >= 0; i--)
+    for (const symbol of below[i]!.own) symbols.push(symbol);
+  return symbols;
+}
+
 export interface ClassInfo {
   def: IrClassDef;
   expressionInitializationEmitted?: true;
@@ -1260,6 +1301,17 @@ export interface ClassInfo {
    * Symbol(limit) spelling. Inherited entries are seeded from the base.
    * Absent on builtin classes and classes with no symbol-keyed fields. */
   symbolFields?: Map<ClassSymbolIdentity, string>;
+  /** The symbol-keyed identities THIS class declares, as opposed to the ones
+   * its map carries from the base: a subclass that redeclares one reads its
+   * own key binding, so its check is not the base's. */
+  ownSymbolFields?: ReadonlySet<ClassSymbolIdentity>;
+  /** The module bindings the symbol-keyed fields' keys were read from, by
+   * identity: the class statement evaluates those bindings, so a cycle check
+   * for each goes at the statement (markCycleEarlyBindings). Two fields can
+   * name one registered identity through different keys, and each of them
+   * reads its own binding. A key written as `Symbol.for("...")` in place
+   * reads no binding and adds no entry. */
+  symbolFieldBindings?: Map<ClassSymbolIdentity, SymbolFieldBindingGroup>;
   /** Stable symbol keys for computed instance methods. */
   symbolMethods?: Map<ClassSymbolIdentity, string>;
   /** GENERIC class FAMILY (`class Box<T>` itself): the synthetic,
@@ -3547,8 +3599,64 @@ export function collectClassShapeInner(
       return false;
     })();
     const symbolFields = new Map<ClassSymbolIdentity, string>();
+    const ownSymbolFields = new Set<ClassSymbolIdentity>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
+    // The base's groups are SHARED, not copied: this class's bindings hang off
+    // them in a new group, so sibling subclasses that each declare a computed
+    // field share the base's whole list instead of copying it once each.
+    // OWN entries only: the base's groups are reached through the class chain
+    // (symbolFieldBindingGroupOf), so a subclass that adds one field no longer
+    // copies the base's whole map — that copy made N bases × M subclasses map
+    // entries on a program whose classes are otherwise unrelated.
+    const symbolFieldBindings = new Map<ClassSymbolIdentity, SymbolFieldBindingGroup>();
+    /** The identities this class has a group of its own for, so a second field
+     * of the same identity adds to that group instead of chaining another. */
+    const ownBindingGroups = new Set<ClassSymbolIdentity>();
+    /** Records the binding a symbol-keyed field's key read: every field of
+     * the identity counts, so a later field with a key of its own gets the
+     * TDZ check the first one's key would have carried. */
+    /** The group this class's line already holds for `identity`: its own, else
+     * the nearest ancestor's. */
+    const groupOnLine = (identity: ClassSymbolIdentity): SymbolFieldBindingGroup | undefined => {
+      const own = symbolFieldBindings.get(identity);
+      if (own !== undefined) return own;
+      for (let ancestor = base; ancestor != null; ancestor = ancestor.base ?? null) {
+        const group = ancestor.symbolFieldBindings?.get(identity);
+        if (group !== undefined) return group;
+      }
+      return undefined;
+    };
+    const noteSymbolFieldBinding = (
+      identity: ClassSymbolIdentity,
+      binding: ts.Symbol | undefined,
+    ): void => {
+      if (binding === undefined) return;
+      const group = groupOnLine(identity);
+      if (group === undefined) {
+        symbolFieldBindings.set(identity, { own: new Set([binding]), above: null });
+        ownBindingGroups.add(identity);
+        return;
+      }
+      if (ownBindingGroups.has(identity)) {
+        // This class's own group: a Set lookup, not a scan of the chain.
+        (group.own as Set<ts.Symbol>).add(binding);
+        return;
+      }
+      // The classes above may have read this binding already; each level's own
+      // set answers in constant time, and the chain is as deep as the classes
+      // that contributed a binding, not as deep as their bindings.
+      for (
+        let current: SymbolFieldBindingGroup | null = group;
+        current !== null;
+        current = current.above
+      ) {
+        symbolBindingScans++;
+        if (current.own.has(binding)) return;
+      }
+      symbolFieldBindings.set(identity, { own: new Set([binding]), above: group });
+      ownBindingGroups.add(identity);
+    };
     const symbolMethods = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolMethods)
       for (const [symbol, name] of base.symbolMethods) symbolMethods.set(symbol, name);
@@ -4412,7 +4520,11 @@ export function collectClassShapeInner(
               ...(undefinedInitializer ? { undefinedInitializer } : {}),
             });
           }
-          if (symbolKey) symbolFields.set(symbolKey.identity, fieldName);
+          if (symbolKey) {
+            noteSymbolFieldBinding(symbolKey.identity, symbolKey.sym);
+            symbolFields.set(symbolKey.identity, fieldName);
+            ownSymbolFields.add(symbolKey.identity);
+          }
           continue;
         }
         // #private fields ride the ordinary field machinery — the '#'
@@ -6180,7 +6292,11 @@ export function collectClassShapeInner(
             type = inheritedJsFieldType(lowerer, decl, fieldName, type);
             if (base && lowerer.dynConvertible(type)) type = DYN;
             fields.set(fieldName, type);
-            if (key) symbolFields.set(key.identity, fieldName);
+            if (key) {
+              noteSymbolFieldBinding(key.identity, key.sym);
+              symbolFields.set(key.identity, fieldName);
+              ownSymbolFields.add(key.identity);
+            }
             fieldOrder.push({ name: fieldName, type, initializer: undefined });
           }
         }
@@ -6463,6 +6579,8 @@ export function collectClassShapeInner(
       ...(declaredStatics.size > 0 ? { declaredStatics } : {}),
       ...(staticBlocks.length > 0 ? { staticBlocks } : {}),
       ...(symbolFields.size > 0 ? { symbolFields } : {}),
+      ...(ownSymbolFields.size > 0 ? { ownSymbolFields } : {}),
+      ...(symbolFieldBindings.size > 0 ? { symbolFieldBindings } : {}),
       ...(symbolMethods.size > 0 ? { symbolMethods } : {}),
       ...(classDecoratorNodes.length > 0
         ? {
@@ -7137,7 +7255,7 @@ function lowerStaticFieldInitsInner(lowerer: Lowerer, info: ClassInfo): IrStmt[]
       loc: locOf(info.decl),
     });
   }
-  if (info.runtimeStatics && !info.localClass && info.decl) {
+  if (hasRuntimeStatics(info) && !info.localClass && info.decl) {
     out.push({
       kind: "exprStmt",
       expr: initializeRuntimeStatics(lowerer, info, classValueRef(lowerer, info, info.decl)),
@@ -8996,6 +9114,26 @@ export function lowerClassStaticRead(
 ): IrExpr | null {
   const loc = locOf(site);
   checkRefusedStaticUse(lowerer, info, name, site);
+  // Inside a static `[Symbol.hasInstance]` hook `this` is the constructor
+  // the test was called with (the runtime binds the callee as `this`), a
+  // dynamic class value: a subclass that inherits the hook reads its own
+  // statics (`this.tag`), never the declaring class's folded storage.
+  // Private statics are lexically bound to the declaring class's own slot
+  // (brand-checked by lowerStaticPrivateRead) and must never read a public
+  // property of the same spelling.
+  if (
+    receiver.kind === ts.SyntaxKind.ThisKeyword &&
+    lowerer.inStaticHasInstanceHook &&
+    !name.startsWith("#")
+  ) {
+    return {
+      kind: "dynKeyGet",
+      value: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+      key: { kind: "strLit", value: name, type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+  }
   const found = findStaticOn(lowerer, info, name);
   // A Date static read as a value through a class declared `extends Date`:
   // the statics lower only as calls.
@@ -13030,6 +13168,9 @@ function lowerStaticMethodAttempt(
   const fnCtx = newFnCtx(false, null, null, bodyReturn);
   fnCtx.isAsync = isAsync;
   if (genCh !== null) fnCtx.generator = genCh;
+  const isHasInstanceHook = staticHasInstanceHookMember(lowerer, entry.member);
+  const previousHook = lowerer.inStaticHasInstanceHook;
+  lowerer.inStaticHasInstanceHook = isHasInstanceHook;
   lowerer.fnStack.push(fnCtx);
   try {
     rejectStaticThis(
@@ -13068,8 +13209,31 @@ function lowerStaticMethodAttempt(
     noteFunctionSourceNode(lowerer, fn, entry.member);
     return fn;
   } finally {
+    lowerer.inStaticHasInstanceHook = previousHook;
     lowerer.fnStack.pop();
   }
+}
+
+/** Whether `member` is a static `[Symbol.hasInstance]` hook: the one static
+ * member whose `this` the runtime binds to the tested constructor, so its
+ * body reads the receiver class's statics dynamically. */
+function staticHasInstanceHookMember(
+  lowerer: Lowerer,
+  member: { readonly name?: ts.PropertyName },
+): boolean {
+  const name = member.name;
+  if (name === undefined || !ts.isComputedPropertyName(name)) return false;
+  let key: ts.Expression = name.expression;
+  while (ts.isParenthesizedExpression(key)) key = key.expression;
+  const memberName =
+    ts.isPropertyAccessExpression(key) && !key.questionDotToken
+      ? key.name
+      : ts.isElementAccessExpression(key) && ts.isStringLiteralLike(key.argumentExpression)
+        ? key.argumentExpression
+        : null;
+  if (memberName === null || memberName.text !== "hasInstance") return false;
+  const root = ts.isPropertyAccessExpression(key) ? key.expression : key.expression;
+  return ts.isIdentifier(root) && lowerer.isStdlibGlobal(root, "Symbol");
 }
 
 /** A synthesized throwing setter: a getter-only override shadows the
@@ -17123,4 +17287,27 @@ function rejectedProgramClassGroup(lowerer: Lowerer, symbol: ts.Symbol | null): 
   const decl = symbol.declarations.find((d) => ts.isClassDeclaration(d) || ts.isClassExpression(d));
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
   return declarationGroupKey(symbol);
+}
+
+/** What the class lowering copied of an inherited symbol-keyed binding list,
+ * and the groups it looked through to dedupe one, since the last read. A
+ * subclass shares its base's groups and adds one of its own, so it copies no
+ * inherited entry at all whatever its base's list holds; the copies count must
+ * stay zero, and a scaling test reads both instead of timing. */
+let symbolBindingCopies = 0;
+let symbolBindingScans = 0;
+
+/** The inherited binding entries copied since the last read: zero by
+ * construction, and a regression that reintroduced a copy would show here. */
+export function takeSymbolBindingCopies(): number {
+  const count = symbolBindingCopies;
+  symbolBindingCopies = 0;
+  return count;
+}
+
+/** The binding groups read to dedupe a binding since the last read. */
+export function takeSymbolBindingScans(): number {
+  const count = symbolBindingScans;
+  symbolBindingScans = 0;
+  return count;
 }

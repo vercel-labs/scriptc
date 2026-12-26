@@ -6,7 +6,7 @@ import type { IrSchemaTable } from "./schema.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "766cab749dd17fdb";
+export const IR_CODEC_LAYOUT = "2932b89559a40eaf";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -165,7 +165,7 @@ const KEYS136: readonly string[] = ["kind","value","preserveRefs","adopt","share
 const KEYS137: readonly string[] = ["kind","value","spelling","firstProp","type","loc"];
 const KEYS138: readonly string[] = ["kind","value","type","loc","liveRef","fnName","fnNameMainThreadOnly","fnLength"];
 const KEYS139: readonly string[] = ["kind","key","negated","value","type","loc"];
-const KEYS140: readonly string[] = ["kind","recv","method","calleeName","calleeNameValue","args","type","loc"];
+const KEYS140: readonly string[] = ["kind","recv","method","calleeName","calleeNameValue","args","spreads","type","loc"];
 const KEYS141: readonly string[] = ["kind","value","count","notIterableMessage","type","loc"];
 const KEYS142: readonly string[] = ["kind","key","optional","value","type","loc"];
 const KEYS143: readonly string[] = ["kind","fields","type","loc"];
@@ -251,16 +251,17 @@ const KEYS222: readonly string[] = ["context"];
 const KEYS223: readonly string[] = ["callback"];
 const KEYS224: readonly string[] = ["callback"];
 const KEYS225: readonly string[] = ["arg","what"];
-const KEYS226: readonly string[] = ["key","value"];
+const KEYS226: readonly string[] = ["arg","what"];
 const KEYS227: readonly string[] = ["key","value"];
-const KEYS228: readonly string[] = ["name","value"];
-const KEYS229: readonly string[] = ["name","value","overflow"];
-const KEYS230: readonly string[] = ["id","params","returns","lifetime","invoke"];
-const KEYS231: readonly string[] = ["release","params","returns"];
+const KEYS228: readonly string[] = ["key","value"];
+const KEYS229: readonly string[] = ["name","value"];
+const KEYS230: readonly string[] = ["name","value","overflow"];
+const KEYS231: readonly string[] = ["id","params","returns","lifetime","invoke"];
+const KEYS232: readonly string[] = ["release","params","returns"];
 
 /** The declared fields of every record and `kind` union, for the external
  * IR validator (schema.ts). */
-export const IR_SCHEMA: IrSchemaTable = {"IrModule":{"t":"object","f":[{"n":"irVersion","d":{"k":"number","e":[17]}},{"n":"sourceFile","d":{"k":"string"}},{"n":"functions","d":{"r":"T2"}},{"n":"classes","o":true,"d":{"r":"T3","u":true}},{"n":"globals","o":true,"d":{"r":"T4","u":true}},{"n":"records","o":true,"d":{"r":"T5","u":true}},{"n":"unions","o":true,"d":{"r":"T6","u":true}},{"n":"entry","d":{"k":"string"}},{"n":"workers","o":true,"d":{"k":"boolean","u":true}},{"n":"workerThreads","o":true,"d":{"k":"boolean","u":true}},{"n":"declBoundary","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredFactFiles","o":true,"d":{"r":"T7","u":true}},{"n":"declOrigins","o":true,"d":{"r":"T8","u":true}},{"n":"lifetimeRegions","o":true,"d":{"k":"boolean","u":true}},{"n":"foreignElementKeys","o":true,"d":{"r":"T8","u":true}},{"n":"recordLinks","o":true,"d":{"r":"T9","u":true}},{"n":"recordSourcesFolded","o":true,"d":{"r":"T8","u":true}},{"n":"threadSlotKeys","o":true,"d":{"r":"T8","u":true}},{"n":"weakKeys","o":true,"d":{"r":"T8","u":true}},{"n":"bytesHeadersMutable","o":true,"d":{"k":"boolean","u":true}},{"n":"freezableArrays","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyDynWrites","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyArrayWrites","o":true,"d":{"r":"T8","u":true}},{"n":"untypedIntegrity","o":true,"d":{"k":"boolean","u":true}},{"n":"commonJsEntry","o":true,"d":{"k":"boolean","u":true}},{"n":"nodeIsland","o":true,"d":{"r":"T10","u":true}},{"n":"ffiImports","o":true,"d":{"r":"T11","u":true}},{"n":"lib","o":true,"d":{"r":"IrLibSection","u":true}},{"n":"contracts","o":true,"d":{"r":"IrContracts","u":true}},{"n":"int32ArrayCandidates","o":true,"d":{"r":"T8","u":true}},{"n":"wasmModules","o":true,"d":{"r":"T14","u":true}},{"n":"wasmUntranslated","o":true,"d":{"r":"T15","u":true}},{"n":"wasmCustomSections","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeOverrideArrayKinds","o":true,"d":{"r":"T16","u":true}}]},"IrFunction":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"sourceName","o":true,"d":{"k":"string","u":true}},{"n":"displayName","o":true,"d":{"k":"string","u":true}},{"n":"sourceText","o":true,"d":{"k":"string","u":true}},{"n":"ownsPrototype","o":true,"d":{"k":"boolean","u":true}},{"n":"params","d":{"r":"T17"}},{"n":"returnType","d":{"r":"IrType"}},{"n":"locals","d":{"r":"T19"}},{"n":"captures","o":true,"d":{"r":"T17","u":true}},{"n":"classCaptures","o":true,"d":{"r":"T20","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"jsEntry","o":true,"d":{"k":"string","u":true}},{"n":"boxesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tier","o":true,"d":{"k":"string","e":["dynamic"],"u":true}},{"n":"speculativeDispatch","o":true,"d":{"k":"boolean","u":true}},{"n":"fastRead","o":true,"d":{"k":"string","e":["index"],"u":true}},{"n":"plainLoops","o":true,"d":{"k":"boolean","u":true}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"generator","o":true,"d":{"r":"T23","u":true}},{"n":"asyncCacheGlobal","o":true,"d":{"k":"string","u":true}},{"n":"asyncCycleCacheGlobal","o":true,"d":{"k":"string","u":true}}]},"T2":{"t":"array","i":{"r":"IrFunction"}},"T3":{"t":"array","i":{"r":"IrClassDef"}},"T4":{"t":"array","i":{"r":"IrGlobal"}},"T5":{"t":"array","i":{"r":"IrRecordShape"}},"T6":{"t":"array","i":{"r":"IrUnionDef"}},"T7":{"t":"array","i":{"r":"T28"}},"T8":{"t":"array","i":{"k":"string"}},"T9":{"t":"array","i":{"r":"IrRecordLink"}},"T10":{"t":"object","f":[{"n":"libnode","d":{"k":"string"}},{"n":"nodeVersion","d":{"k":"string"}},{"n":"modules","o":true,"d":{"r":"IrNodeIslandModules","u":true}}]},"T11":{"t":"array","i":{"r":"IrFfiImport"}},"IrLibSection":{"t":"object","f":[{"n":"profileName","d":{"k":"string"}},{"n":"prefix","d":{"k":"string"}},{"n":"initSymbol","d":{"k":"string"}},{"n":"sinkRegisterSymbol","d":{"k":"string"}},{"n":"collectSymbol","d":{"k":"string","n":true}},{"n":"resultResetSymbol","d":{"k":"string","n":true}},{"n":"threadInstances","d":{"k":"boolean"}},{"n":"callbackRegisterSymbol","o":true,"d":{"k":"string","u":true}},{"n":"callbacks","o":true,"d":{"r":"T32","u":true}},{"n":"hostLoop","o":true,"d":{"r":"IrLibHostLoop","u":true}},{"n":"hostOperations","o":true,"d":{"r":"T8","u":true}},{"n":"exports","d":{"r":"T34"}},{"n":"trapOverlays","d":{"r":"T35"}},{"n":"identity","o":true,"d":{"r":"IrLibIdentity","u":true}}]},"IrContracts":{"t":"object","f":[{"n":"int32Fields","o":true,"d":{"r":"T8","u":true}},{"n":"int32Params","o":true,"d":{"r":"T8","u":true}},{"n":"int32Returns","o":true,"d":{"r":"T8","u":true}},{"n":"int32Locals","o":true,"d":{"r":"T8","u":true}},{"n":"int32Elements","o":true,"d":{"r":"T8","u":true}},{"n":"noThrow","o":true,"d":{"r":"T8","u":true}},{"n":"acyclic","o":true,"d":{"r":"T8","u":true}},{"n":"immortalGlobals","o":true,"d":{"r":"T8","u":true}},{"n":"programLifetime","o":true,"d":{"r":"T8","u":true}},{"n":"inlineArrays","o":true,"d":{"r":"T8","u":true}},{"n":"singleOwner","o":true,"d":{"r":"T8","u":true}}]},"T14":{"t":"array","i":{"r":"IrWasmModule"}},"T15":{"t":"array","i":{"r":"IrWasmUntranslated"}},"T16":{"t":"array","i":{"k":"number"}},"T17":{"t":"array","i":{"r":"IrParam"}},"IrType":{"t":"kinds","m":[{"k":"array","f":[{"n":"elem","d":{"r":"IrType"}},{"n":"optionalElements","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bigint","f":[]},{"k":"bigintStats","f":[]},{"k":"bool","f":[]},{"k":"bytes","f":[{"n":"elem","d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"]}}]},{"k":"caught","f":[]},{"k":"child","f":[]},{"k":"childStream","f":[]},{"k":"childWriter","f":[]},{"k":"classval","f":[{"n":"className","d":{"k":"string"}}]},{"k":"cryptoHash","f":[]},{"k":"cryptoHmac","f":[]},{"k":"date","f":[]},{"k":"dgramSocket","f":[]},{"k":"dir","f":[]},{"k":"dyn","f":[]},{"k":"f64","f":[]},{"k":"fileHandle","f":[]},{"k":"fsWatcher","f":[]},{"k":"func","f":[{"n":"params","d":{"r":"T40"}},{"n":"ret","d":{"r":"IrType"}},{"n":"rest","o":true,"d":{"k":"boolean","u":true}},{"n":"restAbi","o":true,"d":{"k":"string","e":["typed"],"u":true}},{"n":"argumentsAll","o":true,"d":{"k":"boolean","u":true}},{"n":"argumentsPresence","o":true,"d":{"k":"boolean","u":true}}]},{"k":"generator","f":[{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"yieldT","d":{"r":"IrType"}},{"n":"retT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}}]},{"k":"http2Session","f":[]},{"k":"http2Stream","f":[]},{"k":"httpClientReq","f":[]},{"k":"httpReq","f":[]},{"k":"httpRes","f":[]},{"k":"i64","f":[]},{"k":"jsval","f":[]},{"k":"map","f":[{"n":"key","d":{"r":"IrType"}},{"n":"value","d":{"r":"IrType"}}]},{"k":"mkdtempResult","f":[]},{"k":"moduleNs","f":[{"n":"moduleId","d":{"k":"string"}}]},{"k":"netServer","f":[]},{"k":"netSocket","f":[]},{"k":"nullT","f":[]},{"k":"object","f":[{"n":"className","d":{"k":"string"}}]},{"k":"procStream","f":[]},{"k":"promise","f":[{"n":"inner","d":{"r":"IrType"}}]},{"k":"record","f":[{"n":"shapeId","d":{"k":"string"}}]},{"k":"regex","f":[]},{"k":"searchParams","f":[]},{"k":"secureCtx","f":[]},{"k":"set","f":[{"n":"elem","d":{"r":"IrType"}}]},{"k":"spawnRes","f":[]},{"k":"statWatcher","f":[]},{"k":"stats","f":[]},{"k":"string","f":[]},{"k":"symbol","f":[]},{"k":"testCtx","f":[]},{"k":"u64","f":[]},{"k":"undefinedT","f":[]},{"k":"union","f":[{"n":"unionId","d":{"k":"string"}}]},{"k":"url","f":[]},{"k":"void","f":[]},{"k":"watchEvents","f":[]}]},"T19":{"t":"array","i":{"r":"IrLocal"}},"T20":{"t":"array","i":{"r":"T42"}},"T21":{"t":"array","i":{"r":"IrStmt"}},"SrcLoc":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"start","d":{"k":"number"}},{"n":"end","d":{"k":"number"}}]},"T23":{"t":"object","f":[{"n":"yieldT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}},{"n":"resultType","d":{"r":"T44"}},{"n":"closesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tag","o":true,"d":{"k":"string","u":true}},{"n":"inheritsTag","o":true,"d":{"k":"boolean","u":true}},{"n":"bindAtCall","o":true,"d":{"k":"boolean","u":true}}]},"IrClassDef":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"localCaptures","o":true,"d":{"r":"T17","u":true}},{"n":"localBaseCapture","o":true,"d":{"k":"number","u":true}},{"n":"baseValueGlobal","o":true,"d":{"k":"string","u":true}},{"n":"jsName","o":true,"d":{"k":"string","u":true}},{"n":"jsLength","o":true,"d":{"k":"number","u":true}},{"n":"ownStaticFields","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeDataHelper","o":true,"d":{"k":"string","u":true}},{"n":"instancePrototypeHelper","o":true,"d":{"k":"string","u":true}},{"n":"stringTagHelper","o":true,"d":{"k":"string","u":true}},{"n":"viewAccessors","o":true,"d":{"r":"T45","u":true}},{"n":"tracksOwnFields","o":true,"d":{"k":"boolean","u":true}},{"n":"errorNameAfter","o":true,"d":{"k":"string","u":true,"n":true}},{"n":"errorBagOrder","o":true,"d":{"k":"boolean","u":true}},{"n":"symbolFields","o":true,"d":{"r":"T46","u":true}},{"n":"runtime","o":true,"d":{"k":"boolean","u":true}},{"n":"arrayElem","o":true,"d":{"r":"IrType","u":true}},{"n":"arrayFields","o":true,"d":{"k":"string","u":true}},{"n":"arraySpecies","o":true,"d":{"k":"string","u":true}},{"n":"base","o":true,"d":{"k":"string","u":true}},{"n":"fields","d":{"r":"T47"}},{"n":"methods","o":true,"d":{"r":"T8","u":true}},{"n":"prototypeNames","o":true,"d":{"r":"T8","u":true}},{"n":"abstract","o":true,"d":{"k":"boolean","u":true}},{"n":"abstractMethods","o":true,"d":{"r":"T8","u":true}},{"n":"genericOf","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},"IrGlobal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}},{"n":"initFlag","o":true,"d":{"k":"string","u":true}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}}]},"IrRecordShape":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"fields","d":{"r":"T49"}},{"n":"tuple","o":true,"d":{"k":"boolean","u":true}},{"n":"indexValue","o":true,"d":{"r":"IrType","u":true}},{"n":"freezable","o":true,"d":{"k":"boolean","u":true}},{"n":"declaredOrder","o":true,"d":{"r":"T8","u":true}},{"n":"accessorOrder","o":true,"d":{"r":"T8","u":true}},{"n":"orderVariants","o":true,"d":{"r":"T50","u":true}}]},"IrUnionDef":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"arms","d":{"r":"T40"}},{"n":"discriminant","o":true,"d":{"r":"IrUnionDiscriminant","u":true}}]},"T28":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"pkg","d":{"k":"string"}}]},"IrRecordLink":{"t":"object","f":[{"n":"pair","d":{"k":"number"}},{"n":"from","d":{"k":"string"}},{"n":"to","d":{"k":"string"}},{"n":"compose","d":{"k":"string"}}]},"IrNodeIslandModules":{"t":"object","f":[{"n":"root","d":{"k":"string"}},{"n":"files","d":{"r":"T52"}},{"n":"links","d":{"r":"T53"}},{"n":"location","o":true,"d":{"k":"string","u":true}}]},"IrFfiImport":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"symbol","d":{"k":"string"}},{"n":"library","o":true,"d":{"k":"string","u":true}},{"n":"callbackOperation","o":true,"d":{"k":"string","e":["register","release"],"u":true}},{"n":"callbackTarget","o":true,"d":{"k":"string","u":true}},{"n":"params","d":{"r":"T54"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}}]},"T32":{"t":"array","i":{"r":"IrLibCallback"}},"IrLibHostLoop":{"t":"object","f":[{"n":"initSymbol","d":{"k":"string"}},{"n":"stepSymbol","d":{"k":"string"}},{"n":"nextDeadlineSymbol","d":{"k":"string"}},{"n":"pollFdsSymbol","d":{"k":"string"}},{"n":"waitHandlesSymbol","o":true,"d":{"k":"string","u":true}},{"n":"shutdownSymbol","d":{"k":"string"}},{"n":"opResolveSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opRejectSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opCancelSymbol","o":true,"d":{"k":"string","u":true}}]},"T34":{"t":"array","i":{"r":"IrLibExport"}},"T35":{"t":"array","i":{"r":"IrLibTrapOverlay"}},"IrLibIdentity":{"t":"object","f":[{"n":"buildIdSymbol","d":{"k":"string"}},{"n":"abiVersionSymbol","d":{"k":"string"}},{"n":"buildId","d":{"k":"string"}},{"n":"abiVersion","d":{"k":"number"}}]},"IrWasmModule":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"bytes","d":{"k":"string"}}]},"IrWasmUntranslated":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"reason","d":{"k":"string"}}]},"IrParam":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}}]},"T40":{"t":"array","i":{"r":"IrType"}},"IrLocal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}},{"n":"boxed","o":true,"d":{"k":"boolean","u":true}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}}]},"T42":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}},{"n":"slot","d":{"k":"number"}}]},"IrStmt":{"t":"kinds","m":[{"k":"arrayDelete","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySetLength","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"length","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"pop","o":true,"d":{"k":"boolean","u":true}},{"n":"reserve","o":true,"d":{"k":"boolean","u":true}}]},{"k":"arraySetUndefined","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assign","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"initializes","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"block","f":[{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"break","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesSet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"continue","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"doWhile","f":[{"n":"body","d":{"r":"T21"}},{"n":"cond","d":{"r":"IrExpr"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"exprStmt","f":[{"n":"expr","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"sloppy","o":true,"d":{"k":"boolean","u":true}},{"n":"define","o":true,"d":{"k":"boolean","u":true}},{"n":"attributesChecked","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"for","f":[{"n":"init","d":{"r":"IrStmt","n":true}},{"n":"cond","d":{"r":"IrExpr","n":true}},{"n":"update","d":{"r":"IrStmt","n":true}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"forOf","f":[{"n":"localId","d":{"k":"string"}},{"n":"iterable","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genBindBarrier","f":[{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"if","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"T21"}},{"n":"else_","d":{"r":"T21","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyDelete","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeySet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"rethrow","f":[{"n":"localId","d":{"k":"string"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"return","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"runtimeFence","f":[{"n":"code","d":{"k":"string"}},{"n":"message","d":{"k":"string"}},{"n":"guarded","o":true,"d":{"k":"boolean","u":true}},{"n":"errorClass","o":true,"d":{"k":"string","e":["type"],"u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"switch","f":[{"n":"disc","d":{"r":"IrExpr"}},{"n":"cases","d":{"r":"T59"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"throw","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"tryCatch","f":[{"n":"tryBody","d":{"r":"T21"}},{"n":"catchBody","d":{"r":"T21","n":true}},{"n":"catchLocalId","d":{"k":"string","n":true}},{"n":"dropFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"finallyBody","d":{"r":"T21","n":true}},{"n":"suppressFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varDecl","f":[{"n":"localId","d":{"k":"string"}},{"n":"init","d":{"r":"IrExpr","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"while","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T44":{"t":"object","f":[{"n":"kind","d":{"k":"string","e":["record"]}},{"n":"shapeId","d":{"k":"string"}}]},"T45":{"t":"array","i":{"r":"T60"}},"T46":{"t":"array","i":{"r":"T61"}},"T47":{"t":"array","i":{"r":"T62"}},"IrBindingSource":{"t":"object","f":[{"n":"loc","d":{"r":"SrcLoc"}},{"n":"scope","d":{"r":"SrcLoc"}}]},"T49":{"t":"array","i":{"r":"IrRecordField"}},"T50":{"t":"array","i":{"r":"T8"}},"IrUnionDiscriminant":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"cases","d":{"r":"T64"}}]},"T52":{"t":"array","i":{"r":"T65"}},"T53":{"t":"array","i":{"r":"T66"}},"T54":{"t":"array","i":{"r":"IrFfiParam"}},"IrLibCallback":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"slot","d":{"k":"number"}},{"n":"params","d":{"r":"T68"}},{"n":"returns","d":{"k":"string","e":["u8","u32","i32","f64","i64","u64","bool","void","pointer"]}},{"n":"unregisteredTrap","d":{"k":"string"}}]},"IrLibExport":{"t":"object","f":[{"n":"symbol","d":{"k":"string"}},{"n":"fnName","d":{"k":"string"}},{"n":"params","d":{"r":"T69"}},{"n":"returns","d":{"k":"string","e":["string","f64","i64","u64","bool","bytes","void","cstring"]}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"inboundBytesTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundIntTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundCstringTrap","o":true,"d":{"k":"string","u":true}}]},"IrLibTrapOverlay":{"t":"object","f":[{"n":"code","d":{"k":"string"}},{"n":"teaching","o":true,"d":{"k":"string","u":true}},{"n":"remediation","o":true,"d":{"k":"string","u":true}}]},"IrExpr":{"t":"kinds","m":[{"k":"arrIntrinsic","f":[{"n":"method","d":{"k":"string","e":["sortPrimitive","toSortedPrimitive","sortValues","sortDense","length","getNumber","indexEq","push","pushSpread","concatSpread","unshift","unshiftSpread","pop","indexOf","includes","nextPresent","join","slice","shift","splice","flatCopy","flatOne","spliceInsert","reverse","copyWithin","fill","fillUndefined","toReversed","toSpliced","withUndefined","with"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayGet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayHas","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayLit","f":[{"n":"elems","d":{"r":"T70"}},{"n":"spreads","o":true,"d":{"r":"T16","u":true}},{"n":"capacity","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayNewLen","f":[{"n":"length","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayRetype","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"fallback","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayState","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assignExpr","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"unobserved","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitUnionExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"promiseTag","d":{"k":"number"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bin","f":[{"n":"op","d":{"k":"string","e":["+","-","*","/","%","**","&","|","^","<<",">>",">>>","<","<=",">",">=","===","!=="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"boolLit","f":[{"n":"value","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","join","slice","copyWithin","fill","toReversed","with","get","toArray","byteLength","buffer","subarray","sortNumeric","sortCompare","setFrom","setFromDyn","toString","toStringVar","readNum","writeNum","readNumVar","writeNumVar","equals","compareBuf","lastIndexOf","indexOfNum","lastIndexOfNum","includesNum","indexOfElem","lastIndexOfElem","includesElem","fillNum","fillStr","fillElem","copy","swap16","swap32","swap64","writeStr","byteOffset","dataViewNew","dvGetUint8","dvGetInt8","dvGetUint16","dvGetInt16","dvGetUint32","dvGetInt32","dvGetFloat16","dvGetFloat32","dvGetFloat64","dvGetBigUint64Number","dvGetBigInt64Number","dvSetUint8","dvSetInt8","dvSetUint16","dvSetInt16","dvSetUint32","dvSetInt32","dvSetFloat16","dvSetFloat32","dvSetFloat64"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"invalidNaN","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bytesNew","f":[{"n":"source","d":{"r":"IrExpr","n":true}},{"n":"from","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"call","f":[{"n":"callee","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"callValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"untyped","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtNarrow","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtTest","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"test","d":{"k":"string","e":["string","number","boolean","object","dynamic","instanceof"]}},{"n":"className","o":true,"d":{"k":"string","u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtToDyn","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"chainRecv","f":[{"n":"id","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"classRef","f":[{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"captures","o":true,"d":{"r":"T8","u":true}}]},{"k":"closure","f":[{"n":"fnName","d":{"k":"string"}},{"n":"captures","d":{"r":"T8"}},{"n":"adapts","o":true,"d":{"k":"boolean","u":true}},{"n":"length","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"constCell","f":[{"n":"numbers","o":true,"d":{"r":"T16","u":true}},{"n":"strings","o":true,"d":{"r":"T8","u":true}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"downcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynArrLit","f":[{"n":"elems","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCall","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"spreads","o":true,"d":{"r":"T71","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"preserveRefs","o":true,"d":{"k":"boolean","u":true}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"shared","o":true,"d":{"k":"boolean","u":true}},{"n":"keyIdentity","o":true,"d":{"k":"boolean","u":true}},{"n":"exact","o":true,"d":{"k":"boolean","u":true}},{"n":"partialView","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredSite","o":true,"d":{"k":"string","u":true}},{"n":"origin","o":true,"d":{"k":"number","u":true}},{"n":"pathIndex","o":true,"d":{"k":"number","u":true}},{"n":"pathKey","o":true,"d":{"k":"string","u":true}},{"n":"kindProven","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynDestrCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"spelling","d":{"k":"string"}},{"n":"firstProp","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynFrom","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"liveRef","o":true,"d":{"k":"boolean","u":true}},{"n":"fnName","o":true,"d":{"k":"string","u":true}},{"n":"fnNameMainThreadOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"fnLength","o":true,"d":{"k":"number","u":true}}]},{"k":"dynHasKey","f":[{"n":"key","d":{"k":"string"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynInvoke","f":[{"n":"recv","d":{"r":"IrExpr"}},{"n":"method","d":{"k":"string"}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynIterN","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"count","d":{"k":"number"}},{"n":"notIterableMessage","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynKeyGet","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynObjLit","f":[{"n":"fields","o":true,"d":{"r":"T72","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynScalarEq","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynTest","f":[{"n":"test","d":{"k":"string","e":["string","number","bigint","boolean","symbol","undefined","object","function","array","bytes","promise","buffer","nullish","null","truthy","error","classCapsule","funcKind"]}},{"n":"bytesElem","o":true,"d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"],"u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ffiCall","f":[{"n":"import","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldAbsent","f":[{"n":"unionId","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldIncDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"fieldDyn","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genResume","f":[{"n":"mode","d":{"k":"string","e":["return","throw","next","step","value","close","delegate"]}},{"n":"gen","d":{"r":"IrExpr"}},{"n":"arg","d":{"r":"IrExpr","n":true}},{"n":"rawResult","o":true,"d":{"r":"T73","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"incDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOfValue","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"classValue","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"intrinsic","f":[{"n":"name","d":{"k":"string","e":["console.log","console.error","console.trace","promise.race","promise.all","promise.allSettled","promise.any","promise.reject","promise.resolve","module.await","module.tdzCheck","threads.publish","region.create","region.enter","region.leave","region.release","itable.open","itable.find","itable.insert","itable.value","itable.size","slots.get","slots.has","slots.set","slots.delete","par.into","par.reduce","par.for"]}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"jsonStringify","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"indent","o":true,"d":{"k":"string","u":true}},{"n":"circular","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"libCall","f":[{"n":"fn","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"prototypeIdentityOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"realTimer","o":true,"d":{"k":"boolean","u":true}},{"n":"assertOptions","o":true,"d":{"r":"T74","u":true}},{"n":"bindsThis","o":true,"d":{"k":"boolean","u":true}},{"n":"namedKey","o":true,"d":{"k":"boolean","u":true}}]},{"k":"logical","f":[{"n":"op","d":{"k":"string","e":["&&","||"]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapIntrinsic","f":[{"n":"method","d":{"k":"string","e":["set","clone","keySet","valueSet","get","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterValue","iterEnter","iterExit"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapNew","f":[{"n":"seed","o":true,"d":{"r":"T75","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"moduleNsRef","f":[{"n":"moduleId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"esmNamespace","o":true,"d":{"k":"boolean","u":true}}]},{"k":"new","f":[{"n":"className","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newPromise","f":[{"n":"executor","d":{"r":"IrExpr"}},{"n":"resolves","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"nullish","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"numLit","f":[{"n":"value","d":{"k":"number"}},{"n":"spelling","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"optChain","f":[{"n":"id","d":{"k":"string"}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"orDefault","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"retag","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseVoidWiden","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseWithResolvers","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordClone","f":[{"n":"source","d":{"r":"IrExpr"}},{"n":"overrides","d":{"r":"T76"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"missNaN","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordLit","f":[{"n":"fields","d":{"r":"T77"}},{"n":"nullProto","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordNullProto","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfKeys","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexIntrinsic","f":[{"n":"method","d":{"k":"string","e":["split","toString","test","match","exec","execGroups","execSpans","matchGroups","lastIndex","matchAll","matchAllCaptures","matchAllInto","matchAllCapturesInto","search","source","flags","replace","replaceAll"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexLit","f":[{"n":"pattern","d":{"k":"string"}},{"n":"flags","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"selfRef","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"seqExpr","f":[{"n":"stmts","d":{"r":"T21"}},{"n":"result","d":{"r":"IrExpr"}},{"n":"generatorDelegate","o":true,"d":{"k":"boolean","u":true}},{"n":"diverges","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setIntrinsic","f":[{"n":"method","d":{"k":"string","e":["clone","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterEnter","iterExit","add","toArray"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setNew","f":[{"n":"seed","o":true,"d":{"r":"IrExpr","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strCmp","f":[{"n":"op","d":{"k":"string","e":["<","<=",">",">="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strConcat","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strEq","f":[{"n":"negated","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","slice","charCodeAt","charAt","startsWith","endsWith","substring","repeat","trim","trimStart","trimEnd","split","padStart","padEnd","toLowerCase","toUpperCase","normalize","isWellFormed","toWellFormed","byteLength","cpAtByte"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strLit","f":[{"n":"value","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"templateStrings","f":[{"n":"key","d":{"k":"string"}},{"n":"cooked","d":{"r":"T8"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ternary","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"IrExpr"}},{"n":"else_","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toBool","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toString","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unary","f":[{"n":"op","d":{"k":"string","e":["-","!","~"]}},{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionDisc","f":[{"n":"unionId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"negated","d":{"k":"boolean"}},{"n":"sameValue","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionFuncEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"union","d":{"r":"IrExpr"}},{"n":"func","d":{"r":"IrExpr"}},{"n":"negated","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionIsTag","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"negated","d":{"k":"boolean"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionKeyGet","f":[{"n":"unionId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionNarrow","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionRetype","f":[{"n":"fromId","d":{"k":"string"}},{"n":"unionId","d":{"k":"string"}},{"n":"tags","d":{"r":"T16"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionWrap","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unitLit","f":[{"n":"unit","d":{"k":"string","e":["undefined","null"]}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"upcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varRef","f":[{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewSource","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"virtualCall","f":[{"n":"className","d":{"k":"string"}},{"n":"method","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"targets","o":true,"d":{"r":"T8","u":true}}]},{"k":"yieldExpr","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"delegated","o":true,"d":{"k":"boolean","u":true}},{"n":"captureCompletion","o":true,"d":{"r":"T78","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T59":{"t":"array","i":{"r":"T79"}},"T60":{"t":"object","f":[{"n":"member","d":{"k":"string"}},{"n":"helper","d":{"k":"string"}}]},"T61":{"t":"arms","a":[{"t":"key:globalId","d":{"r":"T80"}},{"t":"key:wellKnown","d":{"r":"T81"}},{"t":"key:registry","d":{"r":"T82"}}]},"T62":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}}]},"IrRecordField":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}}]},"T64":{"t":"array","i":{"r":"T83"}},"T65":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"sha256","d":{"k":"string"}},{"n":"placeholder","o":true,"d":{"k":"boolean","u":true}},{"n":"generated","o":true,"d":{"k":"string","u":true}}]},"T66":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"target","d":{"k":"string"}}]},"IrFfiParam":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","mutable-bytes"]}},{"t":"key:context","d":{"r":"IrFfiContextParam"}},{"t":"key:callback.id","d":{"r":"IrFfiCallbackParam"}},{"t":"key:callback.release","d":{"r":"IrFfiReleaseParam"}}]},"T68":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","bool","bytes","cstring"]}},"T69":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","i64","u64","bool","bytes","cstring"]}},"T70":{"t":"array","i":{"r":"IrExpr"}},"T71":{"t":"array","i":{"r":"T87"}},"T72":{"t":"array","i":{"r":"T88"}},"T73":{"t":"object","f":[{"n":"record","d":{"r":"IrType"}}]},"T74":{"t":"object","f":[{"n":"diff","o":true,"d":{"k":"string","e":["full"],"u":true}},{"n":"skipPrototype","o":true,"d":{"k":"boolean","u":true}}]},"T75":{"t":"array","i":{"r":"T89"}},"T76":{"t":"array","i":{"r":"T90"}},"T77":{"t":"array","i":{"r":"T91"}},"T78":{"t":"object","f":[{"n":"returnType","d":{"r":"IrType"}}]},"T79":{"t":"object","f":[{"n":"test","d":{"r":"IrExpr","n":true}},{"n":"body","d":{"r":"T21"}}]},"T80":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"globalId","d":{"k":"string"}}]},"T81":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"wellKnown","d":{"k":"string"}}]},"T82":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"registry","d":{"k":"string"}}]},"T83":{"t":"object","f":[{"n":"tag","d":{"k":"number"}},{"n":"values","d":{"r":"T92"}}]},"IrFfiContextParam":{"t":"object","f":[{"n":"context","d":{"k":"string"}}]},"IrFfiCallbackParam":{"t":"object","f":[{"n":"callback","d":{"r":"T93"}}]},"IrFfiReleaseParam":{"t":"object","f":[{"n":"callback","d":{"r":"T94"}}]},"T87":{"t":"object","f":[{"n":"arg","d":{"k":"number"}},{"n":"what","d":{"k":"string"}}]},"T88":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T89":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T90":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}}]},"T91":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflow","o":true,"d":{"k":"boolean","u":true}}]},"T92":{"t":"array","i":{"r":"T95"}},"T93":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"params","d":{"r":"T96"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}},{"n":"lifetime","d":{"k":"string","e":["call","retained"]}},{"n":"invoke","d":{"k":"string","e":["script-thread","foreign"]}}]},"T94":{"t":"object","f":[{"n":"release","d":{"k":"string"}},{"n":"params","d":{"r":"T96"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}}]},"T95":{"t":"arms","a":[{"t":"string","d":{"k":"string"}},{"t":"number","d":{"k":"number"}},{"t":"boolean","d":{"k":"boolean"}}]},"T96":{"t":"array","i":{"r":"T97"}},"T97":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","cstring"]}},{"t":"object","d":{"r":"IrFfiContextParam"}}]}};
+export const IR_SCHEMA: IrSchemaTable = {"IrModule":{"t":"object","f":[{"n":"irVersion","d":{"k":"number","e":[17]}},{"n":"sourceFile","d":{"k":"string"}},{"n":"functions","d":{"r":"T2"}},{"n":"classes","o":true,"d":{"r":"T3","u":true}},{"n":"globals","o":true,"d":{"r":"T4","u":true}},{"n":"records","o":true,"d":{"r":"T5","u":true}},{"n":"unions","o":true,"d":{"r":"T6","u":true}},{"n":"entry","d":{"k":"string"}},{"n":"workers","o":true,"d":{"k":"boolean","u":true}},{"n":"workerThreads","o":true,"d":{"k":"boolean","u":true}},{"n":"declBoundary","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredFactFiles","o":true,"d":{"r":"T7","u":true}},{"n":"declOrigins","o":true,"d":{"r":"T8","u":true}},{"n":"lifetimeRegions","o":true,"d":{"k":"boolean","u":true}},{"n":"foreignElementKeys","o":true,"d":{"r":"T8","u":true}},{"n":"recordLinks","o":true,"d":{"r":"T9","u":true}},{"n":"recordSourcesFolded","o":true,"d":{"r":"T8","u":true}},{"n":"threadSlotKeys","o":true,"d":{"r":"T8","u":true}},{"n":"weakKeys","o":true,"d":{"r":"T8","u":true}},{"n":"bytesHeadersMutable","o":true,"d":{"k":"boolean","u":true}},{"n":"freezableArrays","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyDynWrites","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyArrayWrites","o":true,"d":{"r":"T8","u":true}},{"n":"untypedIntegrity","o":true,"d":{"k":"boolean","u":true}},{"n":"commonJsEntry","o":true,"d":{"k":"boolean","u":true}},{"n":"nodeIsland","o":true,"d":{"r":"T10","u":true}},{"n":"ffiImports","o":true,"d":{"r":"T11","u":true}},{"n":"lib","o":true,"d":{"r":"IrLibSection","u":true}},{"n":"contracts","o":true,"d":{"r":"IrContracts","u":true}},{"n":"int32ArrayCandidates","o":true,"d":{"r":"T8","u":true}},{"n":"wasmModules","o":true,"d":{"r":"T14","u":true}},{"n":"wasmUntranslated","o":true,"d":{"r":"T15","u":true}},{"n":"wasmCustomSections","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeOverrideArrayKinds","o":true,"d":{"r":"T16","u":true}}]},"IrFunction":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"sourceName","o":true,"d":{"k":"string","u":true}},{"n":"displayName","o":true,"d":{"k":"string","u":true}},{"n":"sourceText","o":true,"d":{"k":"string","u":true}},{"n":"ownsPrototype","o":true,"d":{"k":"boolean","u":true}},{"n":"params","d":{"r":"T17"}},{"n":"returnType","d":{"r":"IrType"}},{"n":"locals","d":{"r":"T19"}},{"n":"captures","o":true,"d":{"r":"T17","u":true}},{"n":"classCaptures","o":true,"d":{"r":"T20","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"jsEntry","o":true,"d":{"k":"string","u":true}},{"n":"boxesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tier","o":true,"d":{"k":"string","e":["dynamic"],"u":true}},{"n":"speculativeDispatch","o":true,"d":{"k":"boolean","u":true}},{"n":"fastRead","o":true,"d":{"k":"string","e":["index"],"u":true}},{"n":"plainLoops","o":true,"d":{"k":"boolean","u":true}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"generator","o":true,"d":{"r":"T23","u":true}},{"n":"asyncCacheGlobal","o":true,"d":{"k":"string","u":true}},{"n":"asyncCycleCacheGlobal","o":true,"d":{"k":"string","u":true}}]},"T2":{"t":"array","i":{"r":"IrFunction"}},"T3":{"t":"array","i":{"r":"IrClassDef"}},"T4":{"t":"array","i":{"r":"IrGlobal"}},"T5":{"t":"array","i":{"r":"IrRecordShape"}},"T6":{"t":"array","i":{"r":"IrUnionDef"}},"T7":{"t":"array","i":{"r":"T28"}},"T8":{"t":"array","i":{"k":"string"}},"T9":{"t":"array","i":{"r":"IrRecordLink"}},"T10":{"t":"object","f":[{"n":"libnode","d":{"k":"string"}},{"n":"nodeVersion","d":{"k":"string"}},{"n":"modules","o":true,"d":{"r":"IrNodeIslandModules","u":true}}]},"T11":{"t":"array","i":{"r":"IrFfiImport"}},"IrLibSection":{"t":"object","f":[{"n":"profileName","d":{"k":"string"}},{"n":"prefix","d":{"k":"string"}},{"n":"initSymbol","d":{"k":"string"}},{"n":"sinkRegisterSymbol","d":{"k":"string"}},{"n":"collectSymbol","d":{"k":"string","n":true}},{"n":"resultResetSymbol","d":{"k":"string","n":true}},{"n":"threadInstances","d":{"k":"boolean"}},{"n":"callbackRegisterSymbol","o":true,"d":{"k":"string","u":true}},{"n":"callbacks","o":true,"d":{"r":"T32","u":true}},{"n":"hostLoop","o":true,"d":{"r":"IrLibHostLoop","u":true}},{"n":"hostOperations","o":true,"d":{"r":"T8","u":true}},{"n":"exports","d":{"r":"T34"}},{"n":"trapOverlays","d":{"r":"T35"}},{"n":"identity","o":true,"d":{"r":"IrLibIdentity","u":true}}]},"IrContracts":{"t":"object","f":[{"n":"int32Fields","o":true,"d":{"r":"T8","u":true}},{"n":"int32Params","o":true,"d":{"r":"T8","u":true}},{"n":"int32Returns","o":true,"d":{"r":"T8","u":true}},{"n":"int32Locals","o":true,"d":{"r":"T8","u":true}},{"n":"int32Elements","o":true,"d":{"r":"T8","u":true}},{"n":"noThrow","o":true,"d":{"r":"T8","u":true}},{"n":"acyclic","o":true,"d":{"r":"T8","u":true}},{"n":"immortalGlobals","o":true,"d":{"r":"T8","u":true}},{"n":"programLifetime","o":true,"d":{"r":"T8","u":true}},{"n":"inlineArrays","o":true,"d":{"r":"T8","u":true}},{"n":"singleOwner","o":true,"d":{"r":"T8","u":true}}]},"T14":{"t":"array","i":{"r":"IrWasmModule"}},"T15":{"t":"array","i":{"r":"IrWasmUntranslated"}},"T16":{"t":"array","i":{"k":"number"}},"T17":{"t":"array","i":{"r":"IrParam"}},"IrType":{"t":"kinds","m":[{"k":"array","f":[{"n":"elem","d":{"r":"IrType"}},{"n":"optionalElements","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bigint","f":[]},{"k":"bigintStats","f":[]},{"k":"bool","f":[]},{"k":"bytes","f":[{"n":"elem","d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"]}}]},{"k":"caught","f":[]},{"k":"child","f":[]},{"k":"childStream","f":[]},{"k":"childWriter","f":[]},{"k":"classval","f":[{"n":"className","d":{"k":"string"}}]},{"k":"cryptoHash","f":[]},{"k":"cryptoHmac","f":[]},{"k":"date","f":[]},{"k":"dgramSocket","f":[]},{"k":"dir","f":[]},{"k":"dyn","f":[]},{"k":"f64","f":[]},{"k":"fileHandle","f":[]},{"k":"fsWatcher","f":[]},{"k":"func","f":[{"n":"params","d":{"r":"T40"}},{"n":"ret","d":{"r":"IrType"}},{"n":"rest","o":true,"d":{"k":"boolean","u":true}},{"n":"restAbi","o":true,"d":{"k":"string","e":["typed"],"u":true}},{"n":"argumentsAll","o":true,"d":{"k":"boolean","u":true}},{"n":"argumentsPresence","o":true,"d":{"k":"boolean","u":true}}]},{"k":"generator","f":[{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"yieldT","d":{"r":"IrType"}},{"n":"retT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}}]},{"k":"http2Session","f":[]},{"k":"http2Stream","f":[]},{"k":"httpClientReq","f":[]},{"k":"httpReq","f":[]},{"k":"httpRes","f":[]},{"k":"i64","f":[]},{"k":"jsval","f":[]},{"k":"map","f":[{"n":"key","d":{"r":"IrType"}},{"n":"value","d":{"r":"IrType"}}]},{"k":"mkdtempResult","f":[]},{"k":"moduleNs","f":[{"n":"moduleId","d":{"k":"string"}}]},{"k":"netServer","f":[]},{"k":"netSocket","f":[]},{"k":"nullT","f":[]},{"k":"object","f":[{"n":"className","d":{"k":"string"}}]},{"k":"procStream","f":[]},{"k":"promise","f":[{"n":"inner","d":{"r":"IrType"}}]},{"k":"record","f":[{"n":"shapeId","d":{"k":"string"}}]},{"k":"regex","f":[]},{"k":"searchParams","f":[]},{"k":"secureCtx","f":[]},{"k":"set","f":[{"n":"elem","d":{"r":"IrType"}}]},{"k":"spawnRes","f":[]},{"k":"statWatcher","f":[]},{"k":"stats","f":[]},{"k":"string","f":[]},{"k":"symbol","f":[]},{"k":"testCtx","f":[]},{"k":"u64","f":[]},{"k":"undefinedT","f":[]},{"k":"union","f":[{"n":"unionId","d":{"k":"string"}}]},{"k":"url","f":[]},{"k":"void","f":[]},{"k":"watchEvents","f":[]}]},"T19":{"t":"array","i":{"r":"IrLocal"}},"T20":{"t":"array","i":{"r":"T42"}},"T21":{"t":"array","i":{"r":"IrStmt"}},"SrcLoc":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"start","d":{"k":"number"}},{"n":"end","d":{"k":"number"}}]},"T23":{"t":"object","f":[{"n":"yieldT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}},{"n":"resultType","d":{"r":"T44"}},{"n":"closesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tag","o":true,"d":{"k":"string","u":true}},{"n":"inheritsTag","o":true,"d":{"k":"boolean","u":true}},{"n":"bindAtCall","o":true,"d":{"k":"boolean","u":true}}]},"IrClassDef":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"localCaptures","o":true,"d":{"r":"T17","u":true}},{"n":"localBaseCapture","o":true,"d":{"k":"number","u":true}},{"n":"baseValueGlobal","o":true,"d":{"k":"string","u":true}},{"n":"jsName","o":true,"d":{"k":"string","u":true}},{"n":"jsLength","o":true,"d":{"k":"number","u":true}},{"n":"ownStaticFields","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeDataHelper","o":true,"d":{"k":"string","u":true}},{"n":"instancePrototypeHelper","o":true,"d":{"k":"string","u":true}},{"n":"stringTagHelper","o":true,"d":{"k":"string","u":true}},{"n":"viewAccessors","o":true,"d":{"r":"T45","u":true}},{"n":"tracksOwnFields","o":true,"d":{"k":"boolean","u":true}},{"n":"errorNameAfter","o":true,"d":{"k":"string","u":true,"n":true}},{"n":"errorBagOrder","o":true,"d":{"k":"boolean","u":true}},{"n":"symbolFields","o":true,"d":{"r":"T46","u":true}},{"n":"runtime","o":true,"d":{"k":"boolean","u":true}},{"n":"arrayElem","o":true,"d":{"r":"IrType","u":true}},{"n":"arrayFields","o":true,"d":{"k":"string","u":true}},{"n":"arraySpecies","o":true,"d":{"k":"string","u":true}},{"n":"base","o":true,"d":{"k":"string","u":true}},{"n":"fields","d":{"r":"T47"}},{"n":"methods","o":true,"d":{"r":"T8","u":true}},{"n":"prototypeNames","o":true,"d":{"r":"T8","u":true}},{"n":"abstract","o":true,"d":{"k":"boolean","u":true}},{"n":"abstractMethods","o":true,"d":{"r":"T8","u":true}},{"n":"genericOf","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},"IrGlobal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}},{"n":"initFlag","o":true,"d":{"k":"string","u":true}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}}]},"IrRecordShape":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"fields","d":{"r":"T49"}},{"n":"tuple","o":true,"d":{"k":"boolean","u":true}},{"n":"indexValue","o":true,"d":{"r":"IrType","u":true}},{"n":"freezable","o":true,"d":{"k":"boolean","u":true}},{"n":"declaredOrder","o":true,"d":{"r":"T8","u":true}},{"n":"accessorOrder","o":true,"d":{"r":"T8","u":true}},{"n":"orderVariants","o":true,"d":{"r":"T50","u":true}}]},"IrUnionDef":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"arms","d":{"r":"T40"}},{"n":"discriminant","o":true,"d":{"r":"IrUnionDiscriminant","u":true}}]},"T28":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"pkg","d":{"k":"string"}}]},"IrRecordLink":{"t":"object","f":[{"n":"pair","d":{"k":"number"}},{"n":"from","d":{"k":"string"}},{"n":"to","d":{"k":"string"}},{"n":"compose","d":{"k":"string"}}]},"IrNodeIslandModules":{"t":"object","f":[{"n":"root","d":{"k":"string"}},{"n":"files","d":{"r":"T52"}},{"n":"links","d":{"r":"T53"}},{"n":"location","o":true,"d":{"k":"string","u":true}}]},"IrFfiImport":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"symbol","d":{"k":"string"}},{"n":"library","o":true,"d":{"k":"string","u":true}},{"n":"callbackOperation","o":true,"d":{"k":"string","e":["register","release"],"u":true}},{"n":"callbackTarget","o":true,"d":{"k":"string","u":true}},{"n":"params","d":{"r":"T54"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}}]},"T32":{"t":"array","i":{"r":"IrLibCallback"}},"IrLibHostLoop":{"t":"object","f":[{"n":"initSymbol","d":{"k":"string"}},{"n":"stepSymbol","d":{"k":"string"}},{"n":"nextDeadlineSymbol","d":{"k":"string"}},{"n":"pollFdsSymbol","d":{"k":"string"}},{"n":"waitHandlesSymbol","o":true,"d":{"k":"string","u":true}},{"n":"shutdownSymbol","d":{"k":"string"}},{"n":"opResolveSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opRejectSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opCancelSymbol","o":true,"d":{"k":"string","u":true}}]},"T34":{"t":"array","i":{"r":"IrLibExport"}},"T35":{"t":"array","i":{"r":"IrLibTrapOverlay"}},"IrLibIdentity":{"t":"object","f":[{"n":"buildIdSymbol","d":{"k":"string"}},{"n":"abiVersionSymbol","d":{"k":"string"}},{"n":"buildId","d":{"k":"string"}},{"n":"abiVersion","d":{"k":"number"}}]},"IrWasmModule":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"bytes","d":{"k":"string"}}]},"IrWasmUntranslated":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"reason","d":{"k":"string"}}]},"IrParam":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}}]},"T40":{"t":"array","i":{"r":"IrType"}},"IrLocal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}},{"n":"boxed","o":true,"d":{"k":"boolean","u":true}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}}]},"T42":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}},{"n":"slot","d":{"k":"number"}}]},"IrStmt":{"t":"kinds","m":[{"k":"arrayDelete","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySetLength","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"length","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"pop","o":true,"d":{"k":"boolean","u":true}},{"n":"reserve","o":true,"d":{"k":"boolean","u":true}}]},{"k":"arraySetUndefined","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assign","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"initializes","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"block","f":[{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"break","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesSet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"continue","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"doWhile","f":[{"n":"body","d":{"r":"T21"}},{"n":"cond","d":{"r":"IrExpr"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"exprStmt","f":[{"n":"expr","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"sloppy","o":true,"d":{"k":"boolean","u":true}},{"n":"define","o":true,"d":{"k":"boolean","u":true}},{"n":"attributesChecked","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"for","f":[{"n":"init","d":{"r":"IrStmt","n":true}},{"n":"cond","d":{"r":"IrExpr","n":true}},{"n":"update","d":{"r":"IrStmt","n":true}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"forOf","f":[{"n":"localId","d":{"k":"string"}},{"n":"iterable","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genBindBarrier","f":[{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"if","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"T21"}},{"n":"else_","d":{"r":"T21","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyDelete","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeySet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"rethrow","f":[{"n":"localId","d":{"k":"string"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"return","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"runtimeFence","f":[{"n":"code","d":{"k":"string"}},{"n":"message","d":{"k":"string"}},{"n":"guarded","o":true,"d":{"k":"boolean","u":true}},{"n":"errorClass","o":true,"d":{"k":"string","e":["type"],"u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"switch","f":[{"n":"disc","d":{"r":"IrExpr"}},{"n":"cases","d":{"r":"T59"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"throw","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"tryCatch","f":[{"n":"tryBody","d":{"r":"T21"}},{"n":"catchBody","d":{"r":"T21","n":true}},{"n":"catchLocalId","d":{"k":"string","n":true}},{"n":"dropFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"finallyBody","d":{"r":"T21","n":true}},{"n":"suppressFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varDecl","f":[{"n":"localId","d":{"k":"string"}},{"n":"init","d":{"r":"IrExpr","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"while","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T44":{"t":"object","f":[{"n":"kind","d":{"k":"string","e":["record"]}},{"n":"shapeId","d":{"k":"string"}}]},"T45":{"t":"array","i":{"r":"T60"}},"T46":{"t":"array","i":{"r":"T61"}},"T47":{"t":"array","i":{"r":"T62"}},"IrBindingSource":{"t":"object","f":[{"n":"loc","d":{"r":"SrcLoc"}},{"n":"scope","d":{"r":"SrcLoc"}}]},"T49":{"t":"array","i":{"r":"IrRecordField"}},"T50":{"t":"array","i":{"r":"T8"}},"IrUnionDiscriminant":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"cases","d":{"r":"T64"}}]},"T52":{"t":"array","i":{"r":"T65"}},"T53":{"t":"array","i":{"r":"T66"}},"T54":{"t":"array","i":{"r":"IrFfiParam"}},"IrLibCallback":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"slot","d":{"k":"number"}},{"n":"params","d":{"r":"T68"}},{"n":"returns","d":{"k":"string","e":["u8","u32","i32","f64","i64","u64","bool","void","pointer"]}},{"n":"unregisteredTrap","d":{"k":"string"}}]},"IrLibExport":{"t":"object","f":[{"n":"symbol","d":{"k":"string"}},{"n":"fnName","d":{"k":"string"}},{"n":"params","d":{"r":"T69"}},{"n":"returns","d":{"k":"string","e":["string","f64","i64","u64","bool","bytes","void","cstring"]}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"inboundBytesTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundIntTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundCstringTrap","o":true,"d":{"k":"string","u":true}}]},"IrLibTrapOverlay":{"t":"object","f":[{"n":"code","d":{"k":"string"}},{"n":"teaching","o":true,"d":{"k":"string","u":true}},{"n":"remediation","o":true,"d":{"k":"string","u":true}}]},"IrExpr":{"t":"kinds","m":[{"k":"arrIntrinsic","f":[{"n":"method","d":{"k":"string","e":["sortPrimitive","toSortedPrimitive","sortValues","sortDense","length","getNumber","indexEq","push","pushSpread","concatSpread","unshift","unshiftSpread","pop","indexOf","includes","nextPresent","join","slice","shift","splice","flatCopy","flatOne","spliceInsert","reverse","copyWithin","fill","fillUndefined","toReversed","toSpliced","withUndefined","with"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayGet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayHas","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayLit","f":[{"n":"elems","d":{"r":"T70"}},{"n":"spreads","o":true,"d":{"r":"T16","u":true}},{"n":"capacity","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayNewLen","f":[{"n":"length","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayRetype","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"fallback","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayState","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assignExpr","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"unobserved","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitUnionExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"promiseTag","d":{"k":"number"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bin","f":[{"n":"op","d":{"k":"string","e":["+","-","*","/","%","**","&","|","^","<<",">>",">>>","<","<=",">",">=","===","!=="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"boolLit","f":[{"n":"value","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","join","slice","copyWithin","fill","toReversed","with","get","toArray","byteLength","buffer","subarray","sortNumeric","sortCompare","setFrom","setFromDyn","toString","toStringVar","readNum","writeNum","readNumVar","writeNumVar","equals","compareBuf","lastIndexOf","indexOfNum","lastIndexOfNum","includesNum","indexOfElem","lastIndexOfElem","includesElem","fillNum","fillStr","fillElem","copy","swap16","swap32","swap64","writeStr","byteOffset","dataViewNew","dvGetUint8","dvGetInt8","dvGetUint16","dvGetInt16","dvGetUint32","dvGetInt32","dvGetFloat16","dvGetFloat32","dvGetFloat64","dvGetBigUint64Number","dvGetBigInt64Number","dvSetUint8","dvSetInt8","dvSetUint16","dvSetInt16","dvSetUint32","dvSetInt32","dvSetFloat16","dvSetFloat32","dvSetFloat64"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"invalidNaN","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bytesNew","f":[{"n":"source","d":{"r":"IrExpr","n":true}},{"n":"from","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"call","f":[{"n":"callee","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"callValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"untyped","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtNarrow","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtTest","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"test","d":{"k":"string","e":["string","number","boolean","object","dynamic","instanceof"]}},{"n":"className","o":true,"d":{"k":"string","u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtToDyn","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"chainRecv","f":[{"n":"id","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"classRef","f":[{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"captures","o":true,"d":{"r":"T8","u":true}}]},{"k":"closure","f":[{"n":"fnName","d":{"k":"string"}},{"n":"captures","d":{"r":"T8"}},{"n":"adapts","o":true,"d":{"k":"boolean","u":true}},{"n":"length","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"constCell","f":[{"n":"numbers","o":true,"d":{"r":"T16","u":true}},{"n":"strings","o":true,"d":{"r":"T8","u":true}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"downcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynArrLit","f":[{"n":"elems","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCall","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"spreads","o":true,"d":{"r":"T71","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"preserveRefs","o":true,"d":{"k":"boolean","u":true}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"shared","o":true,"d":{"k":"boolean","u":true}},{"n":"keyIdentity","o":true,"d":{"k":"boolean","u":true}},{"n":"exact","o":true,"d":{"k":"boolean","u":true}},{"n":"partialView","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredSite","o":true,"d":{"k":"string","u":true}},{"n":"origin","o":true,"d":{"k":"number","u":true}},{"n":"pathIndex","o":true,"d":{"k":"number","u":true}},{"n":"pathKey","o":true,"d":{"k":"string","u":true}},{"n":"kindProven","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynDestrCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"spelling","d":{"k":"string"}},{"n":"firstProp","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynFrom","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"liveRef","o":true,"d":{"k":"boolean","u":true}},{"n":"fnName","o":true,"d":{"k":"string","u":true}},{"n":"fnNameMainThreadOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"fnLength","o":true,"d":{"k":"number","u":true}}]},{"k":"dynHasKey","f":[{"n":"key","d":{"k":"string"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynInvoke","f":[{"n":"recv","d":{"r":"IrExpr"}},{"n":"method","d":{"k":"string"}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"spreads","o":true,"d":{"r":"T72","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynIterN","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"count","d":{"k":"number"}},{"n":"notIterableMessage","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynKeyGet","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynObjLit","f":[{"n":"fields","o":true,"d":{"r":"T73","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynScalarEq","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynTest","f":[{"n":"test","d":{"k":"string","e":["string","number","bigint","boolean","symbol","undefined","object","function","array","bytes","promise","buffer","nullish","null","truthy","error","classCapsule","funcKind"]}},{"n":"bytesElem","o":true,"d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"],"u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ffiCall","f":[{"n":"import","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldAbsent","f":[{"n":"unionId","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldIncDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"fieldDyn","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genResume","f":[{"n":"mode","d":{"k":"string","e":["return","throw","next","step","value","close","delegate"]}},{"n":"gen","d":{"r":"IrExpr"}},{"n":"arg","d":{"r":"IrExpr","n":true}},{"n":"rawResult","o":true,"d":{"r":"T74","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"incDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOfValue","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"classValue","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"intrinsic","f":[{"n":"name","d":{"k":"string","e":["console.log","console.error","console.trace","promise.race","promise.all","promise.allSettled","promise.any","promise.reject","promise.resolve","module.await","module.tdzCheck","threads.publish","region.create","region.enter","region.leave","region.release","itable.open","itable.find","itable.insert","itable.value","itable.size","slots.get","slots.has","slots.set","slots.delete","par.into","par.reduce","par.for"]}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"jsonStringify","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"indent","o":true,"d":{"k":"string","u":true}},{"n":"circular","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"libCall","f":[{"n":"fn","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"prototypeIdentityOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"realTimer","o":true,"d":{"k":"boolean","u":true}},{"n":"assertOptions","o":true,"d":{"r":"T75","u":true}},{"n":"bindsThis","o":true,"d":{"k":"boolean","u":true}},{"n":"namedKey","o":true,"d":{"k":"boolean","u":true}}]},{"k":"logical","f":[{"n":"op","d":{"k":"string","e":["&&","||"]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapIntrinsic","f":[{"n":"method","d":{"k":"string","e":["set","clone","keySet","valueSet","get","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterValue","iterEnter","iterExit"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapNew","f":[{"n":"seed","o":true,"d":{"r":"T76","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"moduleNsRef","f":[{"n":"moduleId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"esmNamespace","o":true,"d":{"k":"boolean","u":true}}]},{"k":"new","f":[{"n":"className","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newPromise","f":[{"n":"executor","d":{"r":"IrExpr"}},{"n":"resolves","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"nullish","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"numLit","f":[{"n":"value","d":{"k":"number"}},{"n":"spelling","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"optChain","f":[{"n":"id","d":{"k":"string"}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"orDefault","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"retag","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseVoidWiden","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseWithResolvers","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordClone","f":[{"n":"source","d":{"r":"IrExpr"}},{"n":"overrides","d":{"r":"T77"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"missNaN","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordLit","f":[{"n":"fields","d":{"r":"T78"}},{"n":"nullProto","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordNullProto","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfKeys","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexIntrinsic","f":[{"n":"method","d":{"k":"string","e":["split","toString","test","match","exec","execGroups","execSpans","matchGroups","lastIndex","matchAll","matchAllCaptures","matchAllInto","matchAllCapturesInto","search","source","flags","replace","replaceAll"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexLit","f":[{"n":"pattern","d":{"k":"string"}},{"n":"flags","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"selfRef","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"seqExpr","f":[{"n":"stmts","d":{"r":"T21"}},{"n":"result","d":{"r":"IrExpr"}},{"n":"generatorDelegate","o":true,"d":{"k":"boolean","u":true}},{"n":"diverges","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setIntrinsic","f":[{"n":"method","d":{"k":"string","e":["clone","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterEnter","iterExit","add","toArray"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setNew","f":[{"n":"seed","o":true,"d":{"r":"IrExpr","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strCmp","f":[{"n":"op","d":{"k":"string","e":["<","<=",">",">="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strConcat","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strEq","f":[{"n":"negated","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","slice","charCodeAt","charAt","startsWith","endsWith","substring","repeat","trim","trimStart","trimEnd","split","padStart","padEnd","toLowerCase","toUpperCase","normalize","isWellFormed","toWellFormed","byteLength","cpAtByte"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strLit","f":[{"n":"value","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"templateStrings","f":[{"n":"key","d":{"k":"string"}},{"n":"cooked","d":{"r":"T8"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ternary","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"IrExpr"}},{"n":"else_","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toBool","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toString","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unary","f":[{"n":"op","d":{"k":"string","e":["-","!","~"]}},{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionDisc","f":[{"n":"unionId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"negated","d":{"k":"boolean"}},{"n":"sameValue","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionFuncEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"union","d":{"r":"IrExpr"}},{"n":"func","d":{"r":"IrExpr"}},{"n":"negated","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionIsTag","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"negated","d":{"k":"boolean"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionKeyGet","f":[{"n":"unionId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionNarrow","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionRetype","f":[{"n":"fromId","d":{"k":"string"}},{"n":"unionId","d":{"k":"string"}},{"n":"tags","d":{"r":"T16"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionWrap","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unitLit","f":[{"n":"unit","d":{"k":"string","e":["undefined","null"]}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"upcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varRef","f":[{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewSource","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"virtualCall","f":[{"n":"className","d":{"k":"string"}},{"n":"method","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"targets","o":true,"d":{"r":"T8","u":true}}]},{"k":"yieldExpr","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"delegated","o":true,"d":{"k":"boolean","u":true}},{"n":"captureCompletion","o":true,"d":{"r":"T79","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T59":{"t":"array","i":{"r":"T80"}},"T60":{"t":"object","f":[{"n":"member","d":{"k":"string"}},{"n":"helper","d":{"k":"string"}}]},"T61":{"t":"arms","a":[{"t":"key:globalId","d":{"r":"T81"}},{"t":"key:wellKnown","d":{"r":"T82"}},{"t":"key:registry","d":{"r":"T83"}}]},"T62":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}}]},"IrRecordField":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}}]},"T64":{"t":"array","i":{"r":"T84"}},"T65":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"sha256","d":{"k":"string"}},{"n":"placeholder","o":true,"d":{"k":"boolean","u":true}},{"n":"generated","o":true,"d":{"k":"string","u":true}}]},"T66":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"target","d":{"k":"string"}}]},"IrFfiParam":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","mutable-bytes"]}},{"t":"key:context","d":{"r":"IrFfiContextParam"}},{"t":"key:callback.id","d":{"r":"IrFfiCallbackParam"}},{"t":"key:callback.release","d":{"r":"IrFfiReleaseParam"}}]},"T68":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","bool","bytes","cstring"]}},"T69":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","i64","u64","bool","bytes","cstring"]}},"T70":{"t":"array","i":{"r":"IrExpr"}},"T71":{"t":"array","i":{"r":"T88"}},"T72":{"t":"array","i":{"r":"T89"}},"T73":{"t":"array","i":{"r":"T90"}},"T74":{"t":"object","f":[{"n":"record","d":{"r":"IrType"}}]},"T75":{"t":"object","f":[{"n":"diff","o":true,"d":{"k":"string","e":["full"],"u":true}},{"n":"skipPrototype","o":true,"d":{"k":"boolean","u":true}}]},"T76":{"t":"array","i":{"r":"T91"}},"T77":{"t":"array","i":{"r":"T92"}},"T78":{"t":"array","i":{"r":"T93"}},"T79":{"t":"object","f":[{"n":"returnType","d":{"r":"IrType"}}]},"T80":{"t":"object","f":[{"n":"test","d":{"r":"IrExpr","n":true}},{"n":"body","d":{"r":"T21"}}]},"T81":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"globalId","d":{"k":"string"}}]},"T82":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"wellKnown","d":{"k":"string"}}]},"T83":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"registry","d":{"k":"string"}}]},"T84":{"t":"object","f":[{"n":"tag","d":{"k":"number"}},{"n":"values","d":{"r":"T94"}}]},"IrFfiContextParam":{"t":"object","f":[{"n":"context","d":{"k":"string"}}]},"IrFfiCallbackParam":{"t":"object","f":[{"n":"callback","d":{"r":"T95"}}]},"IrFfiReleaseParam":{"t":"object","f":[{"n":"callback","d":{"r":"T96"}}]},"T88":{"t":"object","f":[{"n":"arg","d":{"k":"number"}},{"n":"what","d":{"k":"string"}}]},"T89":{"t":"object","f":[{"n":"arg","d":{"k":"number"}},{"n":"what","d":{"k":"string"}}]},"T90":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T91":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T92":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}}]},"T93":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflow","o":true,"d":{"k":"boolean","u":true}}]},"T94":{"t":"array","i":{"r":"T97"}},"T95":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"params","d":{"r":"T98"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}},{"n":"lifetime","d":{"k":"string","e":["call","retained"]}},{"n":"invoke","d":{"k":"string","e":["script-thread","foreign"]}}]},"T96":{"t":"object","f":[{"n":"release","d":{"k":"string"}},{"n":"params","d":{"r":"T98"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}}]},"T97":{"t":"arms","a":[{"t":"string","d":{"k":"string"}},{"t":"number","d":{"k":"number"}},{"t":"boolean","d":{"k":"boolean"}}]},"T98":{"t":"array","i":{"r":"T99"}},"T99":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","cstring"]}},{"t":"object","d":{"r":"IrFfiContextParam"}}]}};
 
 function encIrModule(w: IrWriter, v: IrModule): void {
   w.keys(Object.keys(v), KEYS0);
@@ -3384,6 +3385,11 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
         encIrExpr(w, v.calleeNameValue);
       }
       encT70(w, v.args);
+      if (v.spreads === undefined) w.byte(0);
+      else {
+        w.byte(1);
+        encT72(w, v.spreads);
+      }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
@@ -3422,7 +3428,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.fields === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT72(w, v.fields);
+        encT73(w, v.fields);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3518,7 +3524,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.rawResult === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT73(w, v.rawResult);
+        encT74(w, v.rawResult);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3599,7 +3605,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.assertOptions === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT74(w, v.assertOptions);
+        encT75(w, v.assertOptions);
       }
       if (v.bindsThis === undefined) w.byte(0);
       else {
@@ -3639,7 +3645,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.seed === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT75(w, v.seed);
+        encT76(w, v.seed);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3754,7 +3760,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       w.length(61);
       w.keys(Object.keys(v), KEYS170);
       encIrExpr(w, v.source);
-      encT76(w, v.overrides);
+      encT77(w, v.overrides);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
@@ -3802,7 +3808,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     case "recordLit": {
       w.length(65);
       w.keys(Object.keys(v), KEYS174);
-      encT77(w, v.fields);
+      encT78(w, v.fields);
       if (v.nullProto === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -4170,7 +4176,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.captureCompletion === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT78(w, v.captureCompletion);
+        encT79(w, v.captureCompletion);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4462,9 +4468,10 @@ function decIrExpr(r: IrReader): IrExpr {
       const f2 = r.str();
       const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynInvoke>.calleeNameValue") === 0 ? undefined : decIrExpr(r);
       const f4 = decT70(r);
-      const f5 = decIrType(r);
-      const f6 = decSrcLoc(r);
-      const o: Extract<IrExpr, { kind: "dynInvoke" }> = { kind: "dynInvoke", recv: f0, method: f1, calleeName: f2, ...(f3 !== undefined ? { calleeNameValue: f3 } : {}), args: f4, type: f5, loc: f6 };
+      const f5 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynInvoke>.spreads") === 0 ? undefined : decT72(r);
+      const f6 = decIrType(r);
+      const f7 = decSrcLoc(r);
+      const o: Extract<IrExpr, { kind: "dynInvoke" }> = { kind: "dynInvoke", recv: f0, method: f1, calleeName: f2, ...(f3 !== undefined ? { calleeNameValue: f3 } : {}), args: f4, ...(f5 !== undefined ? { spreads: f5 } : {}), type: f6, loc: f7 };
       return o;
     }
     case 32: {
@@ -4486,7 +4493,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 34: {
-      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynObjLit>.fields") === 0 ? undefined : decT72(r);
+      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynObjLit>.fields") === 0 ? undefined : decT73(r);
       const f1 = decIrType(r);
       const f2 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "dynObjLit" }> = { kind: "dynObjLit", ...(f0 !== undefined ? { fields: f0 } : {}), type: f1, loc: f2 };
@@ -4551,7 +4558,7 @@ function decIrExpr(r: IrReader): IrExpr {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "genResume" }>["mode"]>);
       const f1 = decIrExpr(r);
       const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<genResume>.arg") === 0 ? null : decIrExpr(r);
-      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<genResume>.rawResult") === 0 ? undefined : decT73(r);
+      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<genResume>.rawResult") === 0 ? undefined : decT74(r);
       const f4 = decIrType(r);
       const f5 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "genResume" }> = { kind: "genResume", mode: f0, gen: f1, arg: f2, ...(f3 !== undefined ? { rawResult: f3 } : {}), type: f4, loc: f5 };
@@ -4606,7 +4613,7 @@ function decIrExpr(r: IrReader): IrExpr {
       const f3 = decSrcLoc(r);
       const f4 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.prototypeIdentityOnly") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["prototypeIdentityOnly"]>);
       const f5 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.realTimer") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["realTimer"]>);
-      const f6 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions") === 0 ? undefined : decT74(r);
+      const f6 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions") === 0 ? undefined : decT75(r);
       const f7 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.bindsThis") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["bindsThis"]>);
       const f8 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.namedKey") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["namedKey"]>);
       const o: Extract<IrExpr, { kind: "libCall" }> = { kind: "libCall", fn: f0, args: f1, type: f2, loc: f3, ...(f4 !== undefined ? { prototypeIdentityOnly: f4 } : {}), ...(f5 !== undefined ? { realTimer: f5 } : {}), ...(f6 !== undefined ? { assertOptions: f6 } : {}), ...(f7 !== undefined ? { bindsThis: f7 } : {}), ...(f8 !== undefined ? { namedKey: f8 } : {}) };
@@ -4631,7 +4638,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 50: {
-      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<mapNew>.seed") === 0 ? undefined : decT75(r);
+      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<mapNew>.seed") === 0 ? undefined : decT76(r);
       const f1 = decIrType(r);
       const f2 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "mapNew" }> = { kind: "mapNew", ...(f0 !== undefined ? { seed: f0 } : {}), type: f1, loc: f2 };
@@ -4718,7 +4725,7 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 61: {
       const f0 = decIrExpr(r);
-      const f1 = decT76(r);
+      const f1 = decT77(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "recordClone" }> = { kind: "recordClone", source: f0, overrides: f1, type: f2, loc: f3 };
@@ -4754,7 +4761,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 65: {
-      const f0 = decT77(r);
+      const f0 = decT78(r);
       const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<recordLit>.nullProto") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "recordLit" }>["nullProto"]>);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
@@ -5045,7 +5052,7 @@ function decIrExpr(r: IrReader): IrExpr {
       const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.value") === 0 ? null : decIrExpr(r);
       const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.awaited") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["awaited"]>);
       const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.delegated") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["delegated"]>);
-      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.captureCompletion") === 0 ? undefined : decT78(r);
+      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.captureCompletion") === 0 ? undefined : decT79(r);
       const f4 = decIrType(r);
       const f5 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "yieldExpr" }> = { kind: "yieldExpr", value: f0, ...(f1 !== undefined ? { awaited: f1 } : {}), ...(f2 !== undefined ? { delegated: f2 } : {}), ...(f3 !== undefined ? { captureCompletion: f3 } : {}), type: f4, loc: f5 };
@@ -5058,13 +5065,13 @@ function decIrExpr(r: IrReader): IrExpr {
 function encT59(w: IrWriter, v: NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT79(w, item);
+    encT80(w, item);
   }
 }
 function decT59(r: IrReader): NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT79(r));
+  for (let i = 0; i < length; i++) out.push(decT80(r));
   return out;
 }
 
@@ -5083,17 +5090,17 @@ function decT60(r: IrReader): NonNullable<NonNullable<IrClassDef["viewAccessors"
 function encT61(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>): void {
   if (typeof v === "object" && "globalId" in v) {
     w.length(0);
-    encT80(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>);
+    encT81(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>);
     return;
   }
   if (typeof v === "object" && "wellKnown" in v) {
     w.length(1);
-    encT81(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>);
+    encT82(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>);
     return;
   }
   if (typeof v === "object" && "registry" in v) {
     w.length(2);
-    encT82(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>);
+    encT83(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>);
     return;
   }
   throw new Error("IR codec: no arm of T61 matches");
@@ -5101,11 +5108,11 @@ function encT61(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["symbolFields
 function decT61(r: IrReader): NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]> {
   switch (r.length()) {
     case 0:
-      return decT80(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
-    case 1:
       return decT81(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
-    case 2:
+    case 1:
       return decT82(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
+    case 2:
+      return decT83(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
   }
   throw new Error("IR codec: invalid T61 arm");
 }
@@ -5143,13 +5150,13 @@ function decIrRecordField(r: IrReader): IrRecordField {
 function encT64(w: IrWriter, v: NonNullable<IrUnionDiscriminant["cases"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT83(w, item);
+    encT84(w, item);
   }
 }
 function decT64(r: IrReader): NonNullable<IrUnionDiscriminant["cases"]> {
   const length = r.length();
   const out: NonNullable<IrUnionDiscriminant["cases"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT83(r));
+  for (let i = 0; i < length; i++) out.push(decT84(r));
   return out;
 }
 
@@ -5270,40 +5277,53 @@ function decT70(r: IrReader): NonNullable<Extract<IrExpr, { kind: "arrIntrinsic"
 function encT71(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT87(w, item);
+    encT88(w, item);
   }
 }
 function decT71(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT87(r));
-  return out;
-}
-
-function encT72(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>): void {
-  w.length(v.length);
-  for (const item of v) {
-    encT88(w, item);
-  }
-}
-function decT72(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]> {
-  const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT88(r));
   return out;
 }
 
-function encT73(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]>): void {
+function encT72(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynInvoke" }>["spreads"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT89(w, item);
+  }
+}
+function decT72(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynInvoke" }>["spreads"]> {
+  const length = r.length();
+  const out: NonNullable<Extract<IrExpr, { kind: "dynInvoke" }>["spreads"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT89(r));
+  return out;
+}
+
+function encT73(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT90(w, item);
+  }
+}
+function decT73(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]> {
+  const length = r.length();
+  const out: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT90(r));
+  return out;
+}
+
+function encT74(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]>): void {
   w.keys(Object.keys(v), KEYS214);
   encIrType(w, v.record);
 }
-function decT73(r: IrReader): NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]> {
+function decT74(r: IrReader): NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]> {
   const f0 = decIrType(r);
   const o: NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]> = { record: f0 };
   return o;
 }
 
-function encT74(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>): void {
+function encT75(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>): void {
   w.keys(Object.keys(v), KEYS215);
   if (v.diff === undefined) w.byte(0);
   else {
@@ -5316,63 +5336,63 @@ function encT74(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "libCall" }>
     w.bool(v.skipPrototype);
   }
 }
-function decT74(r: IrReader): NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]> {
+function decT75(r: IrReader): NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]> {
   const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions.diff") === 0 ? undefined : (r.str() as NonNullable<NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>["diff"]>);
   const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions.skipPrototype") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>["skipPrototype"]>);
   const o: NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]> = { ...(f0 !== undefined ? { diff: f0 } : {}), ...(f1 !== undefined ? { skipPrototype: f1 } : {}) };
   return o;
 }
 
-function encT75(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>): void {
-  w.length(v.length);
-  for (const item of v) {
-    encT89(w, item);
-  }
-}
-function decT75(r: IrReader): NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]> {
-  const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT89(r));
-  return out;
-}
-
-function encT76(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>): void {
-  w.length(v.length);
-  for (const item of v) {
-    encT90(w, item);
-  }
-}
-function decT76(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]> {
-  const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT90(r));
-  return out;
-}
-
-function encT77(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>): void {
+function encT76(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT91(w, item);
   }
 }
-function decT77(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]> {
+function decT76(r: IrReader): NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]> {
   const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number][] = [];
+  const out: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT91(r));
   return out;
 }
 
-function encT78(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]>): void {
+function encT77(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT92(w, item);
+  }
+}
+function decT77(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]> {
+  const length = r.length();
+  const out: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT92(r));
+  return out;
+}
+
+function encT78(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT93(w, item);
+  }
+}
+function decT78(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]> {
+  const length = r.length();
+  const out: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT93(r));
+  return out;
+}
+
+function encT79(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]>): void {
   w.keys(Object.keys(v), KEYS216);
   encIrType(w, v.returnType);
 }
-function decT78(r: IrReader): NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]> {
+function decT79(r: IrReader): NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]> {
   const f0 = decIrType(r);
   const o: NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]> = { returnType: f0 };
   return o;
 }
 
-function encT79(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]>): void {
+function encT80(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]>): void {
   w.keys(Object.keys(v), KEYS217);
   if (v.test === null) w.byte(0);
   else {
@@ -5381,57 +5401,57 @@ function encT79(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: 
   }
   encT21(w, v.body);
 }
-function decT79(r: IrReader): NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> {
+function decT80(r: IrReader): NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> {
   const f0 = r.tag(2, "IrFunction.body[]<switch>.cases[].test") === 0 ? null : decIrExpr(r);
   const f1 = decT21(r);
   const o: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> = { test: f0, body: f1 };
   return o;
 }
 
-function encT80(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>): void {
+function encT81(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>): void {
   w.keys(Object.keys(v), KEYS218);
   w.str(v.field);
   w.str(v.globalId);
 }
-function decT80(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }> {
+function decT81(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }> {
   const f0 = r.str();
   const f1 = r.str();
   const o: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }> = { field: f0, globalId: f1 };
   return o;
 }
 
-function encT81(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>): void {
+function encT82(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>): void {
   w.keys(Object.keys(v), KEYS219);
   w.str(v.field);
   w.str(v.wellKnown);
 }
-function decT81(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }> {
+function decT82(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }> {
   const f0 = r.str();
   const f1 = r.str();
   const o: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }> = { field: f0, wellKnown: f1 };
   return o;
 }
 
-function encT82(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>): void {
+function encT83(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>): void {
   w.keys(Object.keys(v), KEYS220);
   w.str(v.field);
   w.str(v.registry);
 }
-function decT82(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> {
+function decT83(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> {
   const f0 = r.str();
   const f1 = r.str();
   const o: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> = { field: f0, registry: f1 };
   return o;
 }
 
-function encT83(w: IrWriter, v: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>): void {
+function encT84(w: IrWriter, v: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>): void {
   w.keys(Object.keys(v), KEYS221);
   w.num(v.tag);
-  encT92(w, v.values);
+  encT94(w, v.values);
 }
-function decT83(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> {
+function decT84(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> {
   const f0 = r.num();
-  const f1 = decT92(r);
+  const f1 = decT94(r);
   const o: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> = { tag: f0, values: f1 };
   return o;
 }
@@ -5448,74 +5468,86 @@ function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
 
 function encIrFfiCallbackParam(w: IrWriter, v: IrFfiCallbackParam): void {
   w.keys(Object.keys(v), KEYS223);
-  encT93(w, v.callback);
+  encT95(w, v.callback);
 }
 function decIrFfiCallbackParam(r: IrReader): IrFfiCallbackParam {
-  const f0 = decT93(r);
+  const f0 = decT95(r);
   const o: IrFfiCallbackParam = { callback: f0 };
   return o;
 }
 
 function encIrFfiReleaseParam(w: IrWriter, v: IrFfiReleaseParam): void {
   w.keys(Object.keys(v), KEYS224);
-  encT94(w, v.callback);
+  encT96(w, v.callback);
 }
 function decIrFfiReleaseParam(r: IrReader): IrFfiReleaseParam {
-  const f0 = decT94(r);
+  const f0 = decT96(r);
   const o: IrFfiReleaseParam = { callback: f0 };
   return o;
 }
 
-function encT87(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]>): void {
+function encT88(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]>): void {
   w.keys(Object.keys(v), KEYS225);
   w.num(v.arg);
   w.str(v.what);
 }
-function decT87(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> {
+function decT88(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> {
   const f0 = r.num();
   const f1 = r.str();
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> = { arg: f0, what: f1 };
   return o;
 }
 
-function encT88(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]>): void {
+function encT89(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynInvoke" }>["spreads"]>[number]>): void {
   w.keys(Object.keys(v), KEYS226);
+  w.num(v.arg);
+  w.str(v.what);
+}
+function decT89(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynInvoke" }>["spreads"]>[number]> {
+  const f0 = r.num();
+  const f1 = r.str();
+  const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynInvoke" }>["spreads"]>[number]> = { arg: f0, what: f1 };
+  return o;
+}
+
+function encT90(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS227);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
-function decT88(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> {
+function decT90(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> {
   const f0 = decIrExpr(r);
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> = { key: f0, value: f1 };
   return o;
 }
 
-function encT89(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS227);
+function encT91(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS228);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
-function decT89(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> {
+function decT91(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> {
   const f0 = decIrExpr(r);
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> = { key: f0, value: f1 };
   return o;
 }
 
-function encT90(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS228);
+function encT92(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS229);
   w.str(v.name);
   encIrExpr(w, v.value);
 }
-function decT90(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> {
+function decT92(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> {
   const f0 = r.str();
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> = { name: f0, value: f1 };
   return o;
 }
 
-function encT91(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS229);
+function encT93(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS230);
   w.str(v.name);
   encIrExpr(w, v.value);
   if (v.overflow === undefined) w.byte(0);
@@ -5524,7 +5556,7 @@ function encT91(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: 
     w.bool(v.overflow);
   }
 }
-function decT91(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]> {
+function decT93(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]> {
   const f0 = r.str();
   const f1 = decIrExpr(r);
   const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<recordLit>.fields[].overflow") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>["overflow"]>);
@@ -5532,30 +5564,30 @@ function decT91(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "r
   return o;
 }
 
-function encT92(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>): void {
+function encT94(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT95(w, item);
+    encT97(w, item);
   }
 }
-function decT92(r: IrReader): NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]> {
+function decT94(r: IrReader): NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]> {
   const length = r.length();
   const out: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT95(r));
+  for (let i = 0; i < length; i++) out.push(decT97(r));
   return out;
 }
 
-function encT93(w: IrWriter, v: NonNullable<IrFfiCallbackParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS230);
+function encT95(w: IrWriter, v: NonNullable<IrFfiCallbackParam["callback"]>): void {
+  w.keys(Object.keys(v), KEYS231);
   w.str(v.id);
-  encT96(w, v.params);
+  encT98(w, v.params);
   w.str(v.returns);
   w.str(v.lifetime);
   w.str(v.invoke);
 }
-function decT93(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
+function decT95(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
   const f0 = r.str();
-  const f1 = decT96(r);
+  const f1 = decT98(r);
   const f2 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["returns"]>);
   const f3 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["lifetime"]>);
   const f4 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["invoke"]>);
@@ -5563,21 +5595,21 @@ function decT93(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
   return o;
 }
 
-function encT94(w: IrWriter, v: NonNullable<IrFfiReleaseParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS231);
+function encT96(w: IrWriter, v: NonNullable<IrFfiReleaseParam["callback"]>): void {
+  w.keys(Object.keys(v), KEYS232);
   w.str(v.release);
-  encT96(w, v.params);
+  encT98(w, v.params);
   w.str(v.returns);
 }
-function decT94(r: IrReader): NonNullable<IrFfiReleaseParam["callback"]> {
+function decT96(r: IrReader): NonNullable<IrFfiReleaseParam["callback"]> {
   const f0 = r.str();
-  const f1 = decT96(r);
+  const f1 = decT98(r);
   const f2 = (r.str() as NonNullable<NonNullable<IrFfiReleaseParam["callback"]>["returns"]>);
   const o: NonNullable<IrFfiReleaseParam["callback"]> = { release: f0, params: f1, returns: f2 };
   return o;
 }
 
-function encT95(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>): void {
+function encT97(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>): void {
   if (typeof v === "string") {
     w.length(0);
     w.str(v);
@@ -5593,9 +5625,9 @@ function encT95(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<
     w.bool(v);
     return;
   }
-  throw new Error("IR codec: no arm of T95 matches");
+  throw new Error("IR codec: no arm of T97 matches");
 }
-function decT95(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]> {
+function decT97(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]> {
   switch (r.length()) {
     case 0:
       return r.str() as NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>;
@@ -5604,23 +5636,23 @@ function decT95(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<Ir
     case 2:
       return r.bool() as NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>;
   }
-  throw new Error("IR codec: invalid T95 arm");
+  throw new Error("IR codec: invalid T97 arm");
 }
 
-function encT96(w: IrWriter, v: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>): void {
+function encT98(w: IrWriter, v: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT97(w, item);
+    encT99(w, item);
   }
 }
-function decT96(r: IrReader): NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]> {
+function decT98(r: IrReader): NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]> {
   const length = r.length();
   const out: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT97(r));
+  for (let i = 0; i < length; i++) out.push(decT99(r));
   return out;
 }
 
-function encT97(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>): void {
+function encT99(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>): void {
   if (typeof v === "string") {
     w.length(0);
     w.str(v);
@@ -5631,14 +5663,14 @@ function encT97(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbac
     encIrFfiContextParam(w, v as Exclude<NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>, string | number | boolean | readonly unknown[]>);
     return;
   }
-  throw new Error("IR codec: no arm of T97 matches");
+  throw new Error("IR codec: no arm of T99 matches");
 }
-function decT97(r: IrReader): NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]> {
+function decT99(r: IrReader): NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]> {
   switch (r.length()) {
     case 0:
       return r.str() as NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>;
     case 1:
       return decIrFfiContextParam(r) as NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>;
   }
-  throw new Error("IR codec: invalid T97 arm");
+  throw new Error("IR codec: invalid T99 arm");
 }

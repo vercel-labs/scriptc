@@ -1745,6 +1745,13 @@ void scr_dyn_proxy_unsupported(const char *operation);
 /* Node's TypeError for an operation on a revoked Proxy: "Cannot perform
  * '<operation>' on a proxy that has been revoked". */
 void scr_dyn_proxy_revoked(const char *operation);
+/* A Proxy's live target; a revoked Proxy raises Node's TypeError for
+ * `operation`, or answers NULL without raising when `operation` is NULL. */
+static inline ScrDyn *scr_dyn_proxy_target(const ScrDyn *proxy, const char *operation) {
+  if (proxy->v.proxy.target != NULL) return proxy->v.proxy.target;
+  if (operation != NULL) scr_dyn_proxy_revoked(operation);
+  return NULL;
+}
 /* Retains the native view, preserving identity and its shared backing
  * allocation across the checked-dynamic boundary. Borrows b. */
 ScrDyn *scr_dyn_new_bytes(const ScrBytes *b);
@@ -2210,6 +2217,7 @@ ScrDyn *scr_dyn_iter_take(const ScrDyn *src, size_t n, const char *spell);
  * its own not-iterable message), or with the exception pending from reading
  * the iterator. */
 bool scr_dyn_sequence_values(const ScrDyn *src, ScrDyn **out);
+ScrDyn *scr_dyn_sequence_iterator(const ScrDyn *src, ScrDyn **next);
 /* True for typed capsules that iterate through the protocol (a compiled
  * synchronous generator) rather than through their materialized view. */
 bool scr_dyn_iterates_by_protocol(const ScrDyn *value);

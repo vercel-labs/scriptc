@@ -11006,6 +11006,13 @@ export class LlEmitter {
   /** Stores a number into its int32-stored local, when it is one. The
    * value is proven to be in the local's range, so its low 32 bits are the
    * exact value. */
+  /** The slot an int32-stored local's i32 lives in: its own slot when a
+   * version's fast copy allocated one, `fallback` (the site's ordinary
+   * storage for it) otherwise. */
+  int32LocalSlot(localId: string, fallback: string): string {
+    return this.int32Locals.get(localId)?.slot ?? fallback;
+  }
+
   storeInt32Local(localId: string, value: LlValue, expr?: IrExpr): boolean {
     const local = this.int32Locals.get(localId);
     if (local === undefined) return false;
@@ -11022,7 +11029,7 @@ export class LlEmitter {
       bits = B.tmp();
       B.line(`${bits} = ${local.signed ? "fptosi" : "fptoui"} double ${value.name} to i32`);
     }
-    B.line(`store i32 ${bits}, ptr %${mangleLocal(localId)}`);
+    B.line(`store i32 ${bits}, ptr ${this.int32LocalSlot(localId, `%${mangleLocal(localId)}`)}`);
     return true;
   }
 

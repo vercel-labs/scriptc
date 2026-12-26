@@ -795,25 +795,55 @@ static __attribute__((noinline)) ScrStr *scr_str_concat_mixed_lone(ScrStr *head,
 
 /* Until a lone surrogate may exist, this is a tail call of the byte
  * concatenation itself. */
-/* UTF-16 units of a short span: bytes, less continuation bytes, plus one
- * for each 4-byte lead. Lane sums use a multiply rather than popcount,
- * which baseline x86-64 lacks. */
+static inline size_t scr_utf8_seq_len(unsigned char c);
+
+/* The bytes one unit takes at a lead: a continuation byte and the overlong
+ * leads C0 and C1 are their own maximal subpart, one byte, whatever the lead
+ * table says their width would be. */
+static inline size_t scr_utf8_step_len(unsigned char c) {
+  if (c < 0xC2) return 1;
+  /* 0xF5 to 0xFF begin nothing: Node writes one U+FFFD per byte for them, so
+   * they are one-byte subparts too. */
+  size_t seq = scr_utf8_seq_len(c);
+  return seq > 4 ? 1 : seq;
+}
+
+/* The bytes and the UTF-16 units of the character at `data + i`, within len:
+ * a maximal subpart of a malformed sequence is one unit of the bytes it has,
+ * a complete four-byte character is two. Node's decoder writes one U+FFFD for
+ * that subpart, so this is also how many units Node's string has. */
+static inline void scr_utf8_char_at(const char *data, size_t len, size_t i, size_t *bytes,
+                                    size_t *units) {
+  if (i >= len) { /* past the last byte: no character, and nothing to read */
+    *bytes = 0;
+    *units = 0;
+    return;
+  }
+  unsigned char c = (unsigned char)data[i];
+  size_t need = scr_utf8_step_len(c);
+  if (need <= 1) { /* ASCII, a continuation byte, or a one-byte lead */
+    *bytes = 1;
+    *units = 1;
+    return;
+  }
+  size_t have = 1;
+  while (have < need && i + have < len && ((unsigned char)data[i + have] & 0xC0) == 0x80) have++;
+  *bytes = have;
+  *units = have == need && need == 4 ? 2 : 1;
+}
+
+/* The UTF-16 units the character at `*cursor` costs, advancing past it. */
+static inline size_t scr_utf16_units_from(const char *data, size_t len, size_t *cursor) {
+  size_t bytes, units;
+  scr_utf8_char_at(data, len, *cursor, &bytes, &units);
+  *cursor += bytes;
+  return units;
+}
+
+/* UTF-16 units of a short span. */
 static inline size_t scr_utf16_units_short(const char *data, size_t len) {
-  const uint64_t high = UINT64_C(0x8080808080808080), ones = UINT64_C(0x0101010101010101);
-  size_t units = len, i = 0;
-  for (; len - i >= 8; i += 8) {
-    uint64_t w;
-    memcpy(&w, data + i, 8);
-    uint64_t cont = (w & ~(w << 1) & high) >> 7;
-    uint64_t lead4 = (w & (w << 1) & (w << 2) & (w << 3) & high) >> 7;
-    units -= (size_t)((cont * ones) >> 56);
-    units += (size_t)((lead4 * ones) >> 56);
-  }
-  for (; i < len; i++) {
-    unsigned char c = (unsigned char)data[i];
-    units -= (c & 0xC0) == 0x80;
-    units += c >= 0xF0;
-  }
+  size_t units = 0, i = 0;
+  while (i < len) units += scr_utf16_units_from(data, len, &i);
   return units;
 }
 
@@ -1349,27 +1379,58 @@ static inline size_t scr_utf8_seq_len(unsigned char c) {
 
 /* Decode the code point (or lone surrogate) at p (canonical WTF-8); *adv
  * gets the byte length of the sequence. */
+static inline bool scr_utf8_cont(unsigned char c) { return (c & 0xC0u) == 0x80u; }
+
+/* Decode the sequence at p. A truncated or invalid sequence — possible once
+ * a raw byte string enters the UTF-8 string surface (Go string([]byte),
+ * str.byteSlice) — must never read past the buffer: every continuation
+ * byte is checked before the next is read, and a sequence that stops short
+ * is decoded as its lead byte alone. ScrStr buffers are NUL-terminated, so
+ * the only byte ever read past the last character is that terminator. */
 static inline uint32_t scr_utf8_decode(const char *p, size_t *adv) {
   unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) {
+  /* ASCII, a stray continuation byte, or an overlong two-byte lead. */
+  if (c < 0xC2u) {
     *adv = 1;
     return c;
   }
-  if (c < 0xE0) {
+  if (c < 0xE0u) {
+    if (!scr_utf8_cont((unsigned char)p[1])) {
+      *adv = 1;
+      return c;
+    }
     *adv = 2;
-    return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F);
+    return ((uint32_t)(c & 0x1Fu) << 6) | ((unsigned char)p[1] & 0x3Fu);
   }
-  if (c < 0xF0) {
+  if (c < 0xF0u) {
+    if (!scr_utf8_cont((unsigned char)p[1])) {
+      *adv = 1;
+      return c;
+    }
+    if (!scr_utf8_cont((unsigned char)p[2])) {
+      *adv = 1;
+      return c;
+    }
     *adv = 3;
-    return ((uint32_t)(c & 0x0F) << 12) |
-           ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) |
-           ((unsigned char)p[2] & 0x3F);
+    return ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 6) |
+           ((unsigned char)p[2] & 0x3Fu);
+  }
+  if (!scr_utf8_cont((unsigned char)p[1]) || !scr_utf8_cont((unsigned char)p[2]) ||
+      !scr_utf8_cont((unsigned char)p[3])) {
+    *adv = 1;
+    return c;
+  }
+  uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 12) |
+                ((uint32_t)((unsigned char)p[2] & 0x3Fu) << 6) | ((unsigned char)p[3] & 0x3Fu);
+  if (cp > 0x10FFFFu) {
+    /* Not a scalar: a raw byte string can encode it. Treat the lead as a
+     * lone byte rather than handing consumers a value past the Unicode
+     * tables. */
+    *adv = 1;
+    return c;
   }
   *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) |
-         ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) |
-         ((unsigned char)p[3] & 0x3F);
+  return cp;
 }
 
 /* ── WTF-8 lone surrogates (scr_runtime.h) ────────────────────────── */
@@ -1500,26 +1561,20 @@ static size_t scr_utf16_units_span(const char *data, size_t len,
   const uint64_t hibits = 0x8080808080808080ull;
   size_t units = 0, i = 0;
   bool ascii = true;
+  /* Eight ASCII bytes are eight units. A word holding a high byte hands the
+   * rest of the span to the byte rule, which counts a maximal subpart of a
+   * malformed sequence as the one unit Node's decoder answers for it. */
   while (i + 8 <= len) {
     uint64_t w;
     memcpy(&w, d + i, 8);
-    i += 8;
-    if ((w & hibits) == 0) { /* all ASCII */
-      units += 8;
-      continue;
+    if ((w & hibits) != 0) {
+      ascii = false;
+      break;
     }
-    ascii = false;
-    uint64_t cont = w & ~(w << 1) & hibits;
-    uint64_t lead4 = w & (w << 1) & (w << 2) & (w << 3) & hibits;
-    units += 8 - (size_t)__builtin_popcountll(cont) +
-             (size_t)__builtin_popcountll(lead4);
+    units += 8;
+    i += 8;
   }
-  while (i < len) {
-    unsigned char c = d[i++];
-    if ((c & 0xC0) == 0x80) continue;  /* continuation byte */
-    if (c >= 0x80) ascii = false;
-    units += c >= 0xF0 ? 2 : 1;
-  }
+  while (i < len) units += scr_utf16_units_from(data, len, &i);
   if (all_ascii) *all_ascii = ascii;
   return units;
 }
@@ -1663,7 +1718,18 @@ static void scr_sidx_rebuild_points(const ScrStr *s, ScrSidx *e) {
 static void scr_sidx_finish(const ScrStr *s, ScrSidx *e) {
   if (e->indexed_cb != s->len) return;
   e->u16len = e->indexed_cu;
-  if (e->u16len == s->len) { /* proven all ASCII: identity needs no index */
+  /* One unit per byte is NOT proof of ASCII: a raw byte string spends one
+   * unit on one byte for a lone lead byte or a stray continuation, which the
+   * unit count cannot tell from 'a'. The flag is a fact about the bytes, so
+   * it is read from them; a string that fails the test keeps its index. */
+  bool all_ascii = e->u16len == s->len;
+  if (all_ascii)
+    for (size_t i = 0; i < s->len; i++)
+      if ((unsigned char)s->data[i] >= 0x80) {
+        all_ascii = false;
+        break;
+      }
+  if (all_ascii) { /* proven all ASCII: identity needs no index */
     if (s->rc != SIZE_MAX) {
       ((ScrStr *)s)->ascii = 1;
       bool sparse = (uintptr_t)e - (uintptr_t)scr_sidx_sparse_tab < sizeof scr_sidx_sparse_tab;
@@ -1725,9 +1791,16 @@ static size_t scr_sidx_len(const ScrStr *s, ScrSidx *e) {
 /* Step the cursor back one char (cb must be > 0 and on a boundary). */
 static void scr_sidx_back(const ScrStr *s, size_t *cu, size_t *cb) {
   SCR_SIDX_STEP();
+  if (*cb == 0) { /* nothing stands before the start of the buffer */
+    *cu = 0;
+    return;
+  }
   size_t p = *cb - 1;
   while (p > 0 && ((unsigned char)s->data[p] & 0xC0) == 0x80) p--;
-  *cu -= scr_utf8_seq_len((unsigned char)s->data[p]) == 4 ? 2 : 1;
+  size_t units = scr_utf8_step_len((unsigned char)s->data[p]) == 4 ? 2 : 1;
+  /* A cursor never counts fewer units than its bytes, but the subtraction
+   * stays defined even if one did: the walk stops at the start. */
+  *cu = *cu > units ? *cu - units : 0;
   *cb = p;
 }
 
@@ -1941,12 +2014,13 @@ static bool scr_sidx_offsets(const ScrStr *s, ScrSidx *e) {
   uint8_t *delta = o->delta;
   size_t cu = 0, cb = 0;
   while (cb < s->len && cu < n) {
-    size_t seq = scr_utf8_seq_len((unsigned char)s->data[cb]);
-    for (size_t w = seq == 4 ? 2 : 1; w > 0 && cu < n; w--, cu++) {
+    size_t bytes, units;
+    scr_utf8_char_at(s->data, s->len, cb, &bytes, &units);
+    for (size_t w = units; w > 0 && cu < n; w--, cu++) {
       if (cu % SCR_SIDX_OFFSET_BLOCK == 0) base[cu / SCR_SIDX_OFFSET_BLOCK] = (uint32_t)cb;
       delta[cu] = (uint8_t)(cb - base[cu / SCR_SIDX_OFFSET_BLOCK]);
     }
-    cb += seq;
+    cb += bytes;
   }
   e->offsets = o;
   return true;
@@ -1960,20 +2034,23 @@ static inline size_t scr_sidx_offset_at(const ScrSidx *e, size_t u16) {
  * leave the hot cursor there. Same contract as scr_u16_to_byte_walk. */
 static size_t scr_sidx_walk_from(const ScrStr *s, ScrSidx *e, size_t cu, size_t cb, size_t u16,
                                  bool *mid, bool refresh_run) {
+#ifdef SCR_RC_AUDIT
+  /* A walk may start from a cursor the index recorded earlier. The audit lane
+   * does not trust one: it walks from the start of the buffer, so the cursor it
+   * leaves is the one this function built, and the assert below judges that.
+   * An anchor that fell behind its own bytes would otherwise step back past
+   * the start of the buffer. */
+  if (cb > 0) {
+    cu = 0;
+    cb = 0;
+  }
+#endif
   while (cu > u16) {
     /* Eight bytes starting inside a sequence can reach back at most three
      * more bytes to its lead. Such a span contains at most nine UTF-16
      * units (seven ASCII bytes plus an astral pair), so it cannot overshoot
      * a target at least nine units away. */
-    if (cu - u16 >= 9 && cb >= 8) {
-      size_t start = cb - 8;
-      while (start > 0 && ((unsigned char)s->data[start] & 0xC0) == 0x80)
-        start--;
-      cu -= scr_utf16_units_span(s->data + start, cb - start, NULL);
-      cb = start;
-    } else {
-      scr_sidx_back(s, &cu, &cb);
-    }
+    scr_sidx_back(s, &cu, &cb);
   }
   bool m = false;
   while (cu < u16 && cb < s->len) {
@@ -1986,17 +2063,39 @@ static size_t scr_sidx_walk_from(const ScrStr *s, ScrSidx *e, size_t cu, size_t 
       continue;
     }
     SCR_SIDX_STEP();
-    size_t seq = scr_utf8_seq_len((unsigned char)s->data[cb]);
-    size_t w = seq == 4 ? 2 : 1;
-    if (cu + w > u16) { /* u16 lands between the halves of an astral char */
+    size_t bytes, units;
+    scr_utf8_char_at(s->data, s->len, cb, &bytes, &units);
+    if (cu + units > u16) { /* u16 lands between the halves of an astral char */
       m = true;
       break;
     }
-    cu += w;
-    cb += seq;
+    cu += units;
+    cb += bytes;
   }
   e->cu = cu;
   e->cb = cb;
+#ifdef SCR_RC_AUDIT
+  /* A cursor's unit count may run ahead of its bytes (a truncated tail is one
+   * unit in fewer bytes than the lead claims) but never behind them. The
+   * audit lane asserts it on every walk, so a fuzz over random raw strings
+   * reads any violation here before it turns into a read below the buffer. */
+  {
+    size_t at = 0, implied = 0;
+    while (at < cb) implied += scr_utf16_units_from(s->data, s->len, &at);
+    if (cu < implied) {
+      char message[512];
+      int used = snprintf(message, sizeof message,
+                          "scriptc: internal error: cursor unit count behind its bytes (%zu < %zu at "
+                          "%zu/%zu) bytes=",
+                          cu, implied, cb, s->len);
+      for (size_t k = 0; k < s->len && used < (int)sizeof message - 4; k++)
+        used += snprintf(message + used, sizeof message - (size_t)used, "%02x",
+                         (unsigned char)s->data[k]);
+      snprintf(message + used, sizeof message - (size_t)used, "\n");
+      scr_trap(message);
+    }
+  }
+#endif
   if (refresh_run && cb < s->len && (unsigned char)s->data[cb] < 0x80)
     scr_sidx_ascii_run(s, e);
   *mid = m;
@@ -2068,14 +2167,14 @@ static __attribute__((noinline)) size_t scr_u16_to_byte_walk(const ScrStr *s, Sc
     bool m = false;
     while (cu < u16 && cb < s->len) {
       SCR_SIDX_STEP();
-      size_t seq = scr_utf8_seq_len((unsigned char)s->data[cb]);
-      size_t w = seq == 4 ? 2 : 1;
-      if (cu + w > u16) { /* u16 lands between the halves of an astral char */
+      size_t bytes, units;
+      scr_utf8_char_at(s->data, s->len, cb, &bytes, &units);
+      if (cu + units > u16) { /* u16 lands between the halves of an astral char */
         m = true;
         break;
       }
-      cu += w;
-      cb += seq;
+      cu += units;
+      cb += bytes;
     }
     if (cu == u16 || m) {
       e->cu = cu;
@@ -2638,8 +2737,21 @@ double scr_str_index_of(ScrStr *s, ScrStr *needle, double fromIndex) {
   bool mid;
   size_t start_b = scr_u16_to_byte_c(s, e, start16, &mid);
   /* Only the needles handled above can begin on a low-surrogate half, so
-   * resume at the next char boundary. */
-  if (mid) start_b += 4;
+   * resume at the next character boundary. The step is the width the bytes
+   * there actually have, and the resume never passes the end: a raw-byte
+   * string can hold a sequence the buffer cuts short, and a span computed
+   * from an offset past the end would underflow. */
+  if (mid) {
+    size_t avail = s->len - start_b;
+    size_t adv = avail;
+    if (avail >= 4) {
+      size_t decoded = 0;
+      (void)scr_utf8_decode(s->data + start_b, &decoded);
+      adv = decoded;
+    }
+    start_b += adv;
+  }
+  if (start_b > s->len) start_b = s->len;
   const char *found =
       scr_byte_find(s->data + start_b, s->len - start_b, needle->data,
                      needle->len);
@@ -2890,9 +3002,21 @@ static ScrStr *scr_str_slice_units(ScrStr *s, ScrSidx *e,
   bool from_mid, to_mid;
   size_t from_b = scr_u16_to_byte_c(s, e, from, &from_mid);
   size_t to_b = scr_u16_to_byte_c(s, e, to, &to_mid);
+  /* A raw byte string can end in a truncated sequence the UTF-16 walk
+   * treats as an astral char. Never extend or subtract past the buffer. */
+  if (from_mid && (from_b > s->len || from_b + 4 > s->len)) {
+    from_mid = false;
+    from_b = s->len;
+  }
+  if (to_mid && (to_b > s->len || to_b + 4 > s->len)) {
+    to_mid = false;
+    to_b = s->len;
+  }
+  if (from_b > s->len || to_b > s->len || from_b > to_b) return scr_str_empty();
   /* Both *_mid offsets point at the start of the split astral char; the
    * kept content is the whole chars strictly inside the boundaries. */
   size_t content_b = from_mid ? from_b + 4 : from_b;
+  if (content_b > to_b) content_b = to_b;
   size_t content_len = to_b - content_b;
 
   if (!from_mid && !to_mid) {
@@ -3057,8 +3181,13 @@ ScrStr *scr_str_char_at(ScrStr *s, double i) {
   if (idx >= (double)s->len) return scr_str_empty(); /* len16 <= len */
   if (s->ascii) return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
   ScrSidx *e = scr_sidx(s);
-  if (s->ascii || e->u16len == s->len) { /* all ASCII */
-    return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
+  if (s->ascii || e->u16len == s->len) { /* one unit per byte */
+    /* One byte per unit is not proof of ASCII: a raw-byte string spends one
+     * byte on one unit for any byte at or past 0x80 (a truncated lead, a
+     * stray continuation). The interned table holds the 128 ASCII characters
+     * only, so every other byte takes the general path. */
+    unsigned char c = (unsigned char)s->data[(size_t)idx];
+    if (c < 0x80) return (ScrStr *)&scr_ascii1[c];
   }
   if (scr_sidx_units(s, e))
     return idx < (double)e->nunits ? scr_str_from_char_code_one(e->units[(size_t)idx]) : scr_str_empty();
@@ -3677,7 +3806,13 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
                              bool at_start) {
   double target = scr_to_integer_or_infinity(maxLength);
   size_t len16 = scr_str_len16(s);
-  if (!(target > (double)len16) || fill->len == 0) return scr_str_retain(s);
+  if (!(target > (double)len16)) return scr_str_retain(s);
+  /* An empty fill returns the receiver unchanged before the target check
+   * (StringPad's order). A raw-byte fill can be nonempty and still count
+   * zero UTF-16 units (continuation bytes only): treat it like the empty
+   * fill, or the repetitions below divide by zero. */
+  size_t fill16 = scr_str_len16(fill);
+  if (fill->len == 0 || fill16 == 0) return scr_str_retain(s);
   /* The target length IS the result's UTF-16 length: past Node's maximum
    * it throws its RangeError, and a target it admits keeps every size below
    * exact (target is an integer double at most SCR_STR_MAX_UNITS, so the
@@ -3687,7 +3822,6 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
     return scr_str_empty();
   }
   size_t pad16 = (size_t)target - len16;
-  size_t fill16 = scr_str_len16(fill);
   /* A one-unit fill, the common case, needs no division. */
   size_t reps = fill16 == 1 ? pad16 : pad16 / fill16;
   size_t rem16 = fill16 == 1 ? 0 : pad16 % fill16;
@@ -3696,19 +3830,38 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
    * surrogate. */
   size_t prefix_b = 0, prefix_units = 0;
   bool prefix_half = false;
-  while (prefix_units < rem16) {
-    size_t seq = scr_utf8_seq_len((unsigned char)fill->data[prefix_b]);
-    size_t w = seq == 4 ? 2 : 1;
-    if (prefix_units + w > rem16) { /* astral char split by the truncation */
-      prefix_half = true;
+  while (prefix_units < rem16 && prefix_b < fill->len) {
+    /* Whole characters by the same rule the length uses, so a maximal subpart
+     * contributes the bytes it is and never steps past the buffer. */
+    size_t at = prefix_b;
+    size_t units;
+    size_t bytes;
+    scr_utf8_char_at(fill->data, fill->len, prefix_b, &bytes, &units);
+    prefix_b += bytes;
+    (void)at;
+    if (prefix_units + units > rem16) { /* an astral char split: high half */
+      prefix_half = units == 2;
+      prefix_b -= bytes;
       prefix_units += 1;
       break;
     }
-    prefix_b += seq;
-    prefix_units += w;
+    prefix_units += units;
   }
-  size_t pad_b = reps * fill->len + prefix_b + (prefix_half ? 3 : 0);
-  if (pad_b > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) scr_oom();
+  /* The filler's byte count must be representable before it is allocated.
+   * On a 32-bit target a fill of several bytes and a target near the maximum
+   * wrap this product, and the block would then be sized from the wrapped
+   * value; the same holds for the adds that follow. Node's answer for a
+   * string it cannot build is its RangeError. */
+  size_t prefix_pad = prefix_b + (prefix_half ? 3 : 0);
+  if (fill->len != 0 && reps > (SIZE_MAX - prefix_pad) / fill->len) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  size_t pad_b = reps * fill->len + prefix_pad;
+  if (pad_b > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
   size_t total = s->len + pad_b;
   ScrStr *r = scr_str_alloc(total, total);
   char *w = r->data + (at_start ? 0 : s->len);
@@ -4256,8 +4409,13 @@ ScrStr *scr_str_cp_at(ScrStr *s, double i) {
   if (idx >= (double)s->len) return scr_str_empty(); /* len16 <= len */
   if (s->ascii) return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
   ScrSidx *e = scr_sidx(s);
-  if (s->ascii || e->u16len == s->len) { /* all ASCII */
-    return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
+  if (s->ascii || e->u16len == s->len) { /* one unit per byte */
+    /* One byte per unit is not proof of ASCII: a raw-byte string spends one
+     * byte on one unit for any byte at or past 0x80 (a truncated lead, a
+     * stray continuation). The interned table holds the 128 ASCII characters
+     * only, so every other byte takes the general path. */
+    unsigned char c = (unsigned char)s->data[(size_t)idx];
+    if (c < 0x80) return (ScrStr *)&scr_ascii1[c];
   }
   bool mid;
   size_t off = scr_u16_to_byte_c(s, e, (size_t)idx, &mid);
@@ -4329,9 +4487,39 @@ static size_t scr_str_cp_count(const ScrStr *s) {
  * the array of characters. Borrows s. */
 double scr_str_code_point_count(const ScrStr *s) { return (double)scr_str_cp_count(s); }
 
+/* The exact number of pieces the decode walk below yields, one per code
+ * point or stray byte. It is at most the byte length, and unlike the
+ * byte-reduction count it never undercounts a raw byte string. */
+static size_t scr_str_decode_pieces(const ScrStr *s) {
+  size_t pieces = 0;
+  for (size_t b = 0; b < s->len;) {
+    if ((unsigned char)s->data[b] < 0x80) {
+      b++;
+    } else {
+      size_t adv;
+      (void)scr_utf8_decode(s->data + b, &adv);
+      b += adv;
+    }
+    pieces++;
+  }
+  return pieces;
+}
+
 ScrArr *scr_str_code_points(ScrStr *s) {
-  size_t count = scr_str_cp_count(s);
-  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, count, false);
+  size_t pieces = scr_str_decode_pieces(s);
+  /* Size the array from the exact piece count. A raw byte string can hold
+   * stray continuation or truncated lead bytes, so the byte-reduction count
+   * scr_str_cp_count gives undercounts it, but its byte length would make a
+   * 32-bit target multiply past size_t: on wasm32 cap * 8 wraps and the
+   * header-only block was then written past. Node throws RangeError for an
+   * array length it cannot represent; throw the same instead of a short
+   * block. */
+  if (!scr_arr_inline_fits(SCR_ELEM_STR, pieces, false)) {
+    static const char message[] = "Invalid array length";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return NULL;
+  }
+  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, pieces, false);
   size_t k = 0;
   for (size_t b = 0; b < s->len;) {
     unsigned char c = (unsigned char)s->data[b];
@@ -4345,8 +4533,8 @@ ScrArr *scr_str_code_points(ScrStr *s) {
     out->data[k++] = (uint64_t)(uintptr_t)scr_str_char_of(s->data + b, adv);
     b += adv;
   }
-  out->len = (uint32_t)count;
-  out->filled = (uint32_t)count;
+  out->len = (uint32_t)k;
+  out->filled = (uint32_t)k;
   return out;
 }
 

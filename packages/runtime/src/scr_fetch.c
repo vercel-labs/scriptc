@@ -928,29 +928,118 @@ static SfSignal *sf_any_source_of(const ScrDyn *value, size_t index) {
   return (SfSignal *)value->v.handle.ptr;
 }
 
+/* The roots a composite listens to, inserted once each. A scan of the roots
+ * collected so far made one batch quadratic, and folding one signal at a time
+ * (each fold re-reads the previous composite's whole root list) cubic; open
+ * addressing on the signal's address keeps every insertion constant time. */
+typedef struct {
+  SfSignal **slots; /* power-of-two capacity, NULL entries empty */
+  size_t cap;
+  size_t live;
+} SfRootSet;
+
+/* Test-only: the slot comparisons the dedup makes, so a fixture can hold it to
+ * a constant per root instead of a quadratic pair count. */
+static unsigned long long scr_test_abort_any_probes;
+unsigned long long scr_test_abort_any_probes_get(void) { return scr_test_abort_any_probes; }
+void scr_test_abort_any_probes_reset(void) { scr_test_abort_any_probes = 0; }
+#define SF_ANY_PROBE() (scr_test_abort_any_probes++)
+
+static size_t sf_root_set_home(const SfSignal *root, size_t cap) {
+  uintptr_t hash = (uintptr_t)root >> 4;
+  hash ^= hash >> 17;
+  hash *= (uintptr_t)0x9e3779b1;
+  return (size_t)(hash & (cap - 1));
+}
+
+static void sf_root_set_free(SfRootSet *set) {
+  free(set->slots);
+  set->slots = NULL;
+  set->cap = 0;
+  set->live = 0;
+}
+
+/* True when `root` joins the set, which is the case its caller keeps. */
+static bool sf_root_set_insert(SfRootSet *set, SfSignal *root) {
+  SF_ANY_PROBE();
+  if (set->cap == 0 || (set->live + 1) * 2 > set->cap) {
+    size_t cap = set->cap == 0 ? 16 : set->cap * 2;
+    SfSignal **grown = (SfSignal **)calloc(cap, sizeof *grown);
+    if (grown == NULL) sf_oom();
+    for (size_t i = 0; i < set->cap; i++) {
+      SfSignal *moved = set->slots[i];
+      if (moved == NULL) continue;
+      size_t at = sf_root_set_home(moved, cap);
+      while (grown[at] != NULL) {
+        SF_ANY_PROBE();
+        at = (at + 1) & (cap - 1);
+      }
+      grown[at] = moved;
+    }
+    free(set->slots);
+    set->slots = grown;
+    set->cap = cap;
+  }
+  size_t at = sf_root_set_home(root, set->cap);
+  for (;;) {
+    SfSignal *slot = set->slots[at];
+    if (slot == NULL) break;
+    if (slot == root) return false;
+    SF_ANY_PROBE();
+    at = (at + 1) & (set->cap - 1);
+  }
+  set->slots[at] = root;
+  set->live++;
+  return true;
+}
+
 ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
   ScrDyn *list = sf_any_signal_list(signals);
   if (!list) return NULL;
   SfSignal *out = sf_signal_new();
   out->is_composite = true;
-  out->source_count = list->v.arr.len;
-  if (out->source_count) {
-    out->sources = calloc(out->source_count, sizeof *out->sources);
-    if (!out->sources) sf_oom();
-  }
+  size_t count = list->v.arr.len;
+  /* The follower keeps the ROOTS it listens to, never the composite inputs it
+   * read them through. Retaining an input composite kept that composite's own
+   * root list alive as well, so folding a signal in one at a time kept every
+   * earlier list: n folds held n lists with growing root sets. The roots are
+   * what the abort travels over, and they are deduped. */
+  SfSignal **roots = NULL;
+  size_t root_count = 0;
+  SfRootSet seen_roots = {NULL, 0, 0};
   SfSignal *first_aborted = NULL;
-  for (size_t i = 0; i < out->source_count; i++) {
-    const ScrDyn *item =
-        scr_dyn_arr_has_index(list, i) ? list->v.arr.items[i] : scr_dyn_undefined();
+  for (size_t i = 0; i < count; i++) {
+    const ScrDyn *item = scr_dyn_arr_has_index(list, i) ? list->v.arr.items[i] : scr_dyn_undefined();
     SfSignal *source = sf_any_source_of(item, i);
     if (!source) {
+      for (size_t r = 0; r < root_count; r++) sf_signal_release(roots[r]);
+      free(roots);
+      sf_root_set_free(&seen_roots);
       sf_signal_release(out);
       scr_dyn_release(list);
       return NULL;
     }
-    out->sources[i] = sf_signal_retain(source);
+    if (!source->is_composite) {
+      if (sf_root_set_insert(&seen_roots, source)) {
+        SfSignal **grown = realloc(roots, (root_count + 1) * sizeof *roots);
+        if (!grown) sf_oom();
+        roots = grown;
+        roots[root_count++] = sf_signal_retain(source);
+      }
+    } else {
+      for (SfSignalDependency *d = source->dependencies; d; d = d->next_source) {
+        if (!sf_root_set_insert(&seen_roots, d->source)) continue;
+        SfSignal **grown = realloc(roots, (root_count + 1) * sizeof *roots);
+        if (!grown) sf_oom();
+        roots = grown;
+        roots[root_count++] = sf_signal_retain(d->source);
+      }
+    }
     if (source->aborted && !first_aborted) first_aborted = source;
   }
+  sf_root_set_free(&seen_roots);
+  out->sources = roots;
+  out->source_count = root_count;
   if (first_aborted) {
     ScrDyn *reason = sf_signal_reason_ref(first_aborted);
     sf_signal_mark_aborted(out, reason, first_aborted->error_reason);
@@ -958,15 +1047,7 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
   } else {
     /* Depend directly on the non-composite roots. This registers nested
      * composites in the same FIFO as their siblings, not in tree order. */
-    for (size_t i = 0; i < out->source_count; i++) {
-      SfSignal *source = out->sources[i];
-      if (!source->is_composite) {
-        sf_any_add_source(out, source);
-      } else {
-        for (SfSignalDependency *d = source->dependencies; d; d = d->next_source)
-          sf_any_add_source(out, d->source);
-      }
-    }
+    for (size_t i = 0; i < root_count; i++) sf_any_add_source(out, roots[i]);
   }
   scr_dyn_release(list);
   ScrDyn *boxed = scr_dyn_new_handle(out, SCR_DYNH_ABORT_SIGNAL);

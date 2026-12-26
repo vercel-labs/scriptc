@@ -139,7 +139,10 @@ static char *scr_pattern_cesu8(const ScrStr *src, size_t *plen) {
   size_t o = 0;
   for (size_t i = 0; i < src->len;) {
     unsigned char c = (unsigned char)src->data[i];
-    if (c < 0xF0) {
+    /* A raw-byte pattern can end inside a sequence: only a lead with its
+     * three following bytes in the buffer is re-encoded, and anything else is
+     * copied as the unit it is. */
+    if (c < 0xF0 || src->len - i < 4) {
       out[o++] = src->data[i++];
       continue;
     }
@@ -147,6 +150,10 @@ static char *scr_pattern_cesu8(const ScrStr *src, size_t *plen) {
                   ((uint32_t)((unsigned char)src->data[i + 1] & 0x3F) << 12) |
                   ((uint32_t)((unsigned char)src->data[i + 2] & 0x3F) << 6) |
                   ((unsigned char)src->data[i + 3] & 0x3F);
+    if (cp < 0x10000 || cp > 0x10FFFFu) {
+      out[o++] = src->data[i++];
+      continue;
+    }
     i += 4;
     uint32_t hi = 0xD800 + ((cp - 0x10000) >> 10);
     uint32_t lo = 0xDC00 + ((cp - 0x10000) & 0x3FF);
@@ -406,6 +413,7 @@ typedef struct ScrRegexCursor {
 typedef struct ScrRegexInput {
   const uint8_t *data;
   ScrStr *subject;
+  ScrStr *owned; /* the repaired copy of a malformed raw-byte subject */
   const ScrRegex *re; /* the pattern, for the literal-alternation scan */
   ScrRegexCursor cursor; /* of this call; see scr_regex_cursor */
   const ScrReNative *native; /* one-byte subjects of translated patterns */
@@ -517,6 +525,81 @@ static uint8_t **scr_capture_scratch_take(int count) {
   return scr_capture_scratch.p;
 }
 
+/* Whether `p` is well-formed WTF-8: every lead byte is an ASCII byte or one
+ * of C2..F4 followed by as many continuation bytes as it names. A surrogate
+ * encoded as three bytes is well-formed WTF-8 and stays valid. */
+static bool scr_regex_wtf8_ok(const uint8_t *p, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = p[i];
+    if (c < 0x80) {
+      i++;
+      continue;
+    }
+    size_t width;
+    if (c < 0xC2) return false; /* a stray continuation byte, or an overlong lead */
+    if (c < 0xE0) width = 2;
+    else if (c < 0xF0) width = 3;
+    else if (c <= 0xF4) width = 4;
+    else return false;
+    if (i + width > n) return false;
+    for (size_t k = 1; k < width; k++)
+      if ((p[i + k] & 0xC0) != 0x80) return false;
+    i += width;
+  }
+  return true;
+}
+
+/* The repaired copy of a subject that is not well-formed WTF-8 (NULL when it
+ * is): each well-formed sequence keeps its bytes, and every byte no sequence
+ * starts at — a stray continuation byte, a lead whose sequence stops short or
+ * runs past the end, a lead no sequence has — is written as the code point of
+ * its value, which is how scr_utf8_decode reads one. The copy is WTF-8, so
+ * the interpreter reads each character from the bytes it names. */
+static ScrStr *scr_regex_wtf8_repair(ScrStr *s) {
+  const uint8_t *p = (const uint8_t *)s->data;
+  size_t n = s->len;
+  if (scr_regex_wtf8_ok(p, n)) return NULL;
+  /* Two bytes per byte covers every repair: an ASCII byte keeps one, a
+   * broken byte becomes two. */
+  uint8_t *out = malloc(n * 2 + 1);
+  if (out == NULL) scr_regex_oom();
+  size_t len = 0;
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = p[i];
+    size_t width = 1;
+    if (c >= 0x80) {
+      if (c < 0xC2) width = 0;
+      else if (c < 0xE0) width = 2;
+      else if (c < 0xF0) width = 3;
+      else if (c <= 0xF4) width = 4;
+      else width = 0;
+      if (width != 0) {
+        if (i + width > n) width = 0;
+        else
+          for (size_t k = 1; k < width; k++)
+            if ((p[i + k] & 0xC0) != 0x80) {
+              width = 0;
+              break;
+            }
+      }
+    }
+    if (width != 0) {
+      memcpy(out + len, p + i, width);
+      len += width;
+      i += width;
+      continue;
+    }
+    out[len++] = (uint8_t)(0xC0 | (c >> 6));
+    out[len++] = (uint8_t)(0x80 | (c & 0x3F));
+    i++;
+  }
+  ScrStr *repaired = scr_str_new((const char *)out, len);
+  free(out);
+  return repaired;
+}
+
 static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
                                   const uint8_t *bc, ScrStr *s) {
   if (s->len > (size_t)INT32_MAX - 1) scr_regex_oom();
@@ -524,6 +607,14 @@ static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
   input->re = re;
   input->native = input->wide ? NULL : (const ScrReNative *)re->native;
   input->matcher = input->wide ? NULL : scr_regex_matcher(re);
+  /* A raw byte string (fromBytesRaw, str.byteSlice) can hold any byte, and
+   * this unit numbers positions in WTF-8 while the interpreter trusts that
+   * encoding. A subject that is not well-formed WTF-8 is matched on a
+   * repaired copy, in which each broken byte is the code point its value
+   * names, as scr_utf8_decode reads one; a well-formed subject keeps its own
+   * bytes and costs nothing. */
+  input->owned = input->wide ? scr_regex_wtf8_repair(s) : NULL;
+  if (input->owned != NULL) s = input->owned;
   input->data = (const uint8_t *)s->data;
   input->subject = s;
   input->cursor = (ScrRegexCursor){0, 0};
@@ -544,6 +635,7 @@ static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
 static void scr_regex_input_dispose(ScrRegexInput *input) {
   if (input->capture_is_scratch) scr_capture_scratch.busy = false;
   else if (input->capture != input->registers) free(input->capture);
+  scr_str_release(input->owned);
 }
 
 /* The bytecode engines; kept out of line so a build-time matcher call does
@@ -776,10 +868,18 @@ static int scr_capture_index(const ScrRegexInput *input, const uint8_t *capture)
   return (int)(capture - input->data);
 }
 
-/* Whether a position lies between the two units of an astral character.
- * The byte at the subject's end is its NUL. */
+/* Whether a position lies between the two units of an astral character:
+ * the third byte of a four-byte sequence. A raw byte string can hold a
+ * continuation byte anywhere (fromBytesRaw, str.byteSlice), so the two bytes
+ * before the position must be that sequence's lead and second byte; anything
+ * else is one byte of a malformed string, not a position inside a character.
+ * Without that check a stray continuation byte read as a character's middle
+ * would move the cursor two bytes before the subject. The byte at the
+ * subject's end is its NUL. */
 static inline bool scr_regex_mid(const ScrRegexInput *input, int pos) {
-  return input->wide && (input->data[pos] & 0xC0) == 0x80;
+  if (!input->wide || pos < 2) return false;
+  const uint8_t *p = input->data + pos;
+  return (p[0] & 0xC0) == 0x80 && (p[-1] & 0xC0) == 0x80 && p[-2] >= 0xF0;
 }
 
 /* The UTF-16 units of the characters in a byte span that starts and ends
@@ -1023,7 +1123,10 @@ void scr_regex_reset_last_index(ScrRegex *re, double index) {
 
 /* The position lastIndex names, or -1 past the subject's end. In a
  * non-ASCII subject the cursor walks to it: back a character at a time,
- * forward through ASCII runs at once and a character at a time elsewhere. */
+ * forward through ASCII runs at once and a character at a time elsewhere.
+ * A raw byte string can put a continuation byte, or a lead whose sequence
+ * runs past the end, anywhere in the subject: the walk stops at the
+ * subject's start and never answers a position past its end. */
 static int scr_regex_start(ScrRegex *re, ScrRegexInput *input) {
   double index = re->last_index;
   if (isnan(index) || index <= 0) return 0;
@@ -1034,9 +1137,11 @@ static int scr_regex_start(ScrRegex *re, ScrRegexInput *input) {
   size_t len = (size_t)input->len;
   ScrRegexCursor *c = scr_regex_cursor(input);
   size_t at = c->byte, u = c->unit;
-  while (u > unit) {
-    do at--; while ((d[at] & 0xC0) == 0x80);
-    u -= d[at] >= 0xF0 ? 2 : 1;
+  while (u > unit && at > 0) {
+    do at--; while (at > 0 && (d[at] & 0xC0) == 0x80);
+    size_t width = d[at] >= 0xF0 ? 2 : 1;
+    if (u < width) { u = 0; break; }
+    u -= width;
   }
   int pos = -1;
   while (u < unit && at < len) {
@@ -1058,7 +1163,9 @@ static int scr_regex_start(ScrRegex *re, ScrRegexInput *input) {
   c->byte = at;
   c->unit = u;
   if (pos >= 0) return pos;
-  return u == unit ? (int)at : -1;
+  /* A lead whose sequence runs past the subject's end cannot be walked
+   * over: lastIndex names no position in this subject. */
+  return u == unit && at <= len ? (int)at : -1;
 }
 
 /* A predicate needs only boundaries; it never materializes result strings. */
@@ -2411,27 +2518,40 @@ ScrArr *scr_regex_split(ScrStr *s, ScrRegex *re) {
  * receiver is BORROWED; the result is a fresh +1 string. */
 
 /* Decode the code point at p (well-formed UTF-8); *adv gets the length. */
-static uint32_t scr_case_decode(const char *p, size_t *adv) {
+/* Decode the code point at p within n bytes. A raw byte string can hold a
+ * truncated sequence; never read past it, and treat a non-scalar as its
+ * lead byte (matching scr_string.c's decoder). */
+static uint32_t scr_case_decode(const char *p, size_t n, size_t *adv) {
   unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) {
+  if (c < 0xC2) {
     *adv = 1;
     return c;
   }
-  if (c < 0xE0) {
+  #define SCR_CASE_CONT(x) (((unsigned char)(x) & 0xC0u) == 0x80u)
+  if (c < 0xE0 && n >= 2 && SCR_CASE_CONT(p[1])) {
     *adv = 2;
     return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F);
   }
-  if (c < 0xF0) {
+  if (c < 0xF0 && n >= 3 && SCR_CASE_CONT(p[1]) && SCR_CASE_CONT(p[2])) {
     *adv = 3;
     return ((uint32_t)(c & 0x0F) << 12) |
            ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) |
            ((unsigned char)p[2] & 0x3F);
   }
-  *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) |
-         ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) |
-         ((unsigned char)p[3] & 0x3F);
+  if (c >= 0xF0 && n >= 4 && SCR_CASE_CONT(p[1]) && SCR_CASE_CONT(p[2]) &&
+      SCR_CASE_CONT(p[3])) {
+    uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                  ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
+                  ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) |
+                  ((unsigned char)p[3] & 0x3F);
+    if (cp <= 0x10FFFFu) {
+      *adv = 4;
+      return cp;
+    }
+  }
+  #undef SCR_CASE_CONT
+  *adv = 1;
+  return c;
 }
 
 /* Step back one code point from *off (> 0) and decode it. */
@@ -2442,7 +2562,7 @@ static uint32_t scr_case_prev(const ScrStr *s, size_t *off) {
   } while (i > 0 && ((unsigned char)s->data[i] & 0xC0) == 0x80);
   *off = i;
   size_t adv;
-  return scr_case_decode(s->data + i, &adv);
+  return scr_case_decode(s->data + i, s->len - i, &adv);
 }
 
 /* Unicode Final_Sigma: Σ is preceded by a cased letter (after skipping
@@ -2462,7 +2582,7 @@ static bool scr_final_sigma(const ScrStr *s, size_t sigma_off, size_t next_off) 
   for (;;) {
     if (k >= s->len) return true;
     size_t adv;
-    c1 = scr_case_decode(s->data + k, &adv);
+    c1 = scr_case_decode(s->data + k, s->len - k, &adv);
     k += adv;
     if (!lre_is_case_ignorable(c1)) break;
   }
@@ -2555,7 +2675,7 @@ static ScrStr *scr_str_case_conv(const ScrStr *s, int to_lower) {
       continue;
     }
     size_t adv;
-    uint32_t c = scr_case_decode(s->data + i, &adv);
+    uint32_t c = scr_case_decode(s->data + i, s->len - i, &adv);
     int l;
     if (c == 0x3a3 && to_lower && scr_final_sigma(s, i, i + adv)) {
       res[0] = 0x3c2; /* final sigma */
@@ -2941,7 +3061,7 @@ static unsigned scr_nqc_class(uint32_t c, UnicodeNormalizationEnum mode) {
 static void scr_nqc_segment(ScrJsonBuf *b, const char *data, size_t from, size_t to,
                             UnicodeNormalizationEnum mode) {
   size_t first_step;
-  uint32_t first = scr_case_decode(data + from, &first_step);
+  uint32_t first = scr_case_decode(data + from, to - from, &first_step);
   if (first_step == to - from && scr_nqc) {
     /* One code point (a precomposed letter between inert ones): its
      * normalized bytes repeat, so they are kept per form. */
@@ -2974,7 +3094,7 @@ static void scr_nqc_segment(ScrJsonBuf *b, const char *data, size_t from, size_t
   int length = 0;
   for (size_t offset = from; offset < to;) {
     size_t step;
-    input[length++] = scr_case_decode(data + offset, &step);
+    input[length++] = scr_case_decode(data + offset, to - offset, &step);
     offset += step;
   }
   uint32_t *output = NULL;
@@ -3006,7 +3126,7 @@ ScrStr *scr_str_normalize(const ScrStr *s, const ScrStr *form) {
       continue;
     }
     size_t step;
-    uint32_t c = scr_case_decode(s->data + offset, &step);
+    uint32_t c = scr_case_decode(s->data + offset, s->len - offset, &step);
     offset += step;
     if (!(scr_nqc_class(c, mode) & 1)) {
       inert = false;
@@ -3028,7 +3148,10 @@ ScrStr *scr_str_normalize(const ScrStr *s, const ScrStr *form) {
     unsigned char lead = (unsigned char)s->data[offset];
     size_t step = 1;
     unsigned kind = 3;
-    if (lead >= 0x80) kind = scr_nqc_class(scr_case_decode(s->data + offset, &step), mode);
+    if (lead >= 0x80) {
+      uint32_t c = scr_case_decode(s->data + offset, s->len - offset, &step);
+      kind = scr_nqc_class(c, mode);
+    }
     if (kind & 1) {
       if (!plain) {
         scr_nqc_segment(&buffer, s->data, seg, offset, mode);
@@ -3429,21 +3552,6 @@ ScrRegex *scr_regex_new(ScrStr *pattern, ScrStr *flags) {
   return re;
 }
 
-/* Decode the code point or lone surrogate at p (canonical WTF-8 by the
- * string invariant); *adv gets the byte length of the sequence. */
-static uint32_t scr_re_utf8_decode(const char *p, size_t *adv) {
-  unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) { *adv = 1; return c; }
-  if (c < 0xE0) { *adv = 2; return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F); }
-  if (c < 0xF0) {
-    *adv = 3;
-    return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) | ((unsigned char)p[2] & 0x3F);
-  }
-  *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) | ((unsigned char)p[3] & 0x3F);
-}
-
 /* ── RegExp.escape ────────────────────────────────────────────────────
  * ECMA-262 (ES2025) RegExp.escape over the UTF-8 storage. Per-code-point
  * EncodeForRegExpEscape: a LEADING ASCII letter/digit hex-escapes (so a
@@ -3508,7 +3616,9 @@ ScrStr *scr_regexp_escape(ScrStr *s) {
   bool first = true;
   for (size_t i = 0; i < s->len;) {
     size_t adv;
-    uint32_t cp = scr_re_utf8_decode(s->data + i, &adv);
+    /* Bound the decode by the remaining bytes: a raw byte string can end
+     * in a truncated sequence, which decodes as its lead byte alone. */
+    uint32_t cp = scr_case_decode(s->data + i, s->len - i, &adv);
     out_len += scr_regexp_escape_len(cp, first, adv);
     first = false;
     i += adv;
@@ -3519,7 +3629,7 @@ ScrStr *scr_regexp_escape(ScrStr *s) {
   first = true;
   for (size_t i = 0; i < s->len;) {
     size_t adv;
-    uint32_t cp = scr_re_utf8_decode(s->data + i, &adv);
+    uint32_t cp = scr_case_decode(s->data + i, s->len - i, &adv);
     size_t enc = scr_regexp_escape_len(cp, first, adv);
     if (enc == adv) { /* pass-through: an escape's length never matches raw */
       memcpy(w, s->data + i, adv);

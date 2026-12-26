@@ -42,6 +42,7 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(options.ints === true ? { ints: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
+    ...(options.stringCodepoints === true ? { stringCodepoints: true } : {}),
     ...(options.tracebacks === true ? { tracebacks: true } : {}),
     ...(options.floatDigits === true ? { floatDigits: true } : {}),
     ...(options.processFeatures === true ? { processFeatures: true } : {}),

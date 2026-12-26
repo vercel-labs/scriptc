@@ -2350,6 +2350,99 @@ static void check_user_options_merge(void) {
   scr_dyn_release(instance);
 }
 
+/* The layer an option getter edits: the property it lends is removed while
+ * the spread's read runs, exactly as `delete options.token` in a getter. */
+static ScrDyn *deleting_option_layer;
+
+static ScrDyn *deleting_option_getter(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  if (deleting_option_layer) {
+    ScrStr *key = scr_str_new("token", 5);
+    scr_dyn_obj_delete_field(deleting_option_layer, key);
+    scr_str_release(key);
+  }
+  return scr_dyn_new_num(1);
+}
+
+/* An options layer whose enumerable, configurable accessor `token` deletes
+ * the key it lends, followed by `count` plain options: a spread copies the
+ * layer's own keys before reading any (Node's [[OwnPropertyKeys]]), so the
+ * read of `token` cannot shift the option after it out of the walk and
+ * leave it unread. */
+static ScrDyn *deleting_option_layer_object(const char *const *keys, const double *values,
+                                            size_t count) {
+  ScrDyn *layer = scr_dyn_new_obj();
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3, function_box(deleting_option_getter, 0));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  ScrStr *text = scr_str_new("token", 5);
+  ScrDyn *key = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *defined = scr_dyn_define_property(layer, key, descriptor);
+  scr_dyn_release(defined);
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+  for (size_t i = 0; i < count; i++)
+    scr_dyn_obj_set(layer, keys[i], strlen(keys[i]), scr_dyn_new_num(values[i]));
+  return layer;
+}
+
+/* A custom inspect that answers the pass-through options it was handed: the
+ * ones the deleted option's neighbour shifted out of a live walk. */
+static ScrDyn *ctx_reports_options(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  const ScrDyn *o = argc > 1 ? args[1] : NULL;
+  static const char *const keys[] = {"alpha", "beta"};
+  char line[64];
+  int n = 0;
+  for (size_t i = 0; i < 2; i++) {
+    ScrDyn *v = o && o->kind == SCR_DYN_OBJ ? scr_dyn_obj_read(o, keys[i], strlen(keys[i])) : NULL;
+    n += snprintf(line + n, sizeof line - (size_t)n, "%s%s %g", i ? " " : "", keys[i],
+                  v && v->kind == SCR_DYN_NUM ? v->v.num : -1.0);
+    scr_dyn_release(v);
+  }
+  ScrStr *text = scr_str_new(line, (size_t)n);
+  ScrDyn *out = scr_dyn_new_str(text);
+  scr_str_release(text);
+  return out;
+}
+
+/* The option after the one whose getter deleted itself still lands, in
+ * console.dir's spread and in the ctx the custom inspect receives. Node
+ * v24 prints '{ x: [Object] }' for the first (depth 0 survives the
+ * deletion) and hands the custom inspector 'alpha 1 beta 2'. */
+static void check_option_spread_snapshot(void) {
+  static const char *const depth_key[] = {"depth"};
+  static const double depth_value[] = {0};
+  ScrDyn *value = parsed("{\"x\":{\"y\":{\"z\":1}}}");
+  ScrDyn *instance = deleting_option_layer_object(depth_key, depth_value, 1);
+  deleting_option_layer = instance;
+  ScrStr *text = scr_insp_console_inspect(value, instance, NULL, 1, 3 /* 'auto', not a terminal */);
+  deleting_option_layer = NULL;
+  check_text("console.dir keeps the option after a deleted one", text, "{ x: [Object] }", 0, 0);
+  scr_dyn_release(instance);
+  scr_dyn_release(value);
+
+  static const char *const layer_keys[] = {"alpha", "beta"};
+  static const double layer_values[] = {1, 2};
+  ScrDyn *layer = deleting_option_layer_object(layer_keys, layer_values, 2);
+  ScrDyn *subject = scr_dyn_new_obj();
+  ScrDyn *custom_key = custom_symbol_key();
+  ScrDyn *fn = function_box(ctx_reports_options, 2);
+  scr_dyn_symbol_key_set(subject, custom_key, fn);
+  scr_dyn_release(fn);
+  scr_dyn_release(custom_key);
+  deleting_option_layer = layer;
+  text = scr_insp_inspect(subject, layer, NULL, NULL, 2);
+  deleting_option_layer = NULL;
+  check_text("inspect keeps the option after a deleted one", text, "alpha 1 beta 2", 0, 0);
+  scr_dyn_release(subject);
+  scr_dyn_release(layer);
+}
+
 /* console.dir whose instance options hold a stylize callback and a sorted
  * comparator, and whose call options fail to read (a typed view that
  * cannot be built): the callbacks the instance's read retained are
@@ -2429,6 +2522,7 @@ static void failure_round19(void) {
   check_console_colors_accessor();
   check_format_proxy_and_errors();
   check_user_options_merge();
+  check_option_spread_snapshot();
   check_console_dir_layered_failure();
 }
 

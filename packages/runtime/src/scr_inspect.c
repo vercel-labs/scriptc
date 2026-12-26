@@ -5590,6 +5590,28 @@ static void insp_opt_set(ScrDyn *options, const char *key, ScrDyn *value /* move
   scr_dyn_obj_set(options, key, strlen(key), value);
 }
 
+/* The own keys of an options layer, copied in order before any of them is
+ * read: a spread copies [[OwnPropertyKeys]] first (Node's
+ * CopyDataProperties), so a getter that deletes the key it lends, or adds
+ * one, cannot make the walk skip an option or visit one twice. */
+static ScrStr **insp_options_keys(const ScrDyn *layer, size_t *count) {
+  *count = 0;
+  if (layer->kind != SCR_DYN_OBJ) return NULL;
+  size_t n = scr_dyn_obj_count(layer);
+  ScrStr **keys = n ? calloc(n, sizeof *keys) : NULL;
+  if (n && !keys) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < n; i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(layer, i);
+    keys[(*count)++] = scr_str_new(ent.key ? ent.key : "", ent.key_len);
+  }
+  return keys;
+}
+
+static void insp_options_keys_release(ScrStr **keys, size_t count) {
+  for (size_t i = 0; i < count; i++) scr_str_release(keys[i]);
+  free(keys);
+}
+
 /* getUserOptions(ctx) for the render in progress at `depth`. +1. */
 static ScrDyn *insp_user_options(double depth) {
   ScrDyn *options = scr_dyn_new_obj();
@@ -5640,24 +5662,24 @@ static ScrDyn *insp_user_options(double depth) {
     /* Captured (and held) before any read: each read runs in the user scope,
      * which resets g_user_options to the fresh defaults' NULL. */
     ScrDyn *user = scr_dyn_retain((ScrDyn *)g_user_options);
-    for (size_t i = 0; i < scr_dyn_obj_count(user); i++) {
-      ScrDynProp ent = scr_dyn_obj_prop_at(user, i);
-      if (!ent.enumerable) continue;
-      /* The read below runs the property's getter, which can delete it and
-       * free the key the entry lends; copy the key before the read. */
-      ScrStr *own_key = scr_str_new(ent.key ? ent.key : "", ent.key_len);
+    size_t count = 0;
+    ScrStr **keys = insp_options_keys(user, &count);
+    for (size_t i = 0; i < count; i++) {
+      /* Looked up again: a getter an earlier read ran may have deleted this
+       * key, which then contributes nothing, as in Node's spread. */
+      if (!scr_dyn_obj_enumerable(user, keys[i]->data, keys[i]->len)) continue;
       double user_scope = insp_user_scope_begin();
-      ScrDyn *value = scr_dyn_obj_read(user, own_key->data, own_key->len);
+      ScrDyn *value = scr_dyn_obj_read(user, keys[i]->data, keys[i]->len);
       insp_user_scope_end(user_scope);
       if (!value) {
-        scr_str_release(own_key);
+        insp_options_keys_release(keys, count);
         scr_dyn_release(user);
         scr_dyn_release(options);
         return NULL;
       }
-      scr_dyn_obj_set(options, own_key->data, own_key->len, value);
-      scr_str_release(own_key);
+      scr_dyn_obj_set(options, keys[i]->data, keys[i]->len, value);
     }
+    insp_options_keys_release(keys, count);
     scr_dyn_release(user);
   }
   return options;
@@ -7852,10 +7874,11 @@ static bool insp_depth_option(const ScrDyn *value, ScrInspFormatOptions *o) {
  * breakLength (a number), sorted (a boolean), maxArrayLength and
  * maxStringLength (a non-negative integer or null) lower; other values of
  * the known options throw the SC2020 refusal. */
-/* `{ ...into, ...layer }`: the layer's enumerable own keys in order, each
- * read with a get (a getter is program code, run in the user scope), set on
- * `into`. A typed record spreads the view it shows untyped code. False with
- * the exception pending when a read or the view's build threw. */
+/* `{ ...into, ...layer }`: the layer's own keys, snapshotted before any read
+ * (Node's spread copies [[OwnPropertyKeys]] first), each read with a get (a
+ * getter is program code, run in the user scope) and set on `into`. A typed
+ * record spreads the view it shows untyped code. False with the exception
+ * pending when a read or the view's build threw. */
 static bool insp_options_spread(ScrDyn *into, const ScrDyn *layer_in) {
   ScrDyn *layer = NULL;
   if (layer_in->kind == SCR_DYN_TYPED_REF) {
@@ -7864,25 +7887,26 @@ static bool insp_options_spread(ScrDyn *into, const ScrDyn *layer_in) {
   } else {
     layer = scr_dyn_retain((ScrDyn *)layer_in);
   }
-  for (size_t i = 0; layer->kind == SCR_DYN_OBJ && i < scr_dyn_obj_count(layer); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(layer, i);
-    if (!ent.enumerable) continue;
-    /* The read can run a getter that deletes the key it lends. */
-    ScrStr *key = scr_str_new(ent.key ? ent.key : "", ent.key_len);
+  size_t count = 0;
+  ScrStr **keys = insp_options_keys(layer, &count);
+  bool ok = true;
+  for (size_t i = 0; i < count && ok; i++) {
+    /* Looked up again: a getter an earlier read ran may have deleted this
+     * key, which then contributes nothing, as in Node's spread. */
+    if (!scr_dyn_obj_enumerable(layer, keys[i]->data, keys[i]->len)) continue;
     double scope = insp_user_scope_begin();
-    ScrDyn *value = scr_dyn_obj_read(layer, key->data, key->len);
+    ScrDyn *value = scr_dyn_obj_read(layer, keys[i]->data, keys[i]->len);
     insp_user_scope_end(scope);
     if (!value || scr_exc_pending()) {
       scr_dyn_release(value);
-      scr_str_release(key);
-      scr_dyn_release(layer);
-      return false;
+      ok = false;
+      break;
     }
-    scr_dyn_obj_set(into, key->data, key->len, value);
-    scr_str_release(key);
+    scr_dyn_obj_set(into, keys[i]->data, keys[i]->len, value);
   }
+  insp_options_keys_release(keys, count);
   scr_dyn_release(layer);
-  return true;
+  return ok;
 }
 
 bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o) {

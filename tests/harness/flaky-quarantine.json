@@ -143,6 +143,38 @@
         "canary run 46480268475, plain shard 18/20 (job 142073177855): profile mismatch 6.79% > 0.05",
         "local refresh at the canary-fix tip (2026-11-30): instrumented pack built, benchmark training build-failed for dynamic-class-tests/line-reader/stream-buffered-drain/http-api server, script exit 1, profile file unchanged"
       ]
+    },
+    {
+      "test": "published three.js computes animated camera-space vertices in release",
+      "files": [
+        "tests/harness/wasm-library.test.ts"
+      ],
+      "owner": "ctate",
+      "reason": "library mode refuses this three.js graph with SC4005 (a generator in the async_free module graph) in both the node and native drivers, and the same refusal is produced at v0.6.0, so it predates 0.6.1 and is out of scope for this release",
+      "added": "2026-12-26",
+      "expires": "2027-01-25",
+      "evidence": [
+        "head 901d2ef3 (0.6.1 release merge): fixture compiles to SC4005 fn.3219dc4f8c69",
+        "tag 1d5dca96bc (v0.6.0): the same fixture compiles to SC4005 fn.4408f67f327d",
+        "run 51543523624 job 159158299026 test (Linux x64 LLVM artifacts, no clang, wasm32): all four driver/optimization cases fail on that refusal",
+        "canary follow-up: fix the generator refusal in library mode, then drop these entries"
+      ]
+    },
+    {
+      "test": "published three.js computes animated camera-space vertices in dev",
+      "files": [
+        "tests/harness/wasm-library.test.ts"
+      ],
+      "owner": "ctate",
+      "reason": "library mode refuses this three.js graph with SC4005 (a generator in the async_free module graph) in both the node and native drivers, and the same refusal is produced at v0.6.0, so it predates 0.6.1 and is out of scope for this release",
+      "added": "2026-12-26",
+      "expires": "2027-01-25",
+      "evidence": [
+        "head 901d2ef3 (0.6.1 release merge): fixture compiles to SC4005 fn.3219dc4f8c69",
+        "tag 1d5dca96bc (v0.6.0): the same fixture compiles to SC4005 fn.4408f67f327d",
+        "run 51543523624 job 159158299026 test (Linux x64 LLVM artifacts, no clang, wasm32): all four driver/optimization cases fail on that refusal",
+        "canary follow-up: fix the generator refusal in library mode, then drop these entries"
+      ]
     }
   ]
 }

@@ -2248,7 +2248,6 @@ export function lowerProcessEnvDefineProperty(
   const loc = locOf(call);
   const mapped = lowerer.mapTypeOf(lowerer.typeOf(target));
   if (mapped?.kind !== "record") return null;
-  const answer: IrType = reflect ? BOOL : mapped;
   const fields = envDescriptorLiteral(descriptor);
   if (fields === null)
     lowerer.unsupported(
@@ -2256,57 +2255,95 @@ export function lowerProcessEnvDefineProperty(
       call,
       "Object.defineProperty on process.env with a descriptor built at run time (spell it at the call: { value, writable: true, enumerable: true, configurable: true })",
     );
-  const thrown = (code: string, message: string): IrExpr => {
-    const key = lowerer.declareHiddenLocal("%envDefineKey", DYN);
-    const stmts: IrStmt[] = [
-      {
-        kind: "varDecl",
-        localId: key.id,
-        init: lowerer.lowerExprExpecting(keyNode, DYN),
-        loc: locOf(keyNode),
-      },
-      ...fields.effects.map((node) => lowerer.lowerExprStatement(node)),
-      {
-        kind: "exprStmt",
-        expr: {
-          kind: "libCall",
-          fn: "dyn.propertyKey",
-          args: [varRef(key.id, DYN, locOf(keyNode))],
-          type: DYN,
-          loc: locOf(keyNode),
-        },
-        loc: locOf(keyNode),
-      },
-    ];
+  const mixed = fields.accessor && (fields.value !== null || fields.writable !== null);
+  const accepted =
+    !mixed &&
+    fields.value !== null &&
+    fields.writable === true &&
+    fields.enumerable === true &&
+    fields.configurable === true;
+  const helper = !reflect && accepted ? envSnapshotHelper(lowerer, mapped.shapeId, loc) : null;
+  if (!reflect && accepted && helper === null) return null;
+  const answer: IrType = reflect ? BOOL : mapped;
+  const bare = withoutParenthesesTypeWrappers(keyNode);
+  const text = ts.isStringLiteralLike(bare) ? bare.text : null;
+  const keyLoc = locOf(keyNode);
+  const key = text === null ? lowerer.declareHiddenLocal("%envDefineKey", DYN) : null;
+  const stmts: IrStmt[] = [];
+  if (key !== null)
+    stmts.push({
+      kind: "varDecl",
+      localId: key.id,
+      init: lowerer.lowerExprExpecting(keyNode, DYN),
+      loc: keyLoc,
+    });
+  let value: IrExpr | null = null;
+  if (accepted) {
+    const typed = lowerer.mapTypeOf(lowerer.typeOf(fields.value!))?.kind === "string";
+    const lowered = typed
+      ? lowerer.lowerExpr(fields.value!)
+      : lowerer.lowerExprExpecting(fields.value!, DYN);
+    const saved = lowerer.declareHiddenLocal("%envDefineValue", lowered.type);
+    stmts.push({ kind: "varDecl", localId: saved.id, init: lowered, loc: locOf(fields.value!) });
+    value = varRef(saved.id, lowered.type, locOf(fields.value!));
+  } else {
+    for (const node of fields.effects) stmts.push(lowerer.lowerExprStatement(node));
+  }
+  for (const node of call.arguments.nodes.slice(3)) stmts.push(lowerer.lowerExprStatement(node));
+  if (!accepted) {
+    const keyValue: IrExpr =
+      key === null
+        ? lowerer.coerceToExpected(strLit(text!, keyLoc), DYN)
+        : varRef(key.id, DYN, keyLoc);
+    stmts.push({
+      kind: "exprStmt",
+      expr: { kind: "libCall", fn: "dyn.propertyKey", args: [keyValue], type: DYN, loc: keyLoc },
+      loc: keyLoc,
+    });
+    const message = mixed
+      ? ENV_DESCRIPTOR_MIXED
+      : fields.value === null && fields.accessor
+        ? ENV_DESCRIPTOR_ACCESSOR
+        : ENV_DESCRIPTOR_FLAGS;
     return {
       kind: "seqExpr",
       stmts,
-      result: nodeThrowExpr(1, code, message, answer, loc),
+      result: nodeThrowExpr(
+        1,
+        mixed ? "" : "ERR_INVALID_OBJECT_DEFINE_PROPERTY",
+        message,
+        answer,
+        loc,
+      ),
       type: answer,
       loc,
     };
-  };
-  if (fields.accessor && (fields.value !== null || fields.writable !== null))
-    return thrown("", ENV_DESCRIPTOR_MIXED);
-  if (fields.value === null)
-    return thrown(
-      "ERR_INVALID_OBJECT_DEFINE_PROPERTY",
-      fields.accessor ? ENV_DESCRIPTOR_ACCESSOR : ENV_DESCRIPTOR_FLAGS,
-    );
-  if (fields.writable !== true || fields.enumerable !== true || fields.configurable !== true)
-    return thrown("ERR_INVALID_OBJECT_DEFINE_PROPERTY", ENV_DESCRIPTOR_FLAGS);
-  const helper = reflect ? null : envSnapshotHelper(lowerer, mapped.shapeId, loc);
-  if (!reflect && helper === null) return null;
-  const write: IrStmt = {
-    kind: "exprStmt",
-    expr: envDefineWrite(lowerer, keyNode, fields.value, call, call.arguments.nodes.slice(3)),
-    loc,
-  };
+  }
+  if (key === null) refuseDefinedEnvWrite(lowerer, strLit(text!, keyLoc), call);
+  else refuseDefinedEnvKey(lowerer, keyNode, call);
+  const keyValue: IrExpr | null = key === null ? null : varRef(key.id, DYN, keyLoc);
+  const written: IrExpr =
+    text !== null
+      ? {
+          kind: "libCall",
+          fn: value!.type.kind === "string" ? "process.envSet" : "process.envSetDyn",
+          args: [strLit(text, keyLoc), value!],
+          type: VOID,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "process.envSetKeyDyn",
+          args: [keyValue!, lowerer.coerceToExpected(value!, DYN)],
+          type: VOID,
+          loc,
+        };
+  stmts.push({ kind: "exprStmt", expr: written, loc });
   const result: IrExpr =
     helper === null
       ? boolLit(true, loc)
       : { kind: "call", callee: helper, args: [], type: mapped, loc };
-  return { kind: "seqExpr", stmts: [write], result, type: answer, loc };
+  return { kind: "seqExpr", stmts, result, type: answer, loc };
 }
 
 const ENV_DESCRIPTOR_FLAGS =
@@ -2315,50 +2352,6 @@ const ENV_DESCRIPTOR_ACCESSOR =
   "'process.env' does not accept an accessor(getter/setter) descriptor";
 const ENV_DESCRIPTOR_MIXED =
   "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>";
-
-/** The environment write behind an accepted definition: Node's EnvSetter,
- * which ToStrings the key and then the value (a string key and value keep the
- * direct setenv). */
-function envDefineWrite(
-  lowerer: Lowerer,
-  keyNode: ts.Expression,
-  valueNode: ts.Expression,
-  at: ts.Node,
-  after: readonly ts.Expression[],
-): IrExpr {
-  const loc = locOf(keyNode);
-  const bare = withoutParenthesesTypeWrappers(keyNode);
-  const text = ts.isStringLiteralLike(bare) ? bare.text : null;
-  if (text === null) refuseDefinedEnvKey(lowerer, keyNode, at);
-  else refuseDefinedEnvWrite(lowerer, strLit(text, loc), at);
-  const value = (dyn: boolean): IrExpr => {
-    const lowered = dyn ? lowerer.lowerExprExpecting(valueNode, DYN) : lowerer.lowerExpr(valueNode);
-    if (after.length === 0) return lowered;
-    const saved = lowerer.declareHiddenLocal("%envDefineValue", lowered.type);
-    return {
-      kind: "seqExpr",
-      stmts: [
-        { kind: "varDecl", localId: saved.id, init: lowered, loc },
-        ...after.map((node) => lowerer.lowerExprStatement(node)),
-      ],
-      result: varRef(saved.id, lowered.type, loc),
-      type: lowered.type,
-      loc,
-    };
-  };
-  if (text === null)
-    return {
-      kind: "libCall",
-      fn: "process.envSetKeyDyn",
-      args: [lowerer.lowerExprExpecting(keyNode, DYN), value(true)],
-      type: VOID,
-      loc,
-    };
-  const key = strLit(text, loc);
-  if (lowerer.mapTypeOf(lowerer.typeOf(valueNode))?.kind === "string")
-    return { kind: "libCall", fn: "process.envSet", args: [key, value(false)], type: VOID, loc };
-  return { kind: "libCall", fn: "process.envSetDyn", args: [key, value(true)], type: VOID, loc };
-}
 
 /** The members a descriptor literal spells, each name once. Null for any
  * other descriptor: a spread, a computed name, a name Node ignores, a

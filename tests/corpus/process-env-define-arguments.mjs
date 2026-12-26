@@ -8,3 +8,9 @@ const result = Reflect.defineProperty(
   (log += "e", "ignored"),
 );
 console.log("surplus:", result, process.env.SCRIPTC_SURPLUS ?? "(unset)", log);
+let rejected = "";
+try {
+  Reflect.defineProperty(process.env, "SCRIPTC_SURPLUS", { value: "x" }, (rejected += "r", "ignored"));
+} catch (error) {
+  console.log("rejected surplus:", error.code, rejected);
+}

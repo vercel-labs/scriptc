@@ -33,6 +33,9 @@ delete liveEnv["SCRIPTC_LIVE"];
 const childEnv = spawnSync("sh", ["-c", 'printf %s "${SCRIPTC_LIVE+set}"'], { encoding: "utf8" }).stdout;
 console.log("live delete:", process.env.SCRIPTC_LIVE ?? "(unset)", "child:", childEnv === "" ? "(unset)" : childEnv, "identity:", Object.defineProperty(process.env, "SCRIPTC_IDENTITY", { value: "i", writable: true, enumerable: true, configurable: true }) === process.env);
 
+delete Object.defineProperty(process.env, "SCRIPTC_CHAIN_DEL", { value: "c", writable: true, enumerable: true, configurable: true })["SCRIPTC_CHAIN_DEL"];
+Object.defineProperty(process.env, "SCRIPTC_CHAIN_W", { value: "w", writable: true, enumerable: true, configurable: true })["SCRIPTC_CHAIN_X"] = "x";
+console.log("chained delete/write:", process.env.SCRIPTC_CHAIN_DEL ?? "(unset)", process.env.SCRIPTC_CHAIN_W ?? "(unset)", process.env.SCRIPTC_CHAIN_X ?? "(unset)");
 console.log("identity wrote:", process.env.SCRIPTC_IDENTITY ?? "(unset)");
 console.log("read chain:", Object.defineProperty(process.env, "SCRIPTC_CHAIN", { value: "chain", writable: true, enumerable: true, configurable: true })["SCRIPTC_CHAIN"]);
 

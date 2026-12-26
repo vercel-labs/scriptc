@@ -132,6 +132,57 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     expect(actual.exitCode).toBe(0);
   });
 
+  test("a bound encodeInto in an unchecked package installs through its guard", async () => {
+    // #5705: the guard read `i.encodeInto &&` must answer true, or the closure
+    // is never installed and the call throws where Node prints the counts.
+    const dir = mkdtempSync("/tmp/scriptc-encode-into-bind-");
+    try {
+      const pkg = join(dir, "node_modules", "localpkg");
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(
+        join(pkg, "package.json"),
+        JSON.stringify({ name: "localpkg", version: "1.0.0", type: "module", main: "index.js" }),
+      );
+      writeFileSync(
+        join(pkg, "index.js"),
+        `export function encodeWith(i, target) {
+    const o = {}
+    i.encodeInto && (o.encodeUtf8Into = i.encodeInto.bind(i))
+    return o.encodeUtf8Into('hi', target)
+}
+`,
+      );
+      const entry = join(dir, "main.mjs");
+      writeFileSync(
+        entry,
+        `import { encodeWith } from "localpkg"
+console.log(encodeWith(new TextEncoder(), new Uint8Array(8)))
+`,
+      );
+      const result = await compile(entry, {
+        backend: "llvm",
+        npmStatic: ["localpkg"],
+        nodeIslands: { mode: "off" },
+        tier: "static-only",
+        sanitize,
+        outDir: join(dir, "out"),
+        outPath: join(dir, "program"),
+      });
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const [reference, native] = await Promise.all([
+        runBinary(process.execPath, [entry]),
+        runBinary(result.binaryPath, []),
+      ]);
+      expect(native.stdout).toEqual(reference.stdout);
+      expect(comparableStderr(native.stderr)).toEqual(reference.stderr);
+      expect(native.exitCode).toEqual(reference.exitCode);
+      expect(native.exitCode).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("conditional exports keep distinct import and require behavior", async () => {
     const dir = mkdtempSync("/tmp/scriptc-conditional-exports-");
     try {

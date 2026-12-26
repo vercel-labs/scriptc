@@ -254,10 +254,9 @@ test("the static supportedLocalesOf lowers to the runtime's ICU entry", async ()
   const calls = await intlCalls(
     `Intl.NumberFormat.supportedLocalesOf(["de"]); Intl.DateTimeFormat.supportedLocalesOf(["de"]);`,
   );
-  expect(calls).toEqual([
-    "icu.numberFormatSupportedLocalesOf",
-    "icu.dateTimeFormatSupportedLocalesOf",
-  ]);
+  expect(calls.join(" ")).toBe(
+    "icu.numberFormatSupportedLocalesOf icu.dateTimeFormatSupportedLocalesOf",
+  );
 });
 
 test("the members and inputs the formatters do not have are refused by name", async () => {

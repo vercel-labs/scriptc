@@ -459,7 +459,6 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "icu.dateTimeFormatFormat",
   "icu.dateToLocale",
   "icu.dateToLocaleDyn",
-  // The locales' reads run; a malformed tag, null options or a bad matcher throws.
   "icu.numberFormatSupportedLocalesOf",
   "icu.dateTimeFormatSupportedLocalesOf",
   // Reads a computed locales value's locale-list length, which may run a

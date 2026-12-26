@@ -303,13 +303,12 @@ export function lowerIntlSupportedLocalesOf(
     lowerer.noLowering(`Intl.${which}.supportedLocalesOf with ${args.length} arguments`, call);
   if (args.some((arg) => ts.isSpreadElement(arg)))
     lowerer.noLowering(`Intl.${which}.supportedLocalesOf with a spread argument`, call);
-  const fn =
-    which === "NumberFormat"
-      ? "icu.numberFormatSupportedLocalesOf"
-      : "icu.dateTimeFormatSupportedLocalesOf";
   return {
     kind: "libCall",
-    fn,
+    fn:
+      which === "NumberFormat"
+        ? "icu.numberFormatSupportedLocalesOf"
+        : "icu.dateTimeFormatSupportedLocalesOf",
     args: [intlOptions(lowerer, args[0], loc), intlOptions(lowerer, args[1], loc)],
     type: DYN,
     loc,

@@ -1067,8 +1067,7 @@ static void scr_intl_canonicalize_language(const char *icu, char *out, size_t si
     snprintf(out, size, "%s", rebuilt);
 }
 
-/** Whether the available enumeration holds `id`, an ICU locale id, compared
- * case-insensitively in Node's spelling. */
+/** Whether V8's available set (ICU's legacy aliases included) holds `id`. */
 static bool scr_intl_locale_listed(UEnumeration *available, const char *id) {
   const size_t want = strlen(id);
   UErrorCode status = U_ZERO_ERROR;
@@ -1179,7 +1178,7 @@ static bool scr_intl_locale_likely(UEnumeration *available, char *tag, size_t si
  * reaches ICU. `icu` is the tag's ICU locale id. */
 static void scr_intl_resolve_locale(const char *icu, char *out, size_t size) {
   UErrorCode status = U_ZERO_ERROR;
-  UEnumeration *available = uloc_openAvailableByType(ULOC_AVAILABLE_DEFAULT, &status);
+  UEnumeration *available = uloc_openAvailableByType(ULOC_AVAILABLE_WITH_LEGACY_ALIASES, &status);
   if (U_SUCCESS(status) && available != NULL) {
     const char *keywords = strchr(icu, '@');
     const size_t base_len = keywords != NULL ? (size_t)(keywords - icu) : strlen(icu);
@@ -1675,7 +1674,7 @@ static ScrDyn *scr_intl_supported_locales(ScrDyn *locales, ScrDyn *optionsValue,
   }
   UErrorCode status = U_ZERO_ERROR;
   UEnumeration *available =
-      scr_intl_data() ? uloc_openAvailableByType(ULOC_AVAILABLE_DEFAULT, &status) : NULL;
+      scr_intl_data() ? uloc_openAvailableByType(ULOC_AVAILABLE_WITH_LEGACY_ALIASES, &status) : NULL;
   if (available == NULL || U_FAILURE(status)) {
     if (available != NULL) uenum_close(available);
     scr_dyn_release(list);
@@ -1739,7 +1738,7 @@ ScrDyn *scr_intl_date_time_format_supported_locales_of(ScrDyn *locales, ScrDyn *
  * match counts, but leaves the candidate as the requested subtags spell it. */
 static bool scr_intl_segmenter_lookup(const char *icu, char *out, size_t size) {
   UErrorCode status = U_ZERO_ERROR;
-  UEnumeration *available = uloc_openAvailableByType(ULOC_AVAILABLE_DEFAULT, &status);
+  UEnumeration *available = uloc_openAvailableByType(ULOC_AVAILABLE_WITH_LEGACY_ALIASES, &status);
   if (U_FAILURE(status) || available == NULL) {
     if (available != NULL) uenum_close(available);
     return false;

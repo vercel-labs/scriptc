@@ -13,7 +13,7 @@ for (const value of ["de", "DE", "xx", 42, {}, []]) console.log(number(value));
 for (const tags of [
   ["en-US", "de-DE", "xx", "zz-ZZ", "fr"],
   ["EN-us", "de-de", "sr-latn-rs", "zh-hant-tw", "en-RU", "sr-ME", "und", "hak", "en-GB", "de", "DE", "de-DE", "de-de"],
-  ["iw", "in", "ji", "mo", "tl", "en-BU", "en-DD", "en-SU"],
+  ["iw", "in", "ji", "mo", "tl", "en-BU", "en-DD", "en-SU", "ars", "ars-SA"],
   ["de-DE-u-co-phonebk", "en-u-nu-arab", "ja-JP-u-ca-japanese"],
   ["hy-SU", "az-SU", "uk-SU", "en-SU", "sr-CS", "en-NT", "en-AN", "en-PC"],
   ["lag", "lkt", "mgo", "za", "nb", "nb-NO", "no"],

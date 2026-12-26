@@ -23,6 +23,7 @@ export const NATIVE_RECIPE_IMPLEMENTATION_PATHS = [
   "native-toolchain",
   "build-cache",
   "vendor-archives",
+  "vendor-inputs",
   "native/process",
   "native/runtime-inputs",
   "native/session",

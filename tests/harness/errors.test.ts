@@ -4478,3 +4478,108 @@ console.log("after");
     );
   });
 });
+
+describe("builtin subclass definitions (JS lane)", () => {
+  test("a class extending a layout-less builtin loads, and constructing it throws", async () => {
+    const r = await compileAndRun(
+      "unused-transform-stream-subclass",
+      `var Encode = class extends TransformStream {
+  constructor() {
+    super({ transform(value, controller) { controller.enqueue(String(value)); } });
+  }
+};
+class Copy extends TransformStream {}
+var Param = class extends TransformStream {
+  constructor(options) {
+    super(options);
+  }
+};
+console.log("ready", typeof Encode, typeof Copy, Encode.name, Copy.name);
+try {
+  new Encode();
+  console.log("constructed");
+} catch (e) {
+  console.log(e.message);
+}
+try {
+  new Copy();
+  console.log("constructed");
+} catch (e) {
+  console.log(e.message);
+}
+try {
+  new Param({});
+  console.log("constructed");
+} catch (e) {
+  console.log(e.message);
+}
+`,
+      "cjs",
+    );
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("ready function function Encode Copy\n");
+    expect(r.stdout).toContain("extending the built-in class 'TransformStream'");
+    expect(r.stdout).not.toContain("constructed\n");
+  });
+
+  // The refusal replaces the construction, not the call: Node evaluates every
+  // argument, in order, before the constructor runs, including the surplus
+  // ones a parameterless subclass is handed (whose synthesized constructor is
+  // `(...args) { super(...args) }`).
+  test("a fenced subclass evaluates every argument in order before the refusal", async () => {
+    const r = await compileAndRun(
+      "unused-transform-stream-subclass-arguments",
+      `function tick(name) {
+  log.push(name);
+  return name;
+}
+var log = [];
+class NoCtor extends TransformStream {}
+class OneParam extends TransformStream {
+  constructor(options) {
+    super(options);
+  }
+}
+try {
+  new NoCtor(tick("a"), tick("b"));
+  log.push("constructed");
+} catch (e) {
+  log.push("noCtor");
+}
+try {
+  new OneParam(tick("c"), tick("d"));
+  log.push("constructed");
+} catch (e) {
+  log.push("oneParam");
+}
+console.log(log.join(","));
+`,
+      "cjs",
+    );
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toBe("a,b,noCtor,c,d,oneParam\n");
+  });
+
+  // Defining the class links the base's prototype and the base class into the
+  // subclass, so a startup check on the chain answers as it does in Node,
+  // before anything constructs.
+  test("a fenced subclass keeps Node's prototype chain", async () => {
+    const r = await compileAndRun(
+      "unused-transform-stream-subclass-chain",
+      `class Copy extends TransformStream {}
+class Derived extends Copy {}
+const proto = Object.getPrototypeOf(Copy.prototype);
+console.log(
+  proto === TransformStream.prototype,
+  Object.getPrototypeOf(Copy) === TransformStream,
+  proto === Object.prototype,
+  Copy.prototype.constructor === Copy,
+  Object.getPrototypeOf(Derived.prototype) === Copy.prototype,
+);
+`,
+      "cjs",
+    );
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toBe("true true false true true\n");
+  });
+});

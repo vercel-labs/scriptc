@@ -141,12 +141,14 @@ import {
 } from "./instantiation-path.js";
 import { appendImplicitUndefinedReturn, hasExplicitJsDocReturn } from "./function-returns.js";
 import { bodyReadsArguments } from "../arguments-usage.js";
+import { webStreamClassKindOf, webStreamClassValue } from "./builtins/web-streams-dyn.js";
 import { errorNameAfterField, errorViewFields } from "./error-name-order.js";
 import {
   checkedJsDocumentedParameter,
   documentedParameter,
   generatorMeta,
   generatorParamsBindAtCall,
+  isThisParameter,
   type ParamShape,
 } from "./call-signatures.js";
 import { completeCallArgs, omittedArgFor, withTrailingEffects } from "./call-arguments.js";
@@ -1145,6 +1147,16 @@ export interface ClassInfo {
    * body once per event name as the specialization method `emit:<event>`
    * (lower-event-emitter.ts's emit-overrides block has the whole story). */
   emitOverride?: EmitOverrideRec;
+  /** The refusal a class whose base is a standard-library class with no
+   * subclass layout keeps for its CONSTRUCTION instead of its definition
+   * (fencesConstructionOnly): the constructor body throws it, and defining the
+   * class, reading it, comparing it or re-exporting it is ordinary. */
+  fencedConstruction?: ScrDiagnostic;
+  /** The standard-library base of a fenced construction, as the
+   * checked-dynamic class value a JavaScript source reads it as: the class
+   * value's static parent and its prototype's parent, exactly as Node links
+   * them without constructing. Present exactly when fencedConstruction is. */
+  fencedBaseValue?: IrExpr;
   ctor: ts.ConstructorDeclaration | null;
   /** PARAMETER PROPERTIES (`constructor(public x: number)`), in parameter
    * order: each declares a field (placed BEFORE the class's declared
@@ -2667,6 +2679,21 @@ export function collectClassShapeInner(
   },
 ): void {
   {
+    // A base with no prototype of its own (`class C extends Proxy {}`): Node's
+    // definition throws a TypeError where the class is written, so the refusal
+    // is raised here, before any other heritage path can compile the class.
+    for (const clause of decl.heritageClauses?.nodes ?? []) {
+      if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+      const element = clause.types.nodes[0];
+      if (element === undefined) continue;
+      const base = element.expression as ts.Expression | undefined;
+      if (base !== undefined && namesNonConstructorBuiltinBase(lowerer, base))
+        lowerer.unsupportedTypeError(
+          "SC1090",
+          element,
+          builtinSubclassRefusal(ts.getTextOfNode(base)),
+        );
+    }
     // Anonymous class EXPRESSIONS are ordinary (their .name follows
     // NamedEvaluation — jsNameOverride carries it). The one legal
     // nameless class DECLARATION is `export default class {}` — its
@@ -3114,6 +3141,13 @@ export function collectClassShapeInner(
           "a generic base whose type arguments have no concrete layout",
         );
     }
+    /** The construction refusal of a class whose base has no subclass layout
+     * but whose definition lowers (fencesConstructionOnly). */
+    let fencedConstruction: ScrDiagnostic | undefined;
+    /** The base class of a fenced construction as its checked-dynamic class
+     * value (fencedConstruction): the class value's static parent and its
+     * prototype's parent, as Node links them without constructing. */
+    let fencedBaseValue: IrExpr | undefined;
     for (const clause of inst || mixin || computedBase ? [] : (decl.heritageClauses?.nodes ?? [])) {
       // `implements` is pure type-world: tsc checked the conformance and
       // the clause erases — nothing about the runtime class changes.
@@ -3501,8 +3535,48 @@ export function collectClassShapeInner(
         // A built-in class without a subclass layout, with or without type
         // arguments: the refusal names it and what compiles instead.
         const builtinBase = lowerer.isStdlibSymbol(symbol ?? undefined)
-          ? `extending the built-in class '${t.expression.text}' (its instances have no subclass layout: keep the ${t.expression.text} in a field of the class and forward the members you need; program classes can extend Error and its subclasses, EventEmitter, EventTarget, Event, Date, Array and the node:stream classes)`
+          ? builtinSubclassRefusal(t.expression.text)
           : null;
+        // Defining a class does not run a constructor: a class whose whole
+        // body is its constructor keeps this refusal for its construction and
+        // lets the definition lower (#5450). The base must be a proven
+        // constructor: `extends Math` throws at the definition under Node, so
+        // the definition-level refusal stands for it.
+        if (
+          builtinBase !== null &&
+          t.typeArguments === undefined &&
+          fencesConstructionOnly(decl) &&
+          lowerer.checker.getConstructSignatures(lowerer.typeOf(t.expression)).length > 0
+        ) {
+          fencedConstruction = unsupportedDiag(
+            "SC1090",
+            locOf(decl.members.nodes.find((member) => ts.isConstructorDeclaration(member)) ?? decl),
+            builtinBase,
+          );
+          // The class value still links to the base Node links it to: the
+          // prototype chain (`Object.getPrototypeOf(C.prototype)` is the
+          // base's prototype) and the static side (`Object.getPrototypeOf(C)`
+          // is the base class) are observable without constructing. Every
+          // fenced base is a web stream class, whose checked-dynamic
+          // constructor value is available without lowering the heritage
+          // expression here (that needs a function context this pass has
+          // not).
+          const baseKind = webStreamClassKindOf(lowerer, t.expression);
+          if (baseKind !== null)
+            fencedBaseValue = webStreamClassValue(baseKind, locOf(t.expression));
+          // The site is a runtime fence the module carries (inside the
+          // constructor), so coverage lists it as deferred to runtime and the
+          // build names its refusal once.
+          lowerer.runtimeFences.push(fencedConstruction);
+          continue;
+        }
+        // A standard-library value that is no constructor (`extends Math`):
+        // Node's definition throws a TypeError, so the refusal here is one.
+        if (
+          builtinBase !== null &&
+          lowerer.checker.getConstructSignatures(lowerer.typeOf(t.expression)).length === 0
+        )
+          lowerer.unsupportedTypeError("SC1090", t, builtinBase);
         if (t.typeArguments?.nodes)
           lowerer.unsupported("SC1090", t, builtinBase ?? "extending generic classes");
         if (adoptCallableBase(t.expression)) continue;
@@ -6361,6 +6435,19 @@ export function collectClassShapeInner(
     ) {
       ctorParams.push({ type: DYN, mode: "arguments" });
     }
+    // Construction of a fenced class throws, so the body never runs, but the
+    // call site still evaluates every argument Node would, in order, and Node
+    // passes the surplus ones a parameterless constructor receives (the
+    // synthesized `constructor(...args) { super(...args) }`). The variadic
+    // dynamic pack carries them: the call site evaluates and packs them
+    // before the refusal throws.
+    if (
+      fencedConstruction !== undefined &&
+      !ctorParams.some(
+        (shape) => shape.mode === "rest" || shape.mode === "dynRest" || shape.mode === "arguments",
+      )
+    )
+      ctorParams.push({ type: DYN, mode: "dynRest" });
 
     // A static `Symbol.hasInstance` member of a class that otherwise keeps
     // its statics in module storage: the hook only exists if the CLASS
@@ -6449,6 +6536,8 @@ export function collectClassShapeInner(
       ...(emitOverride !== undefined ? { emitOverride } : {}),
       ctor,
       ctorParams,
+      ...(fencedConstruction !== undefined ? { fencedConstruction } : {}),
+      ...(fencedBaseValue !== undefined ? { fencedBaseValue } : {}),
       ...(paramProps.length > 0 ? { paramProps } : {}),
       base,
       ...(genericBase ? { genericBase } : {}),
@@ -9547,6 +9636,20 @@ export function lowerClassExpressionInfo(
       lowerer.unsupported("SC1090", expr, "class expressions inside static blocks");
     }
   }
+  // A base with no prototype of its own throws at the definition under Node,
+  // and that throw happens wherever the class statement evaluates, so the
+  // refusal is raised before the shape is built.
+  for (const clause of expr.heritageClauses?.nodes ?? []) {
+    if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+    const element = clause.types.nodes[0];
+    const base = element === undefined ? undefined : (element.expression as ts.Expression);
+    if (base !== undefined && namesNonConstructorBuiltinBase(lowerer, base))
+      lowerer.unsupportedTypeError(
+        "SC1090",
+        element ?? expr,
+        builtinSubclassRefusal(ts.getTextOfNode(base)),
+      );
+  }
   const local = perEvaluationClass(expr);
   // Parameter decorators ride a member's decoration event; a function-local
   // class has none, so they would silently never run. Count them with the
@@ -9692,6 +9795,86 @@ function classExpressionNamesItself(lowerer: Lowerer, expr: ts.ClassExpression):
     if (found) return true;
   }
   return false;
+}
+
+/** The SC1090 a program class that extends a standard-library class with no
+ * subclass layout reports. */
+function builtinSubclassRefusal(name: string): string {
+  return `extending the built-in class '${name}' (its instances have no subclass layout: keep the ${name} in a field of the class and forward the members you need; program classes can extend Error and its subclasses, EventEmitter, EventTarget, Event, Date, Array and the node:stream classes)`;
+}
+
+/** Standard-library values a class cannot extend: Node's heritage algorithm
+ * links the subclass prototype to the base's, and these values have none.
+ * Math, JSON, Reflect, Atomics and Intl are no constructors at all; Proxy is
+ * callable and constructible, but has no `prototype` of its own. A JavaScript
+ * definition that extends one throws a TypeError where it is written. */
+const NON_CONSTRUCTOR_BUILTIN_BASES: ReadonlySet<string> = new Set([
+  "Math",
+  "JSON",
+  "Reflect",
+  "Atomics",
+  "Intl",
+  "Proxy",
+]);
+
+/** Whether `expr` names a standard-library value a class cannot extend
+ * (NON_CONSTRUCTOR_BUILTIN_BASES): Node's definition throws a TypeError where
+ * the class is written, so nothing may defer it. */
+export function namesNonConstructorBuiltinBase(lowerer: Lowerer, expr: ts.Expression): boolean {
+  if (!ts.isIdentifier(expr)) return false;
+  if (!NON_CONSTRUCTOR_BUILTIN_BASES.has(expr.text)) return false;
+  return lowerer.isStdlibSymbol(lowerer.resolveValueSymbol(expr) ?? undefined);
+}
+
+/** Whether a class whose base is a standard-library class with no subclass
+ * layout still has a definition native code can build: its whole body is its
+ * constructor, and the construction (the one part the layout is missing for)
+ * throws the refusal where it happens.
+ *
+ * Node's definition reads the base and links the prototype without running any
+ * constructor, so a module that only stores, re-exports or feature-detects such
+ * a class keeps loading (a bundle's optional stream adapter, #5450). Members
+ * that need the subclass layout (methods, fields, statics, blocks, decorators,
+ * computed names, type arguments, a decorated constructor) keep the
+ * definition-level refusal. */
+function fencesConstructionOnly(decl: ts.ClassLikeDeclaration): boolean {
+  // A JavaScript module's refusals defer to the operation that runs; a
+  // TypeScript source's are build errors, and its subclass stays one.
+  if (!isJsSourceFile(ts.getSourceFileOfNode(decl))) return false;
+  if (decoratorNodesOf(decl).length > 0) return false;
+  for (const member of decl.members.nodes) {
+    if (!ts.isConstructorDeclaration(member)) return false;
+    if (decoratorNodesOf(member).length > 0) return false;
+  }
+  return true;
+}
+
+/** The standard-library class a class whose construction is fenced
+ * (fencesConstructionOnly) extends, lowered as the checked-dynamic class
+ * value a JavaScript source reads it as. Node links the subclass to it
+ * without constructing anything: `Object.getPrototypeOf(C)` IS the base
+ * class and `Object.getPrototypeOf(C.prototype)` IS its prototype, so both
+ * answers come from this value. Null when the heritage expression has no
+ * checked-dynamic form, which leaves those links at Function.prototype and
+ * Object.prototype. */
+export function fencedBuiltinBaseValue(info: ClassInfo): IrExpr | null {
+  const value = info.fencedBaseValue;
+  return value !== undefined && value.type.kind === "dyn" ? value : null;
+}
+
+/** The `prototype` of the base a fenced construction extends
+ * (fencedBuiltinBaseValue): the object Node's subclass prototype inherits
+ * from. */
+export function fencedBuiltinBasePrototype(info: ClassInfo, loc: SrcLoc): IrExpr | null {
+  const base = fencedBuiltinBaseValue(info);
+  if (base === null) return null;
+  return {
+    kind: "dynKeyGet",
+    value: base,
+    key: { kind: "strLit", value: "prototype", type: STRING, loc },
+    type: DYN,
+    loc,
+  };
 }
 
 /** `class {…}` in expression position: a class definition bound to no
@@ -11996,6 +12179,46 @@ function hasOwnFinallyBlock(ctor: ts.Node): boolean {
   return found;
 }
 
+/** The construction body of a class whose base has no subclass layout
+ * (fencesConstructionOnly): the refusal, thrown where the constructor runs. */
+function fencedConstructionStmt(info: ClassInfo, loc: SrcLoc): IrStmt {
+  const diag = info.fencedConstruction!;
+  return {
+    kind: "runtimeFence",
+    code: diag.code,
+    message: `${diag.message} [${diag.code}]`,
+    loc,
+  };
+}
+
+/** The argument slots a fenced construction's call site fills but its
+ * parameter declarations do not name: the variadic dynamic pack of a
+ * parameterless (or short) list, whose arguments Node evaluates before the
+ * construction throws, and the `%arguments` array a constructor that reads
+ * its argument list asked for. Both follow the declared parameters. */
+function declareFencedArgumentPack(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  ctor: ts.ConstructorDeclaration | null,
+  params: IrParam[],
+): void {
+  const declared = (ctor?.parameters.nodes ?? []).filter((p) => !isThisParameter(p)).length;
+  // declareParams binds one IR slot per declaration (a pattern parameter
+  // owns one too), so a shape past that count is the pack's.
+  if (info.ctorParams.length <= declared) return;
+  const shape = info.ctorParams.at(-1)!;
+  if (shape.mode === "arguments") {
+    const local = lowerer.declareHiddenLocal("%arguments", DYN);
+    params.push({ localId: local.id, name: local.name, type: DYN });
+    lowerer.ctx.argumentsLocal = local;
+    return;
+  }
+  if (shape.mode === "dynRest") {
+    const local = lowerer.declareHiddenLocal("%rest", DYN);
+    params.push({ localId: local.id, name: local.name, type: DYN });
+  }
+}
+
 function lowerClassCtorInner(lowerer: Lowerer, info: ClassInfo): IrFunction {
   const className = info.def.name;
   const thisType: IrType = { kind: "object", className };
@@ -12134,27 +12357,50 @@ function lowerClassCtorInner(lowerer: Lowerer, info: ClassInfo): IrFunction {
       });
       body.push(...lowerer.lowerDerivedCtorBody(info, thisLocal, forward));
     } else if (info.ctor) {
-      // The default-param prologue runs FIRST — before field initializers
-      // and (in a derived class) before super(): JS evaluates parameter
-      // defaults on entry, ahead of everything the body does.
-      const declared = lowerer.declareParams(info.ctor.parameters.nodes, info.ctorParams);
-      params.push(...declared.params);
-      if (info.ctorParams.at(-1)?.mode === "arguments") {
-        const local = lowerer.declareHiddenLocal("%arguments", DYN);
-        params.push({ localId: local.id, name: local.name, type: DYN });
-        lowerer.ctx.argumentsLocal = local;
+      if (info.fencedConstruction !== undefined) {
+        // Construction throws, but the call site still passes this
+        // constructor's declared ABI (its parameters are part of the class's
+        // type, and Node evaluates the arguments and the defaults before the
+        // body runs), so the fence keeps the parameter list. A declared
+        // parameter list shorter than the ABI ends in the variadic dynamic
+        // pack the call site passes the surplus arguments in (the ctorParams
+        // rule for a fenced construction).
+        const declared = lowerer.declareParams(info.ctor.parameters.nodes, info.ctorParams);
+        params.push(...declared.params);
+        declareFencedArgumentPack(lowerer, info, info.ctor, params);
+        body.push(...declared.prologue);
+        body.push(fencedConstructionStmt(info, locOf(info.ctor)));
+      } else {
+        // The default-param prologue runs FIRST — before field initializers
+        // and (in a derived class) before super(): JS evaluates parameter
+        // defaults on entry, ahead of everything the body does.
+        const declared = lowerer.declareParams(info.ctor.parameters.nodes, info.ctorParams);
+        params.push(...declared.params);
+        if (info.ctorParams.at(-1)?.mode === "arguments") {
+          const local = lowerer.declareHiddenLocal("%arguments", DYN);
+          params.push({ localId: local.id, name: local.name, type: DYN });
+          lowerer.ctx.argumentsLocal = local;
+        }
+        body.push(...declared.prologue);
+        if (!ctorBase && !info.callableBase && !info.extendsDate && !info.extendsArray) {
+          // Node's base-class order: field initializers run at the start
+          // of construction, the parameter-property assignments open the
+          // constructor body (probed — a field initializer reading a
+          // parameter property sees undefined).
+          body.push(...ownFieldAndParamPropInitStmts(lowerer, info, thisLocal));
+          if (info.ctor.body) body.push(...lowerer.lowerStmts(info.ctor.body.statements.nodes));
+        } else if (info.ctor.body) {
+          body.push(...lowerer.lowerDerivedCtorBody(info, thisLocal));
+        }
       }
-      body.push(...declared.prologue);
-      if (!ctorBase && !info.callableBase && !info.extendsDate && !info.extendsArray) {
-        // Node's base-class order: field initializers run at the start
-        // of construction, the parameter-property assignments open the
-        // constructor body (probed — a field initializer reading a
-        // parameter property sees undefined).
-        body.push(...ownFieldAndParamPropInitStmts(lowerer, info, thisLocal));
-        if (info.ctor.body) body.push(...lowerer.lowerStmts(info.ctor.body.statements.nodes));
-      } else if (info.ctor.body) {
-        body.push(...lowerer.lowerDerivedCtorBody(info, thisLocal));
-      }
+    } else if (info.fencedConstruction !== undefined) {
+      // A class without a constructor of its own: Node's synthesized
+      // constructor forwards to the base, and the base has no subclass layout,
+      // so construction throws the refusal. The synthesized `(...args)` ABI
+      // still takes them: the call site evaluates every argument in order and
+      // passes them as the variadic dynamic pack.
+      declareFencedArgumentPack(lowerer, info, null, params);
+      body.push(fencedConstructionStmt(info, locOf(info.decl!)));
     } else {
       if (ctorBase || info.callableBase || info.extendsDate || info.extendsArray) {
         // Synthetic forwarding params (the inherited ABI signature).

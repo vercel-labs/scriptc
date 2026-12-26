@@ -109,6 +109,79 @@ int main(int argc, char **argv) {
     return 8;
   }
   scr_dyn_release(pad_res);
+
+  /* An external value whose handle-scope allocation fails: the creation runs
+   * no finalizer, so the addon's block is freed once, by the addon. */
+  ScrDyn *external_cb = scr_dyn_option_read(exports, "externalValue", 13);
+  ScrDyn *frees_get = scr_dyn_option_read(exports, "externalValueFrees", 18);
+  if (external_cb == NULL || external_cb->kind != SCR_DYN_FUNC || frees_get == NULL) {
+    fprintf(stderr, "missing exports.externalValue/externalValueFrees\n");
+    scr_dyn_release(frees_get);
+    scr_dyn_release(external_cb);
+    scr_dyn_release(pad_cb);
+    scr_dyn_release(cb);
+    scr_dyn_release(exports);
+    scr_dyn_release(module);
+    return 10;
+  }
+  ScrDyn *external_res = scr_dyn_call(external_cb, NULL, 0, "externalValue");
+  scr_dyn_release(external_res);
+  if (scr_exc_pending()) scr_exc_clear();
+  ScrDyn *frees = scr_dyn_call(frees_get, NULL, 0, "externalValueFrees");
+  double frees_value = frees != NULL && frees->kind == SCR_DYN_NUM ? frees->v.num : -1;
+  scr_dyn_release(frees);
+  if (frees_value != 0) {
+    fprintf(stderr, "a failed external-value creation ran its finalizer (%g)\n", frees_value);
+    scr_dyn_release(frees_get);
+    scr_dyn_release(external_cb);
+    scr_dyn_release(pad_cb);
+    scr_dyn_release(cb);
+    scr_dyn_release(exports);
+    scr_dyn_release(module);
+    return 11;
+  }
+  scr_dyn_release(frees_get);
+  scr_dyn_release(external_cb);
+
+  /* The external buffer, ArrayBuffer and shared-ArrayBuffer creators register
+   * their finalizer on the storage, which the value owns. A creation whose
+   * handle cannot be taken must register nothing, so the addon's block is
+   * freed once, by the addon, and no finalizer runs. */
+  const char *creators[3] = {"externalArrayBuffer", "externalBuffer", "externalShared"};
+  for (size_t i = 0; i < 3; i++) {
+    ScrDyn *create = scr_dyn_option_read(exports, creators[i], strlen(creators[i]));
+    if (create == NULL || create->kind != SCR_DYN_FUNC) {
+      fprintf(stderr, "missing exports.%s\n", creators[i]);
+      scr_dyn_release(create);
+      scr_dyn_release(pad_cb);
+      scr_dyn_release(cb);
+      scr_dyn_release(exports);
+      scr_dyn_release(module);
+      return 12;
+    }
+    ScrDyn *created = scr_dyn_call(create, NULL, 0, creators[i]);
+    scr_dyn_release(created);
+    scr_dyn_release(create);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  ScrDyn *storage_frees_get = scr_dyn_option_read(exports, "externalStorageFrees", 20);
+  ScrDyn *storage_frees =
+      storage_frees_get != NULL ? scr_dyn_call(storage_frees_get, NULL, 0, "externalStorageFrees")
+                                : NULL;
+  double storage_frees_value =
+      storage_frees != NULL && storage_frees->kind == SCR_DYN_NUM ? storage_frees->v.num : -1;
+  scr_dyn_release(storage_frees);
+  scr_dyn_release(storage_frees_get);
+  if (storage_frees_value != 0) {
+    fprintf(stderr, "a failed external-storage creation ran its finalizer (%g)\n",
+            storage_frees_value);
+    scr_dyn_release(pad_cb);
+    scr_dyn_release(cb);
+    scr_dyn_release(exports);
+    scr_dyn_release(module);
+    return 13;
+  }
+
   scr_dyn_release(pad_cb);
   scr_dyn_release(cb);
   scr_dyn_release(exports);

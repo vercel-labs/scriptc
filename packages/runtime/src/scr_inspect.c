@@ -3429,6 +3429,19 @@ static ScrStr *scr_insp_generator(const ScrDyn *d) {
   return ib_take(&out);
 }
 
+/* Releases a collection render's snapshot: every entry it took, whether or
+ * not the entry's turn came, and the arrays. A failed render reaches this
+ * with its exception pending, so it must not stop at the entry that failed:
+ * the entries before it were never released. */
+static void insp_collection_release(ScrDyn **keys, ScrDyn **values, size_t taken, bool is_map) {
+  for (size_t e = 0; e < taken; e++) {
+    scr_dyn_release(keys[e]);
+    if (is_map) scr_dyn_release(values[e]);
+  }
+  free(keys);
+  free(values);
+}
+
 static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, bool is_map) {
   ScrMap *map = d->v.handle.ptr;
   const char *label = is_map ? "Map" : "Set";
@@ -3476,12 +3489,30 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   scr_insp_begin(recurse + 1);
   for (size_t e = 0; e < taken; e++) {
     ScrStr *k = insp_dyn_walk(keys[e], recurse + 1, depth);
+    if (k == NULL) {
+      /* A child render failed (its sorted comparator threw): the exception is
+       * pending, so the frame and every held entry go and the failure reaches
+       * the caller instead of being dereferenced here. Every entry goes, not
+       * only the ones from `e` on: the snapshot is released as a whole after
+       * the loop, so the entries before `e` still hold their references. */
+      insp_collection_release(keys, values, taken, is_map);
+      scr_str_release(base);
+      insp_frame_pop();
+      return NULL;
+    }
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
     ScrStr *v = insp_dyn_walk(values[e], recurse + 1, depth);
+    if (v == NULL) {
+      scr_str_release(k);
+      insp_collection_release(keys, values, taken, is_map);
+      scr_str_release(base);
+      insp_frame_pop();
+      return NULL;
+    }
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");
@@ -3492,12 +3523,7 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     scr_insp_entry(entry, false);
     scr_str_release(entry);
   }
-  for (size_t e = 0; e < taken; e++) {
-    scr_dyn_release(keys[e]);
-    if (is_map) scr_dyn_release(values[e]);
-  }
-  free(keys);
-  free(values);
+  insp_collection_release(keys, values, taken, is_map);
   if (size > taken) {
     ScrStr *more = scr_insp_more_items((double)(size - taken));
     scr_insp_entry(more, false);

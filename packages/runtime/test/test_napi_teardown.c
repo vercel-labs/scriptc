@@ -34,9 +34,16 @@ int main(int argc, char **argv) {
     scr_dyn_release(module);
     return 3;
   }
-  scr_dyn_release(module);
-  fflush(stdout);
   const char *mode = getenv("NAPI_FIXTURE_MODE");
+  /* These cases keep the module alive: their buffers must outlive main so the
+   * teardown order is what the case measures. */
+  if (mode != NULL && (strcmp(mode, "ext-order") == 0 || strcmp(mode, "buffer-record") == 0)) {
+    static ScrDyn *kept;
+    kept = module;
+  } else {
+    scr_dyn_release(module);
+  }
+  fflush(stdout);
   if (mode != NULL && strcmp(mode, "tsfn-abort-queued") == 0) {
     /* One item is queued and the function was aborted before the loop ran:
      * the turn that drops the item is the one that must finish the function,

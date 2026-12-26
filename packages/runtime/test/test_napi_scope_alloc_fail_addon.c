@@ -3,6 +3,7 @@
  * classes, and callback info padding. */
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -79,7 +80,22 @@ extern napi_status napi_create_promise(napi_env env, napi_deferred *deferred, na
 extern napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred,
                                          napi_value resolution);
 extern void scr_test_fail_next_napi_scope_grow(void);
+extern napi_status napi_create_external(napi_env env, void *data,
+                                        void (*finalize_cb)(napi_env env, void *data, void *hint),
+                                        void *finalize_hint, napi_value *result);
+extern napi_status napi_create_external_arraybuffer(
+    napi_env env, void *external_data, size_t byte_length,
+    void (*finalize_cb)(napi_env env, void *data, void *hint), void *finalize_hint,
+    napi_value *result);
+extern napi_status napi_create_external_buffer(
+    napi_env env, size_t length, void *data,
+    void (*finalize_cb)(napi_env env, void *data, void *hint), void *finalize_hint,
+    napi_value *result);
+extern napi_status node_api_create_external_sharedarraybuffer(
+    napi_env env, void *external_data, size_t byte_length,
+    void (*finalize_cb)(void *data, void *hint), void *finalize_hint, napi_value *result);
 
+#define NAPI_AUTO_LENGTH ((size_t)-1)
 #define SENTINEL_VAL ((napi_value)(uintptr_t)0x1234)
 #define SENTINEL_DEF ((napi_deferred)(uintptr_t)0x5678)
 
@@ -104,6 +120,106 @@ static napi_value test_cb(napi_env env, napi_callback_info info) {
   (void)info;
   g_entered++;
   return NULL;
+}
+
+/* ── external values whose handle-scope allocation fails ──────────────── */
+static int g_external_value_frees = 0;
+
+static void external_value_free(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+  g_external_value_frees++;
+}
+
+/* The same shape as the external buffer: the scope is full when the value's
+ * handle is taken, the take fails, and the creation must not run the
+ * finalizer, so the addon frees its own block exactly once. */
+static napi_value external_value_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return NULL;
+  void *data = fill_slots(env, 8) ? malloc(16) : NULL;
+  napi_value out = SENTINEL_VAL;
+  scr_test_fail_next_napi_scope_grow();
+  napi_status status = napi_generic_failure;
+  if (data != NULL) status = napi_create_external(env, data, external_value_free, NULL, &out);
+  if (status != napi_ok && data != NULL) free(data);
+  napi_close_handle_scope(env, scope);
+  return NULL;
+}
+
+static napi_value external_value_frees_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value out = NULL;
+  if (napi_create_double(env, (double)g_external_value_frees, &out) != napi_ok) return NULL;
+  return out;
+}
+
+/* The external buffer creators register their finalizer on the storage, which
+ * the handle owns: registering it before the handle exists ran the finalizer
+ * when the handle could not be taken, and an addon that frees on failure then
+ * freed the same block twice. */
+static int g_external_storage_frees = 0;
+
+static void external_storage_free(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+  g_external_storage_frees++;
+}
+
+static void external_shared_free(void *data, void *hint) {
+  (void)hint;
+  free(data);
+  g_external_storage_frees++;
+}
+
+static void external_creator_case(napi_env env, int which) {
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+  void *data = fill_slots(env, 8) ? malloc(16) : NULL;
+  napi_value out = SENTINEL_VAL;
+  scr_test_fail_next_napi_scope_grow();
+  napi_status status = napi_generic_failure;
+  if (data != NULL) {
+    if (which == 0)
+      status = napi_create_external_arraybuffer(env, data, 16, external_storage_free, NULL, &out);
+    else if (which == 1)
+      status = napi_create_external_buffer(env, 16, data, external_storage_free, NULL, &out);
+    else
+      status = node_api_create_external_sharedarraybuffer(env, data, 16, external_shared_free,
+                                                          NULL, &out);
+  }
+  /* Node's contract: a creation that failed ran no finalizer, so the caller
+   * still owns the block and frees it. */
+  if (status != napi_ok && data != NULL) free(data);
+  napi_close_handle_scope(env, scope);
+}
+
+static napi_value external_arraybuffer_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  external_creator_case(env, 0);
+  return NULL;
+}
+
+static napi_value external_buffer_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  external_creator_case(env, 1);
+  return NULL;
+}
+
+static napi_value external_shared_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  external_creator_case(env, 2);
+  return NULL;
+}
+
+static napi_value external_storage_frees_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value out = NULL;
+  if (napi_create_double(env, (double)g_external_storage_frees, &out) != napi_ok) return NULL;
+  return out;
 }
 
 static napi_value get_entered_cb(napi_env env, napi_callback_info info) {
@@ -285,7 +401,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     return NULL;
   }
 
-  napi_value cb = NULL, pad = NULL, get_entered = NULL;
+  napi_value cb = NULL, pad = NULL, get_entered = NULL, external = NULL, frees = NULL;
   if (napi_create_function(env, "cb", 2, test_cb, NULL, &cb) != napi_ok) return NULL;
   if (napi_create_function(env, "padCb", 5, pad_cb, NULL, &pad) != napi_ok) return NULL;
   if (napi_create_function(env, "getEntered", 10, get_entered_cb, NULL, &get_entered) != napi_ok)
@@ -293,5 +409,27 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   if (napi_set_named_property(env, exports, "cb", cb) != napi_ok) return NULL;
   if (napi_set_named_property(env, exports, "padCb", pad) != napi_ok) return NULL;
   if (napi_set_named_property(env, exports, "getEntered", get_entered) != napi_ok) return NULL;
+  if (napi_create_function(env, "externalValue", 13, external_value_cb, NULL, &external) != napi_ok)
+    return NULL;
+  if (napi_create_function(env, "externalValueFrees", 18, external_value_frees_cb, NULL, &frees) !=
+      napi_ok)
+    return NULL;
+  if (napi_set_named_property(env, exports, "externalValue", external) != napi_ok) return NULL;
+  if (napi_set_named_property(env, exports, "externalValueFrees", frees) != napi_ok) return NULL;
+  napi_value creators[3] = {NULL, NULL, NULL};
+  napi_callback creator_cbs[3] = {external_arraybuffer_cb, external_buffer_cb, external_shared_cb};
+  const char *creator_names[3] = {"externalArrayBuffer", "externalBuffer", "externalShared"};
+  for (size_t i = 0; i < 3; i++) {
+    if (napi_create_function(env, creator_names[i], NAPI_AUTO_LENGTH, creator_cbs[i], NULL,
+                             &creators[i]) != napi_ok)
+      return NULL;
+    if (napi_set_named_property(env, exports, creator_names[i], creators[i]) != napi_ok) return NULL;
+  }
+  napi_value storage_frees = NULL;
+  if (napi_create_function(env, "externalStorageFrees", 20, external_storage_frees_cb, NULL,
+                           &storage_frees) != napi_ok)
+    return NULL;
+  if (napi_set_named_property(env, exports, "externalStorageFrees", storage_frees) != napi_ok)
+    return NULL;
   return exports;
 }

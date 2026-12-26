@@ -135,6 +135,7 @@ ScrSharedBytes *scr_shared_retain(ScrSharedBytes *);
 void scr_shared_release(ScrSharedBytes *);
 void scr_bytes_make_shared(ScrBytes *);
 ScrBytes *scr_bytes_new_shared(size_t bytes, size_t capacity);
+ScrBytes *scr_bytes_new_external_shared(void *data, size_t length);
 ScrBytes *scr_shared_wrap(ScrSharedBytes *);
 void scr_bytes_read(const ScrBytes *, size_t, void *, size_t);
 void scr_bytes_write(ScrBytes *, size_t, const void *, size_t);
@@ -318,7 +319,12 @@ static inline ScrBytes *scr_bytes_retain(ScrBytes *b) {
   if (b->rc != SIZE_MAX) b->rc++;
   return b;
 }
-void scr_bytes_release(ScrBytes *b); /* NULL-tolerant */
+void scr_bytes_release(ScrBytes *b);
+extern SCR_TL void (*scr_napi_bytes_dispose_hook)(ScrBytes *b); /* NULL-tolerant */
+/* Runs when the last reference to a shared store is released, before the
+ * store is freed. A process-wide hook: the last reference can be dropped on
+ * a thread that never registered a finalizer for the store. */
+extern void (*scr_napi_shared_dispose_hook)(ScrSharedBytes *storage);
 void *scr_bytes_retain_v(void *b);
 void scr_bytes_release_v(void *b);
 #ifdef SCR_RC_AUDIT

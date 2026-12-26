@@ -2498,7 +2498,10 @@ static bool scr_dyn_in_on_primitive(const ScrDyn *v, const ScrStr *key);
 /* Pooled dyn nodes report their disposal to weak collections only: they
  * are never the native records the kept-source table is keyed by. */
 static SCR_TL bool scr_weak_observing;
+SCR_TL void (*scr_napi_dispose_hook)(void *obj) = NULL;
+SCR_TL void (*scr_napi_weak_clear_hook)(void *obj) = NULL;
 static void scr_weak_disposed(void *key);
+static void scr_dispose_observers(void *object);
 /* One bit per observed address, shared by every client of the dispose hook
  * (weak keys, kept record sources, record links): a client sets the bit when
  * an address enters its table, and the bits are cleared once every table is
@@ -2564,13 +2567,36 @@ static inline void scr_dispose_note(const void *obj) {
 static inline void scr_dispose_filter_emptied(void) {
   if (scr_dispose_filter.noted < SCR_DISPOSE_FILTER_STALE) return;
   if (scr_weak_keys_used || scr_record_source_count || scr_record_link_count ||
-      scr_instance_proto_count || scr_deleted_key_count)
+      scr_instance_proto_count || scr_deleted_key_count || scr_napi_dispose_hook != NULL)
     return;
   memset(scr_dispose_filter.bits, 0, sizeof scr_dispose_filter.bits);
   scr_dispose_filter.noted = 0;
 }
+void scr_napi_observe_disposal(const void *obj) {
+  scr_weak_observing = true;
+  scr_dispose_note(obj);
+  /* Node-API weak references are state on an arbitrary object, with no
+   * table of its own that the collector could consult: arm the one
+   * weak-dispose hook so every freed object reaches this unit's observer
+   * dispatcher. Without it a ring the collector frees reports no disposal,
+   * and a reference to it would answer freed memory. */
+  scr_weak_dispose_hook = &scr_dispose_observers;
+}
+/* The Node-API weak references to `d` answer NULL from the moment its free
+ * starts, before the payload teardown that can run addon code. */
+static inline void scr_dyn_weak_clear(ScrDyn *d) {
+  if (scr_napi_weak_clear_hook == NULL) return;
+  if (!scr_weak_maybe_key(d)) return;
+  scr_napi_weak_clear_hook(d);
+}
+
 static inline void scr_dyn_weak_dispose(ScrDyn *d) {
-  if (scr_weak_maybe_key(d)) scr_weak_disposed(d);
+  if (!scr_weak_maybe_key(d)) return;
+  /* A pooled node is not a native record, so the kept-source, record-link
+   * and instance-prototype tables cannot hold it: the Node-API observer and
+   * the weak-key table are what the pooled free reports. */
+  if (scr_napi_dispose_hook) scr_napi_dispose_hook(d);
+  scr_weak_disposed(d);
 }
 
 /* Prototypes that Object.setPrototypeOf gave program class instances, by
@@ -2596,7 +2622,6 @@ typedef struct {
 } ScrInstanceProto;
 static SCR_TL ScrInstanceProto *scr_instance_protos; /* open addressing, linear probes */
 static SCR_TL size_t scr_instance_proto_capacity;      /* a power of two, or 0 */
-static void scr_dispose_observers(void *object);
 
 static inline size_t scr_instance_proto_bucket(const void *instance) {
   uintptr_t h = (uintptr_t)instance >> 4;
@@ -2744,6 +2769,13 @@ static void scr_dyn_dispose(ScrDyn *d, bool collected) {
     scr_typed_ref_park(d);
     return;
   }
+#endif
+  /* Every path below destroys `d`. A weak reference to it answers NULL from
+   * here on: a handle's release or an external buffer's finalizer is addon
+   * code, and one that read a reference to `d` would revive a value this
+   * free is taking apart. */
+  scr_dyn_weak_clear(d);
+#ifndef SCR_RC_AUDIT
   if (collected && d->kind == SCR_DYN_TYPED_REF) scr_typed_ref_unpark(d);
   if (d->kind == SCR_DYN_TYPED_REF && !collected && scr_typed_ref_bare(d) &&
       scr_dyn_free_count < SCR_DYN_FREE_MAX) {
@@ -3774,10 +3806,11 @@ ScrDyn *scr_dyn_map_seed_entry(const ScrDyn *entry) {
 
 /* Whether `d` is a live array capsule whose elements the two accessors below
  * answer: the receiver scr_dyn_index_get answers. A class, record or bag
- * capsule has no array hooks, and a program with event-reference hooks
- * asks them for a member before the array's own. */
+ * capsule has no array hooks, and the event-reference hooks answer members of
+ * an Event or EventTarget value, which is one of those, so a program that
+ * created an EventTarget still reads an array capsule's element here. */
 static inline bool scr_dyn_arr_is_capsule(const ScrDyn *d) {
-  return d->kind == SCR_DYN_TYPED_REF && !scr_event_ref_hooks && scr_dyn_typed_ref_array_ops(d);
+  return d->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(d);
 }
 
 /* scr_dyn_arr_at for a value that is no checked array, kept out of line so
@@ -8270,6 +8303,11 @@ static void scr_deleted_key_fill(ScrDyn *capsule, ScrDyn *view) {
  * scr_record_link_find, scr_js_buffer_disposed's own). A call for an
  * address no table holds changes nothing in any state. */
 static __attribute__((noinline)) void scr_dispose_observed(void *object) {
+  /* Weak references to the dying object answer NULL before any observer that
+   * can release a value or run a finalizer: a weak collection's value
+   * finalizer is the first of those, and it must not read a reference to an
+   * object the collection is about to free. */
+  if (scr_napi_weak_clear_hook) scr_napi_weak_clear_hook(object);
 #ifdef SCR_JS_OBJECT_MODEL
   /* The mutable-buffers registry forgets a freed view or owner (t262-dc);
    * a program without the fact has no table to consult. */
@@ -8280,6 +8318,10 @@ static __attribute__((noinline)) void scr_dispose_observed(void *object) {
   if (scr_deleted_key_count) scr_deleted_key_disposed(object);
   if (scr_record_link_count) scr_record_link_disposed(object);
   if (scr_instance_proto_count) scr_instance_proto_disposed(object);
+  /* Last, so this unit's tables are consistent before a finalizer runs:
+   * Node-API weak references, wraps and type tags on the freed object are
+   * dropped here, and a wrap's callback may free more objects. */
+  if (scr_napi_dispose_hook) scr_napi_dispose_hook(object);
 }
 
 #ifdef SCR_JS_OBJECT_MODEL
@@ -10052,6 +10094,13 @@ static bool scr_typed_ref_is_length(const ScrStr *key) {
   return key->len == 6 && memcmp(key->data, "length", 6) == 0;
 }
 
+size_t scr_dyn_typed_ref_length(const ScrDyn *d) {
+  if (d == NULL || d->kind != SCR_DYN_TYPED_REF) return SIZE_MAX;
+  if (scr_dyn_typed_ref_array_ops(d) == NULL) return SIZE_MAX;
+  const ScrArr *arr = d->v.typed_ref.ptr;
+  return arr->len;
+}
+
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index) {
   ScrArr *arr = d->v.typed_ref.ptr;
   if (index >= arr->len) return NULL;
@@ -10074,8 +10123,12 @@ ScrDyn *scr_dyn_index_get(const ScrDyn *d, double index) {
   size_t i = (size_t)index;
   if ((double)i != index) return NULL;
   if (d->kind == SCR_DYN_ARR) return i < d->v.arr.len ? scr_dyn_retain(d->v.arr.items[i]) : NULL;
-  if (d->kind != SCR_DYN_TYPED_REF || scr_event_ref_hooks || !scr_dyn_typed_ref_array_ops(d))
-    return NULL;
+  /* The element hooks exist only on an array capsule: a record, class or bag
+   * capsule keeps other state in the same slot. The event-reference hooks
+   * answer members of an Event or EventTarget value, which is a class or
+   * record capsule, so they cannot answer an element of an array capsule and
+   * a program that created one does not turn this read into a snapshot. */
+  if (d->kind != SCR_DYN_TYPED_REF || !scr_dyn_typed_ref_array_ops(d)) return NULL;
   return scr_dyn_typed_ref_element(d, i);
 }
 

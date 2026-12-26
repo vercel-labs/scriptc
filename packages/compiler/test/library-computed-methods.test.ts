@@ -78,3 +78,99 @@ const reader = {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a reflected prototype omits a dormant symbol-keyed generator method", async () => {
+  // Reflecting a class prototype builds the complete view, which lists every
+  // declared member. A symbol-keyed generator method has no value a library
+  // link can carry, so the view omits an unreplaced slot instead of making
+  // the graph non-async_free; a real read or call still lowers the method and
+  // refuses with SC4005 (the test above).
+  const dir = mkdtempSync("/tmp/scriptc-library-symbol-view-");
+  try {
+    const entry = join(dir, "entry.mjs");
+    writeFileSync(
+      entry,
+      `
+class Vectors {
+  constructor() { this.x = 1; }
+  *[Symbol.iterator]() { yield this.x; }
+}
+const vectors = new Vectors();
+const prototype = Vectors.prototype;
+export function result() {
+  return Number(Object.getOwnPropertyNames(prototype).length + (vectors.x > 0 ? 1 : 0));
+}
+`,
+    );
+    const profilePath = join(dir, "profile.json");
+    writeFileSync(
+      profilePath,
+      JSON.stringify({
+        profile_format: 1,
+        name: "symbol-view",
+        entry: "entry.mjs",
+        emission: "llvm",
+        abi: {
+          prefix: "sv_",
+          init_symbol: "sv_init",
+          sink_register_symbol: "sv_sink",
+          collect_symbol: "sv_collect",
+        },
+        exports: [{ export: "result", symbol: "sv_result", params: [], returns: "f64" }],
+      }),
+    );
+    const result = await compileLibrary({ profilePath, outDir: join(dir, "out") });
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an untyped unknown-key write leaves a dormant symbol iterator unreplaced", async () => {
+  // An `any`-typed key can be a symbol, so any unknown-key write marks every
+  // declared symbol slot replaceable, which would materialize the generator
+  // above. In a library build that over-approximation stops at generator
+  // slots: the write below is three.js's `Object.assign(this.spaces, …)`
+  // shape, unrelated to the class, and the class's slot is never observed.
+  const dir = mkdtempSync("/tmp/scriptc-library-symbol-replaced-");
+  try {
+    const entry = join(dir, "entry.mjs");
+    writeFileSync(
+      entry,
+      `
+class Vectors {
+  constructor() { this.x = 1; this.spaces = {}; }
+  *[Symbol.iterator]() { yield this.x; }
+}
+const vectors = new Vectors();
+const spaces = Object.create(null);
+Object.assign(vectors.spaces, spaces);
+const prototype = Vectors.prototype;
+export function result() {
+  return Number(Object.getOwnPropertyNames(prototype).length + (vectors.x > 0 ? 1 : 0));
+}
+`,
+    );
+    const profilePath = join(dir, "profile.json");
+    writeFileSync(
+      profilePath,
+      JSON.stringify({
+        profile_format: 1,
+        name: "symbol-replaced",
+        entry: "entry.mjs",
+        emission: "llvm",
+        abi: {
+          prefix: "sr_",
+          init_symbol: "sr_init",
+          sink_register_symbol: "sr_sink",
+          collect_symbol: "sr_collect",
+        },
+        exports: [{ export: "result", symbol: "sr_result", params: [], returns: "f64" }],
+      }),
+    );
+    const result = await compileLibrary({ profilePath, outDir: join(dir, "out") });
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -52,6 +52,19 @@ static ScrDyn *buf(size_t len) {
   return d;
 }
 
+/* A fixture file's bytes as a dyn string, or NULL when it does not open. */
+static ScrDyn *fixture(const char *path, size_t cap, char *into) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) return NULL;
+  size_t n = fread(into, 1, cap - 1, f);
+  fclose(f);
+  into[n] = 0;
+  ScrStr *s = scr_str_new(into, n);
+  ScrDyn *d = scr_dyn_new_str(s);
+  scr_str_release(s);
+  return d;
+}
+
 static ScrDyn *noop_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure;
   (void)args;
@@ -129,38 +142,40 @@ static bool same_live(Live a, Live b) {
   return false;
 }
 
-/* options = { cert, session, ALPNProtocols } with no key: the walk retains
- * the certificate and the session and converts the ALPN list before the
- * certificate-pair fence refuses the call, so every one of them must be
- * released on that exit, and the moved callback with them. The counters
- * count the option objects that are allocated here, not the ALPN char list;
- * ASan's leak check covers that one. */
-static void unpaired_certificate_is_released(void) {
+/* options = { cert, session, ALPNProtocols } with no key: the ALPN refusal releases every retained option and the moved callback. */
+static void empty_alpn_is_released(const char *cert_path) {
+  static char cert[8192];
+  ScrDyn *cert_dyn = fixture(cert_path, sizeof cert, cert);
+  check(cert_dyn != NULL, "the ALPN certificate fixture opens");
+  if (cert_dyn == NULL) return;
   Live base = live();
   for (int i = 0; i < 32; i++) {
     ScrDyn *opts = scr_dyn_new_obj();
-    scr_dyn_obj_set(opts, "cert", 4, str("-----BEGIN CERTIFICATE----- client"));
+    scr_dyn_obj_set(opts, "cert", 4, scr_dyn_retain(cert_dyn));
     scr_dyn_obj_set(opts, "session", 7, buf(8));
-    scr_dyn_obj_set(opts, "ALPNProtocols", 13, arr_of_strings("h2", "http/1.1"));
+    scr_dyn_obj_set(opts, "ALPNProtocols", 13, arr_of_strings("h2", ""));
     ScrNetSocket *s = scr_tls_connect_dyn(443, NULL, opts, scr_closure_new(NULL, 0));
     scr_dyn_release(opts);
-    check(s == NULL, "a certificate with no key answers no socket");
-    check(take_error("SC2020", "cert"), "a certificate with no key throws the pair refusal");
-    check(same_live(live(), base), "the unpaired certificate exit releases every option it retained");
+    check(s == NULL, "an empty ALPN protocol answers no socket");
+    check(take_error("ERR_INVALID_ARG_VALUE", "protocols[1]"),
+          "an empty ALPN protocol throws its value refusal");
+    check(same_live(live(), base), "the ALPN refusal releases every option it retained");
   }
+  scr_dyn_release(cert_dyn);
 }
 
-/* options = { cert, key, session } with a port the dial refuses: the walk
- * retains the certificate, key and session before the dial runs, and the
- * dial's port validation throws before any socket exists and takes the
- * moved callback with it. The exit must release the walk's own retains and
- * must not touch the callback a second time. */
-static void invalid_port_is_released(void) {
+/* options = { cert, key, session } with a port the dial refuses: the walk's retains, the context it built and the moved callback are released once. */
+static void invalid_port_is_released(const char *cert_path, const char *key_path) {
+  static char cert[8192], key[8192];
+  ScrDyn *cert_dyn = fixture(cert_path, sizeof cert, cert);
+  ScrDyn *key_dyn = fixture(key_path, sizeof key, key);
+  check(cert_dyn != NULL && key_dyn != NULL, "the certificate fixtures open");
+  if (cert_dyn == NULL || key_dyn == NULL) return;
   Live base = live();
   for (int i = 0; i < 32; i++) {
     ScrDyn *opts = scr_dyn_new_obj();
-    scr_dyn_obj_set(opts, "cert", 4, str("-----BEGIN CERTIFICATE----- client"));
-    scr_dyn_obj_set(opts, "key", 3, str("-----BEGIN PRIVATE KEY----- client"));
+    scr_dyn_obj_set(opts, "cert", 4, scr_dyn_retain(cert_dyn));
+    scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
     scr_dyn_obj_set(opts, "session", 7, buf(8));
     ScrNetSocket *s = scr_tls_connect_dyn(70000, NULL, opts, scr_closure_new(NULL, 0));
     scr_dyn_release(opts);
@@ -168,21 +183,24 @@ static void invalid_port_is_released(void) {
     check(take_error("ERR_SOCKET_BAD_PORT", "Port"), "an out-of-range port throws its range refusal");
     check(same_live(live(), base), "the refused dial releases the option walk and the callback");
   }
+  scr_dyn_release(key_dyn);
+  scr_dyn_release(cert_dyn);
 }
 
-/* options = { socket: <unconnected net.Socket>, cert, key, crl, session,
- * ALPNProtocols, checkServerIdentity }: the wrap of a socket that cannot be
- * adopted fails after the walk retained the CRL and the identity verifier
- * (and the certificate, key, session and ALPN list), and all of them must
- * be released, together with the moved callback. */
-static void socket_wrap_failure_is_released(const char *crl_path) {
+/* options = { socket, cert, key, crl, session, ALPNProtocols, checkServerIdentity }: a wrap that cannot adopt the socket releases every retained option and the callback. */
+static void socket_wrap_failure_is_released(const char *crl_path, const char *cert_path,
+                                            const char *key_path) {
+  static char crl[8192], cert[8192], key[8192];
   FILE *f = fopen(crl_path, "rb");
   check(f != NULL, "the CRL fixture opens");
   if (f == NULL) return;
-  static char crl[8192];
   size_t n = fread(crl, 1, sizeof crl - 1, f);
   fclose(f);
   crl[n] = 0;
+  ScrDyn *cert_dyn = fixture(cert_path, sizeof cert, cert);
+  ScrDyn *key_dyn = fixture(key_path, sizeof key, key);
+  check(cert_dyn != NULL && key_dyn != NULL, "the certificate fixtures open");
+  if (cert_dyn == NULL || key_dyn == NULL) return;
 
   ScrStr *plain_fence = scr_str_new("new net.Socket", 14);
   Live base = live();
@@ -192,8 +210,8 @@ static void socket_wrap_failure_is_released(const char *crl_path) {
     check(raw != NULL, "an unconnected net.Socket is constructed");
     scr_dyn_obj_set(opts, "socket", 6, scr_dyn_new_handle(raw, SCR_DYNH_NET_SOCKET));
     scr_net_sock_release(raw);
-    scr_dyn_obj_set(opts, "cert", 4, str("-----BEGIN CERTIFICATE----- client"));
-    scr_dyn_obj_set(opts, "key", 3, str("-----BEGIN PRIVATE KEY----- client"));
+    scr_dyn_obj_set(opts, "cert", 4, scr_dyn_retain(cert_dyn));
+    scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
     scr_dyn_obj_set(opts, "crl", 3, str(crl));
     scr_dyn_obj_set(opts, "session", 7, buf(8));
     scr_dyn_obj_set(opts, "ALPNProtocols", 13, arr_of_strings("h2", "http/1.1"));
@@ -205,6 +223,8 @@ static void socket_wrap_failure_is_released(const char *crl_path) {
     check(same_live(live(), base), "the socket wrap exit releases every retained option and callback");
   }
   scr_str_release(plain_fence);
+  scr_dyn_release(key_dyn);
+  scr_dyn_release(cert_dyn);
 }
 
 /* tls.createSecureContext({ cert, key, ca, ciphers }): the typed walk
@@ -247,9 +267,48 @@ static void create_server_failure_is_released(void) {
   }
 }
 
+static void encrypted_key_errors_are_caught(const char *encrypted_key_path) {
+  static char encrypted_key[8192];
+  ScrDyn *key_dyn = fixture(encrypted_key_path, sizeof encrypted_key, encrypted_key);
+  check(key_dyn != NULL, "the encrypted key fixture opens");
+  if (key_dyn == NULL) return;
+  static const struct {
+    const char *passphrase, *code, *message;
+  } cases[] = {
+    {"wrong", "ERR_OSSL_BAD_DECRYPT", "bad decrypt"},
+    {"wrong-112", "ERR_OSSL_UNSUPPORTED", "unsupported"},
+    {NULL, "ERR_OSSL_BAD_DECRYPT", "bad decrypt"},
+  };
+  Live base = live();
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+    for (int k = 0; k < 4; k++) {
+      ScrDyn *opts = scr_dyn_new_obj();
+      scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
+      if (cases[i].passphrase != NULL)
+        scr_dyn_obj_set(opts, "passphrase", 10, str(cases[i].passphrase));
+      ScrSecureCtx *c = scr_tls_create_secure_context_dyn(opts);
+      scr_dyn_release(opts);
+      check(c == NULL, "an undecryptable key answers no context");
+      check(take_error(cases[i].code, cases[i].message), "the key's decode error is thrown");
+      check(same_live(live(), base), "the decode error releases the key it retained");
+    }
+  }
+  for (int k = 0; k < 4; k++) {
+    ScrDyn *opts = scr_dyn_new_obj();
+    scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
+    scr_dyn_obj_set(opts, "passphrase", 10, str("wrong-112"));
+    ScrNetSocket *s = scr_tls_connect_dyn(70000, NULL, opts, scr_closure_new(NULL, 0));
+    scr_dyn_release(opts);
+    check(s == NULL, "a client whose key does not decrypt answers no socket");
+    check(take_error("ERR_OSSL_UNSUPPORTED", "unsupported"), "the client throws the key's decode error");
+    check(same_live(live(), base), "the client's decode error releases the key and the callback");
+  }
+  scr_dyn_release(key_dyn);
+}
+
 int main(int argc, char **argv) {
-  if (argc < 2) {
-    fprintf(stderr, "usage: %s <crl.pem>\n", argv[0]);
+  if (argc < 5) {
+    fprintf(stderr, "usage: %s <crl.pem> <cert.pem> <key.pem> <encrypted-key.pem>\n", argv[0]);
     return 2;
   }
   /* main() in a program installs the units' dyn dispatch tables; the test
@@ -259,12 +318,20 @@ int main(int argc, char **argv) {
   /* Warm up the lazy runtime tables once per path so the baseline compares
    * only the option allocations under test. */
   {
+    static char warm_cert[8192];
+    ScrDyn *cert_dyn = fixture(argv[2], sizeof warm_cert, warm_cert);
     ScrDyn *warm = scr_dyn_new_obj();
-    scr_dyn_obj_set(warm, "cert", 4, str("x"));
+    scr_dyn_obj_set(warm, "cert", 4, scr_dyn_retain(cert_dyn));
+    ScrDyn *protocols = scr_dyn_new_arr();
+    scr_dyn_arr_push(protocols, str("h2"));
+    scr_dyn_arr_push(protocols, str(""));
+    scr_dyn_obj_set(warm, "ALPNProtocols", 13, protocols);
     ScrNetSocket *s = scr_tls_connect_dyn(443, NULL, warm, NULL);
     scr_dyn_release(warm);
     if (s != NULL) check(false, "warm-up call answers no socket");
-    if (!take_error("SC2020", "cert")) check(false, "warm-up call throws the pair refusal");
+    if (!take_error("ERR_INVALID_ARG_VALUE", "protocols[1]"))
+      check(false, "warm-up call throws the ALPN refusal");
+    scr_dyn_release(cert_dyn);
   }
   {
     ScrDyn *warm = scr_dyn_new_obj();
@@ -273,11 +340,12 @@ int main(int argc, char **argv) {
     if (s != NULL) check(false, "warm-up dial answers no socket");
     if (!take_error("ERR_SOCKET_BAD_PORT", "Port")) check(false, "warm-up dial throws its range refusal");
   }
-  unpaired_certificate_is_released();
-  invalid_port_is_released();
-  socket_wrap_failure_is_released(argv[1]);
+  empty_alpn_is_released(argv[2]);
+  invalid_port_is_released(argv[2], argv[3]);
+  socket_wrap_failure_is_released(argv[1], argv[2], argv[3]);
   secure_context_failure_is_released();
   create_server_failure_is_released();
+  encrypted_key_errors_are_caught(argv[4]);
   printf("%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

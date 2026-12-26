@@ -16,6 +16,8 @@
  */
 #include "scr_optional.h"
 #include "scr_runtime.h"
+/* The statx view of libuv's stat results, shared with scr_fsp_async.c. */
+#include "scr_stats_statx.h"
 #include "scr_system_errors.h"
 #include "scr_dir_private.h"
 #include "scr_stdin_mode_private.h"
@@ -8375,6 +8377,7 @@ void scr_process_stdin_destroy(void) {
  * scr_stats_private.h so scr_stats_bigint.c can read the same snapshot
  * without this unit carrying its code. */
 #include "scr_stats_private.h"
+#include "scr_fsp_raw.h"
 
 ScrStats *scr_stats_retain(ScrStats *s) {
   if (s->rc != SIZE_MAX) s->rc++;
@@ -8399,12 +8402,19 @@ void scr_stats_release_v(void *p) { scr_stats_release(p); }
 #define SCR_STATS_IFLNK 0xA000u
 #define SCR_STATS_IFSOCK 0xC000u
 
+/* The mode bits the value carries: a checked-dynamic value keeps the number
+ * Node stores, and its bit test goes through ToUint32 like Node's. */
+static uint32_t scr_stats_mode_bits(const ScrStats *s) {
+  if (s->numbers) return scr_to_uint32(s->nums[SCR_STATS_MODE]);
+  return (uint32_t)s->fields[SCR_STATS_MODE];
+}
+
 static bool scr_stats_type_is(const ScrStats *s, unsigned type) {
 #ifdef _WIN32
   /* Node answers false for the types Windows does not have. */
   if (type == SCR_STATS_IFIFO || type == SCR_STATS_IFBLK || type == SCR_STATS_IFSOCK) return false;
 #endif
-  return (s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT) == type;
+  return (scr_stats_mode_bits(s) & SCR_STATS_IFMT) == type;
 }
 
 bool scr_stats_is_file(ScrStats *s) { return s->is_file; }
@@ -8414,19 +8424,27 @@ bool scr_stats_is_block_device(ScrStats *s) { return scr_stats_type_is(s, SCR_ST
 bool scr_stats_is_character_device(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFCHR); }
 bool scr_stats_is_fifo(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFIFO); }
 bool scr_stats_is_socket(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFSOCK); }
-double scr_stats_dev(ScrStats *s) { return (double)s->fields[SCR_STATS_DEV]; }
-double scr_stats_mode(ScrStats *s) { return (double)s->fields[SCR_STATS_MODE]; }
-double scr_stats_nlink(ScrStats *s) { return (double)s->fields[SCR_STATS_NLINK]; }
-double scr_stats_uid(ScrStats *s) { return (double)s->fields[SCR_STATS_UID]; }
-double scr_stats_gid(ScrStats *s) { return (double)s->fields[SCR_STATS_GID]; }
-double scr_stats_rdev(ScrStats *s) { return (double)s->fields[SCR_STATS_RDEV]; }
-double scr_stats_blksize(ScrStats *s) { return (double)s->fields[SCR_STATS_BLKSIZE]; }
-double scr_stats_ino(ScrStats *s) { return (double)s->fields[SCR_STATS_INO]; }
-double scr_stats_size(ScrStats *s) { return (double)s->fields[SCR_STATS_SIZE]; }
-double scr_stats_blocks(ScrStats *s) { return (double)s->fields[SCR_STATS_BLOCKS]; }
+/* The integers as the value carried them: Node stores the numbers it was
+ * given, so a fractional or non-finite one reads back unchanged. */
+static double scr_stats_int(const ScrStats *s, size_t index) {
+  if (s->numbers) return s->nums[index];
+  return (double)s->fields[index];
+}
+
+double scr_stats_dev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_DEV); }
+double scr_stats_mode(ScrStats *s) { return scr_stats_int(s, SCR_STATS_MODE); }
+double scr_stats_nlink(ScrStats *s) { return scr_stats_int(s, SCR_STATS_NLINK); }
+double scr_stats_uid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_UID); }
+double scr_stats_gid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_GID); }
+double scr_stats_rdev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_RDEV); }
+double scr_stats_blksize(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLKSIZE); }
+double scr_stats_ino(ScrStats *s) { return scr_stats_int(s, SCR_STATS_INO); }
+double scr_stats_size(ScrStats *s) { return scr_stats_int(s, SCR_STATS_SIZE); }
+double scr_stats_blocks(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLOCKS); }
 
 /* Node's msFromTimeSpec: seconds * 1000 + nanoseconds / 1e6. */
 static double scr_stats_ms(const ScrStats *s, int which) {
+  if (s->numbers) return s->nums[SCR_STATS_FIELDS + which];
   return (double)s->sec[which] * 1000.0 + (double)s->nsec[which] / 1e6;
 }
 
@@ -8455,6 +8473,20 @@ static ScrStats *scr_stats_new(void) {
     scr_trap("scriptc: out of memory\n");
   }
   s->rc = 1;
+  return s;
+}
+
+/* Loop-thread materialization of a worker's plain-C snapshot. */
+ScrStats *scr_stats_from_raw(const ScrRawStats *raw) {
+  ScrStats *s = scr_stats_new();
+  s->is_file = raw->is_file;
+  s->is_dir = raw->is_dir;
+  s->is_symlink = raw->is_symlink;
+  for (int i = 0; i < SCR_STATS_FIELDS; i++) s->fields[i] = raw->fields[i];
+  for (int i = 0; i < 4; i++) {
+    s->sec[i] = raw->sec[i];
+    s->nsec[i] = raw->nsec[i];
+  }
   return s;
 }
 
@@ -8834,41 +8866,6 @@ static ScrStats *scr_stats_of(const struct stat *st) {
 }
 
 #if defined(__linux__) && defined(SYS_statx)
-/* The kernel's struct statx (include/uapi/linux/stat.h). libuv reads stat
- * results through statx, which also reports the creation time. */
-typedef struct {
-  int64_t tv_sec;
-  uint32_t tv_nsec;
-  int32_t reserved;
-} ScrStatxTime;
-
-typedef struct {
-  uint32_t mask;
-  uint32_t blksize;
-  uint64_t attributes;
-  uint32_t nlink;
-  uint32_t uid;
-  uint32_t gid;
-  uint16_t mode;
-  uint16_t spare0;
-  uint64_t ino;
-  uint64_t size;
-  uint64_t blocks;
-  uint64_t attributes_mask;
-  ScrStatxTime atime, btime, ctime, mtime;
-  uint32_t rdev_major, rdev_minor;
-  uint32_t dev_major, dev_minor;
-  uint64_t spare[14];
-} ScrStatx;
-
-_Static_assert(sizeof(ScrStatx) == 256, "struct statx is 256 bytes");
-
-/* glibc's and musl's makedev encoding, which libuv applies to statx. */
-static uint64_t scr_stats_makedev(uint64_t major, uint64_t minor) {
-  return ((major & 0xfffff000u) << 32) | ((major & 0xfffu) << 8) |
-         ((minor & 0xffffff00u) << 12) | (minor & 0xffu);
-}
-
 static SCR_TL bool scr_stats_no_statx = false;
 
 static ScrStats *scr_stats_of_statx(const ScrStatx *sx) {
@@ -9644,72 +9641,109 @@ ScrDyn *scr_dirent_dyn(ScrStr *name, ScrStr *parent, double kind) {
 
 /* ── checked-dynamic Stats values back to the snapshot ─────────────── */
 
-/* One integer member of a dynamic Stats object: a number member (Stats) and
- * a bigint member (BigIntStats) name the same snapshot field. */
-static bool scr_stats_dyn_field(const ScrDyn *object, const char *name, uint64_t *out) {
-  ScrDyn *value = scr_dyn_obj_get(object, name, strlen(name));
+/* Whether `object`'s prototype chain holds the Stats prototype the stat calls'
+ * ladder answers (and, for a typed slot, the BigIntStats one beside it) —
+ * Node's brand, Proxy [[GetPrototypeOf]] traps included. */
+static bool scr_stats_branded(const ScrDyn *object, bool bigint_too) {
+  switch (object->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_PROXY:
+    break;
+  default:
+    return false;
+  }
+  ScrDyn *current = scr_dyn_get_prototype((ScrDyn *)object);
+  bool branded = false;
+  while (current != NULL && current->kind != SCR_DYN_NULL) {
+    if (current == scr_stats_protos[0] || (bigint_too && current == scr_stats_protos[1])) {
+      branded = true;
+      break;
+    }
+    ScrDyn *next = scr_dyn_get_prototype(current);
+    scr_dyn_release(current);
+    current = next;
+  }
+  scr_dyn_release(current);
+  return branded;
+}
+
+/* One integer member of a dynamic Stats object: a number member (Stats) is
+ * kept as the double Node stores, a bigint member (BigIntStats) as the exact
+ * integer its BigInt64Array holds. */
+static bool scr_stats_dyn_field(const ScrDyn *object, const char *name, ScrStats *s, size_t index) {
+  ScrDyn *value = scr_dyn_obj_read(object, name, strlen(name));
   if (!value) return false;
+  bool ok = true;
   if (value->kind == SCR_DYN_NUM) {
-    *out = (uint64_t)value->v.num;
-    return true;
+    s->numbers = true;
+    s->nums[index] = value->v.num;
+    if (value->v.num >= 0 && value->v.num < 18446744073709551616.0)
+      s->fields[index] = (uint64_t)value->v.num;
+  } else if (value->kind == SCR_DYN_BIGINT) {
+    s->fields[index] = (uint64_t)scr_bigint_to_i64(value->v.bigint);
+    s->nums[index] = (double)s->fields[index];
+  } else {
+    ok = false;
   }
-  if (value->kind == SCR_DYN_BIGINT) {
-    *out = (uint64_t)scr_bigint_to_i64(value->v.bigint);
-    return true;
-  }
-  return false;
+  scr_dyn_release(value);
+  return ok;
 }
 
 /* One timestamp: a BigIntStats object carries the exact nanoseconds, a
- * number Stats object the millisecond value Node computes from them
- * (msFromTimeSpec: sec * 1000 + nsec / 1e6), which this inverts. */
-static bool scr_stats_dyn_time(const ScrDyn *object, int which, int64_t *sec, int64_t *nsec) {
+ * number Stats object the millisecond member Node computes from them
+ * (msFromTimeSpec: sec * 1000 + nsec / 1e6), kept as the double it is. */
+static bool scr_stats_dyn_time(const ScrDyn *object, int which, ScrStats *s) {
   char name[16];
   int len = snprintf(name, sizeof name, "%sNs", scr_stats_date_names[which]);
-  ScrDyn *value = scr_dyn_obj_get(object, name, (size_t)len);
+  ScrDyn *value = scr_dyn_obj_read(object, name, (size_t)len);
   if (value && value->kind == SCR_DYN_BIGINT) {
     /* nsFromTimeSpecBigInt: the BigInt quotient and remainder. */
     int64_t ns = scr_bigint_to_i64(value->v.bigint);
     int64_t q = ns / INT64_C(1000000000);
-    *sec = q;
-    *nsec = ns - q * INT64_C(1000000000);
+    s->sec[which] = q;
+    s->nsec[which] = ns - q * INT64_C(1000000000);
+    scr_dyn_release(value);
     return true;
   }
+  scr_dyn_release(value);
   len = snprintf(name, sizeof name, "%sMs", scr_stats_date_names[which]);
-  value = scr_dyn_obj_get(object, name, (size_t)len);
+  value = scr_dyn_obj_read(object, name, (size_t)len);
+  bool ok = true;
   if (value && value->kind == SCR_DYN_NUM) {
-    double ms = value->v.num;
-    double whole = floor(ms / 1000.0);
-    *sec = (int64_t)whole;
-    *nsec = (int64_t)llround((ms - whole * 1000.0) * 1e6);
-    return true;
+    s->numbers = true;
+    s->nums[SCR_STATS_FIELDS + which] = value->v.num;
+  } else if (value && value->kind == SCR_DYN_BIGINT) {
+    int64_t ms = scr_bigint_to_i64(value->v.bigint);
+    s->sec[which] = ms / 1000;
+    s->nsec[which] = (ms % 1000) * INT64_C(1000000);
+  } else {
+    ok = false;
   }
-  return false;
+  scr_dyn_release(value);
+  return ok;
 }
 
 /* A typed Stats slot taking a value the compiler held as a checked-dynamic
  * value: the stat calls' run-time options ladder answers Node's Stats or
  * BigIntStats object (the member table its `bigint` option chose), and this
- * copies the object's fields into the snapshot handle the typed members
- * read. The object's prototype is the brand: anything else is a value the
- * slot's type cannot hold, the same TypeError the other checked
- * conversions throw. */
+ * copies the object's members into the snapshot handle the typed members
+ * read. Anything outside the brand is a value the slot's type cannot hold,
+ * the same TypeError the other checked conversions throw. */
 ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   static const char *const names[SCR_STATS_FIELDS] = {
     "dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks",
   };
-  bool branded =
-    object->kind == SCR_DYN_OBJ &&
-    (object->prototype == scr_stats_protos[0] || object->prototype == scr_stats_protos[1]);
-  if (branded) {
+  if (scr_stats_branded(object, true)) {
     ScrStats *s = scr_stats_new();
     for (size_t i = 0; i < SCR_STATS_FIELDS; i++) {
-      if (!scr_stats_dyn_field(object, names[i], &s->fields[i])) goto fail;
+      if (!scr_stats_dyn_field(object, names[i], s, i)) goto fail;
     }
     for (int i = 0; i < 4; i++) {
-      if (!scr_stats_dyn_time(object, i, &s->sec[i], &s->nsec[i])) goto fail;
+      if (!scr_stats_dyn_time(object, i, s)) goto fail;
     }
-    unsigned type = (unsigned)(s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT);
+    unsigned type = (unsigned)(scr_stats_mode_bits(s) & SCR_STATS_IFMT);
     s->is_file = type == SCR_STATS_IFREG;
     s->is_dir = type == SCR_STATS_IFDIR;
     s->is_symlink = type == SCR_STATS_IFLNK;
@@ -9717,9 +9751,14 @@ ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   fail:
     scr_stats_release(s);
   }
+  if (scr_exc_pending()) return NULL;
   scr_dyn_check_fail(NULL, "Stats", object);
   return NULL;
 }
+
+/* `x instanceof fs.Stats` over a value only the runtime knows: true for the
+ * stat calls' answer, a descendant of it, and a Proxy over either. */
+bool scr_stats_is_dyn(const ScrDyn *value) { return scr_stats_branded(value, false); }
 
 /* The same extraction for a `Stats | undefined` slot: the ladder answers the
  * dynamic undefined for a missing entry whose stat was suppressed. */
@@ -19284,3 +19323,32 @@ ScrDyn *scr_crypto_get_random_values_dyn(ScrDyn *value) {
 const ScrEventTargetOps *scr_optional_event_target = NULL;
 const ScrDcOps *scr_optional_dc = NULL;
 const ScrInspectOps *scr_optional_inspect = NULL;
+ScrDgramToDynFn scr_optional_dgram_to_dyn = NULL;
+
+double scr_dc_channel_handle(ScrDcHandleCache *channel, const char *name) {
+  if (!channel->resolved) {
+    channel->resolved = true;
+    channel->handle = NAN;
+    if (scr_optional_dc != NULL) {
+      ScrStr *text = scr_str_new(name, strlen(name));
+      ScrDyn *key = scr_dyn_new_str(text);
+      scr_str_release(text);
+      double handle = scr_optional_dc->channel(key);
+      scr_dyn_release(key);
+      if (handle == handle) channel->handle = handle;
+    }
+  }
+  return channel->handle;
+}
+
+bool scr_dc_channel_active(ScrDcHandleCache *channel, const char *name) {
+  double handle = scr_dc_channel_handle(channel, name);
+  return handle == handle && scr_optional_dc != NULL &&
+         scr_optional_dc->chan_has_subscribers(handle);
+}
+
+void scr_dc_channel_publish(ScrDcHandleCache *channel, const char *name, ScrDyn *message) {
+  double handle = scr_dc_channel_handle(channel, name);
+  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}

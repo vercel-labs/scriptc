@@ -23,6 +23,10 @@ import {
   isGlobalObjectRead,
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
+import {
+  lowerEventEmitterAsyncResourceProperty,
+  lowerEventEmitterReferencingResourceProperty,
+} from "../builtins/async-context.js";
 import { fenceConsoleMemberValue } from "../coercions/console-records.js";
 import { globalFunctionValue } from "../global-function-values.js";
 import {
@@ -667,6 +671,10 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  const asyncResource = lowerEventEmitterAsyncResourceProperty(lowerer, expr);
+  if (asyncResource !== null) return asyncResource;
+  const carriedEmitter = lowerEventEmitterReferencingResourceProperty(lowerer, expr);
+  if (carriedEmitter !== null) return carriedEmitter;
   // A member read through a binding a cast-erased dynamic value initialized
   // reads the typed record when the fit probe built it, and the dynamic
   // value's own member otherwise (dyn-cast-bindings.ts).

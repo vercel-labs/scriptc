@@ -689,14 +689,109 @@ ScrPromise *scr_file_handle_stat_opts_promise(ScrFileHandle *h,
   return scr_file_handle_stat_promise(h);
 }
 
+/* Boxes a rejected promise carrying the exception the call left pending. */
+static ScrDyn *scr_file_handle_dyn_reject_pending(void) {
+  ScrPromise *rejected = scr_promise_rejected_pending();
+  ScrDyn *out = scr_dyn_new_promise(rejected);
+  scr_promise_release(rejected);
+  return out;
+}
+
+/* Boxes a promise-returning member's answer for an 'unknown' receiver. A
+ * pending synchronous exception becomes the promise's rejection, as a
+ * statically typed call's promise wrapper settles it. */
+static ScrDyn *scr_file_handle_dyn_settle(ScrPromise *p) {
+  if (scr_exc_pending()) {
+    if (p != NULL) scr_promise_release(p);
+    return scr_file_handle_dyn_reject_pending();
+  }
+  if (p == NULL) return NULL;
+  ScrDyn *out = scr_dyn_new_promise(p);
+  scr_promise_release(p);
+  return out;
+}
+
+/* getOptions' assertEncoding over one encoding value: a falsy value keeps
+ * Node's utf8 default, a name selects the codec, and anything else is Node's
+ * ERR_INVALID_ARG_VALUE. +1, or NULL with the exception pending. */
+static ScrStr *scr_file_handle_dyn_encoding_value(const ScrDyn *value) {
+  if (!scr_dyn_truthy(value)) return scr_str_new("utf8", 4);
+  if (value->kind != SCR_DYN_STR || !scr_bytes_is_encoding(value->v.str)) {
+    scr_dyn_arg_value_fail("encoding", "is invalid encoding", value);
+    return NULL;
+  }
+  return scr_str_retain(value->v.str);
+}
+
+/* FileHandle.writeFile(data[, options])'s encoding through an untyped
+ * options argument: Node reads a string options as the encoding itself, an
+ * object's `encoding` member otherwise (including Proxy traps and accessors),
+ * and utf8 when the option is absent or falsy. +1, or NULL with the exception
+ * pending. */
+static ScrStr *scr_file_handle_dyn_write_encoding(const ScrDyn *options) {
+  if (options == NULL || options->kind == SCR_DYN_UNDEF ||
+      options->kind == SCR_DYN_NULL)
+    return scr_str_new("utf8", 4);
+  if (options->kind == SCR_DYN_STR)
+    return scr_file_handle_dyn_encoding_value(options);
+  if (scr_dyn_is_object(options)) {
+    ScrDyn *value = scr_dyn_option_read(options, "encoding", 8);
+    if (value == NULL) return NULL;
+    ScrStr *encoding = scr_file_handle_dyn_encoding_value(value);
+    scr_dyn_release(value);
+    return encoding;
+  }
+  scr_dyn_arg_type_fail("options", "one of type string or object", options);
+  return NULL;
+}
+
+/* getOptions' validateAbortSignal(options.signal) and checkAborted: an
+ * aborted signal rejects the write before the descriptor is touched, with
+ * Node's AbortError carrying the signal's reason as its cause. */
+static bool scr_file_handle_dyn_write_signal_ok(const ScrDyn *options) {
+  if (options == NULL || options->kind == SCR_DYN_NULL || !scr_dyn_is_object(options))
+    return true;
+  ScrDyn *signal = scr_dyn_option_read(options, "signal", 6);
+  if (signal == NULL) return false;
+  if (signal->kind == SCR_DYN_UNDEF) {
+    scr_dyn_release(signal);
+    return true;
+  }
+  if (signal->kind != SCR_DYN_HANDLE ||
+      signal->v.handle.tag != SCR_DYNH_ABORT_SIGNAL) {
+    scr_dyn_arg_type_fail("options.signal", "an instance of AbortSignal", signal);
+    scr_dyn_release(signal);
+    return false;
+  }
+  ScrStr *aborted_key = scr_str_new("aborted", 7);
+  ScrDyn *aborted = scr_dyn_handle_key_get(signal, aborted_key);
+  scr_str_release(aborted_key);
+  bool cancelled = aborted != NULL && scr_dyn_truthy(aborted);
+  scr_dyn_release(aborted);
+  if (!cancelled) {
+    scr_dyn_release(signal);
+    return true;
+  }
+  ScrStr *reason_key = scr_str_new("reason", 6);
+  ScrDyn *reason = scr_dyn_handle_key_get(signal, reason_key);
+  scr_str_release(reason_key);
+  ScrError *error = scr_error_abort(reason);
+  scr_dyn_release(reason);
+  scr_dyn_release(signal);
+  scr_throw_obj(error, scr_error_retain_v, scr_error_release_v,
+                scr_error_trace_arg());
+  return false;
+}
+
 /* The checked boundary retains the shared descriptor slot. Statically
- * typed uses unwrap it before invoking the existing FileHandle surface. */
+ * typed uses unwrap it before invoking the existing FileHandle surface. The
+ * promise-returning members that need no buffer plumbing answer here, with
+ * the same order and error shapes their statically typed entry points use;
+ * the rest keep the "narrow the value" refusal. */
 static ScrDyn *scr_file_handle_dyn_invoke(
     void *h, ScrDyn *self, const char *method,
     ScrDyn *const *args, size_t argc, const char *what) {
   (void)self;
-  (void)args;
-  (void)argc;
   (void)what;
   if (strcmp(method, "close") == 0) {
     ScrPromise *closing = scr_file_handle_close_refs(h, NULL);
@@ -709,6 +804,37 @@ static ScrDyn *scr_file_handle_dyn_invoke(
     scr_promise_release(p);
     return out;
   }
+  if (strcmp(method, "writeFile") == 0) {
+    const ScrDyn *data =
+        argc > 0 && args[0] != NULL ? args[0] : scr_dyn_undefined();
+    const ScrDyn *options = argc > 1 ? args[1] : NULL;
+    /* Node validates the handle, then the options and their encoding, then
+     * the data, and only then the signal; every failure rejects the promise
+     * instead of throwing from the call. */
+    if (!scr_file_handle_require_open(h))
+      return scr_file_handle_dyn_reject_pending();
+    ScrStr *encoding = scr_file_handle_dyn_write_encoding(options);
+    if (scr_exc_pending()) return scr_file_handle_dyn_reject_pending();
+    if (data->kind != SCR_DYN_STR && data->kind != SCR_DYN_BYTES) {
+      scr_dyn_arg_type_fail(
+          "data",
+          "of type string or an instance of Buffer, TypedArray, or DataView",
+          data);
+      scr_str_release(encoding);
+      return scr_file_handle_dyn_reject_pending();
+    }
+    if (!scr_file_handle_dyn_write_signal_ok(options)) {
+      scr_str_release(encoding);
+      return scr_file_handle_dyn_reject_pending();
+    }
+    ScrPromise *p = scr_file_handle_write_file_data_promise(h, data, encoding);
+    scr_str_release(encoding);
+    return scr_file_handle_dyn_settle(p);
+  }
+  if (strcmp(method, "sync") == 0)
+    return scr_file_handle_dyn_settle(scr_file_handle_sync_promise(h));
+  if (strcmp(method, "datasync") == 0)
+    return scr_file_handle_dyn_settle(scr_file_handle_datasync_promise(h));
   static const char msg[] =
       "FileHandle method calls through an 'unknown' value are not supported yet — narrow the value to FileHandle first";
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");

@@ -147,6 +147,7 @@ const PROTOCOL_MEMBERS: ReadonlySet<string> = new Set([
   "then",
   "toJSON",
   "@@iterator",
+  "@@asyncIterator",
   "@@toPrimitive",
 ]);
 
@@ -525,9 +526,11 @@ function writeTargetOf(lowerer: Lowerer, expr: ts.Expression): WriteTarget | nul
   if (e.questionDotToken !== undefined) return null;
   const member = staticMemberKey(lowerer, e);
   table();
-  // Every protocol member is some built-in's member, so one name test
-  // serves both kinds of write.
-  if (member === null || !memberNames!.has(member) || !mayNameBuiltin(lowerer, e.expression))
+  if (
+    member === null ||
+    !(memberNames!.has(member) || PROTOCOL_MEMBERS.has(member)) ||
+    !mayNameBuiltin(lowerer, e.expression)
+  )
     return null;
   const owner = builtinObjectOf(lowerer, e.expression);
   return owner === null ? null : writeTargetIn(owner, member);

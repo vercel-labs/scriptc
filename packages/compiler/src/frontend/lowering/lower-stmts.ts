@@ -1594,7 +1594,21 @@ export function predeclareForwardCapture(lowerer: Lowerer, symbol: ts.Symbol): b
     // So does a binding of a class's prototype view, and one of an object
     // made from that view.
     if (varDecl !== decl) {
-      // A destructuring target has no view binding of its own.
+      // A destructuring target has no view binding of its own, but it holds
+      // what its pattern read produces: an unannotated JavaScript binding of
+      // a primitive slot keeps the checked-dynamic value
+      // (patternTargetKeepsDynamic), so the box a closure captured above the
+      // declaration must be that value too. A required-boolean box would
+      // convert the undefined a member one branch left unset (#5642).
+      if (
+        ts.isObjectBindingPattern(decl.parent) &&
+        unannotatedJsBinding(nameNode) &&
+        jsInferredSlotKeepsDynamic(lowerer, type)
+      ) {
+        type = DYN;
+        lowerer.jsWidenedBindings.add(symbol);
+        lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+      }
     } else if (isPrototypeViewBinding(lowerer, decl) || isPrototypeMadeBinding(lowerer, decl))
       type = DYN;
     if (!TDZ_KINDS.has(type.kind) || isUnitType(type)) return false;
@@ -1848,6 +1862,27 @@ function jsInferredSlotKeepsDynamic(lowerer: Lowerer, type: IrType): boolean {
         arm.kind === "bigint" ||
         arm.kind === "symbol",
     )
+  );
+}
+
+/** Whether a pattern target keeps the checked-dynamic value it is bound to
+ * instead of converting it to the checker's inferred type. An unannotated
+ * JavaScript binding of a primitive or unit slot qualifies for the same
+ * reason a plain declaration does (jsInferredSlotKeepsDynamic): the checker
+ * sums up the writes a program makes, so a member assigned inside one branch
+ * (`if (flag) a.isInt = true`) still types as a required field, while the
+ * pattern read of an object that took the other branch answers `undefined` —
+ * a checked conversion there throws on the value JS reads as falsy (zod's
+ * `aggregateChecks` destructuring, #5642). A slot holding an object keeps the
+ * checked-dynamic value for identity (jsBindingKeepsCheckedObject). */
+function patternTargetKeepsDynamic(
+  lowerer: Lowerer,
+  nameNode: ts.Identifier,
+  type: IrType,
+): boolean {
+  return (
+    jsBindingKeepsCheckedObject(lowerer, nameNode, type) ||
+    (unannotatedJsBinding(nameNode) && jsInferredSlotKeepsDynamic(lowerer, type))
   );
 }
 
@@ -8013,11 +8048,22 @@ export function bindPatternTarget(
     const symbol = lowerer.checker.getSymbolAtLocation(name);
     const g = symbol ? lowerer.globalsBySymbol.get(symbol) : undefined;
     if (g) {
-      if (
-        value.type.kind === "dyn" &&
-        (keepDyn || jsBindingKeepsCheckedObject(lowerer, name, g.type))
-      )
+      // A checked-dynamic value the target keeps: `keepDyn` (canary's Proxy
+      // identity member) or a slot the checker cannot represent without
+      // converting the value the binding reads (patternTargetKeepsDynamic).
+      const keptByInference =
+        value.type.kind === "dyn" && patternTargetKeepsDynamic(lowerer, name, g.type);
+      if (value.type.kind === "dyn" && (keepDyn || keptByInference)) {
         g.type = DYN;
+        // Reads answer the stored value instead of narrowing it to the
+        // checker's inferred type, exactly as the hoisted `var` slot of the
+        // same shape does (hoistVarBinding). `keepDyn` alone keeps canary's
+        // narrowing for a member whose checker type does describe it.
+        if (symbol && keptByInference) {
+          lowerer.jsWidenedBindings.add(symbol);
+          lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+        }
+      }
       out.push({
         kind: "assign",
         localId: g.id,
@@ -8048,14 +8094,29 @@ export function bindPatternTarget(
     // A name destructured from a container of an evolving array
     // (evolvingArrayHold) may hold the array, which the checker types by
     // the elements written before it.
+    const patternMapped = lowerer.mapTypeOf(lowerer.typeOf(name));
+    // An unannotated JavaScript primitive slot keeps the checked-dynamic
+    // value: its checker type only sums up the writes the program makes, so
+    // a member one branch left unset reads back undefined, which that type
+    // does not admit (#5642).
+    const jsInferredSlotStays =
+      value.type.kind === "dyn" &&
+      patternMapped !== null &&
+      unannotatedJsBinding(name) &&
+      jsInferredSlotKeepsDynamic(lowerer, patternMapped);
     const dynStays =
       value.type.kind === "dyn" &&
       (keepDyn ||
-        (() => {
-          const mapped = lowerer.mapTypeOf(lowerer.typeOf(name));
-          return mapped === null || jsBindingKeepsCheckedObject(lowerer, name, mapped);
-        })() ||
+        patternMapped === null ||
+        patternTargetKeepsDynamic(lowerer, name, patternMapped) ||
         readsHeldEvolvingArray(lowerer, name));
+    if (jsInferredSlotStays && symbol) {
+      // The binding's reads answer the stored value instead of narrowing it
+      // to the checker's inferred type, exactly as hoistVarBinding's same
+      // rule does (a conditional on the binding would otherwise convert).
+      lowerer.jsWidenedBindings.add(symbol);
+      lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+    }
     // A pattern binding the checker types `never` has no value of its own
     // to represent: `never` is the uninhabited placeholder the checker
     // leaves where it cannot say what the read holds (a JavaScript pattern

@@ -5,6 +5,7 @@ import { isJsSourceFile, locOf } from "../../program.js";
 import { builtinModuleFnOf, stdlibGlobalNameOf } from "../surfaces.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
 import { lowerInGlobalObject } from "../expressions/relational.js";
+import { boxedHandleDeleteReceiver } from "../handle-properties.js";
 import { noteUntypedIntegrity } from "../frozen-records.js";
 import {
   BOOL,
@@ -163,17 +164,9 @@ function reflectMemberFunction(
   };
 }
 
-/** The runtime TypeErrors that mean the operation was REJECTED, where
- * Reflect answers false but Object throws. Every other failure (an invalid
- * descriptor, an unsupported target, a user getter's own error) keeps its
- * throw. */
-const DEFINE_REJECTIONS: readonly string[] = [
-  "Cannot redefine property: ",
-  "Cannot define property ",
-  // A typed array's element rejects an invalid index (out of range,
-  // fractional, negative) with this TypeError; Reflect answers false.
-  "Invalid typed array index",
-];
+/** The runtime TypeErrors that mean setPrototypeOf was REJECTED, where
+ * Reflect answers false but Object throws. Every other failure (a primitive
+ * target, a user trap's own error) keeps its throw. */
 const SET_PROTOTYPE_REJECTIONS: readonly string[] = [
   "Cyclic __proto__ value",
   "Cannot set prototype of a non-extensible object",
@@ -633,33 +626,27 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
     case "defineProperty":
       // Reflect.defineProperty is Object.defineProperty that answers false
       // where the Object operation throws for a REJECTED definition (a
-      // non-extensible target, or a non-configurable property's incompatible
-      // descriptor) and still throws for an invalid descriptor or an
-      // unsupported target, Node's split too.
+      // non-extensible target, a non-configurable property's incompatible
+      // descriptor, a falsish Proxy trap) and still throws for an invalid
+      // descriptor or an unsupported target, Node's split too. The runtime
+      // records which TypeErrors its throwing form raises for a rejection,
+      // so a user error with similar text propagates unchanged.
       return reflectMemberFunction(lowerer, member, BOOL, 3, loc, (args, locals): IrStmt[] => {
         const target = memberLocal(locals, "t.0", "target");
         return [
           { kind: "varDecl", localId: "t.0", init: actualArgument(args, 0, loc), loc },
           guard(target),
-          answerFalseOnRejection(
-            locals,
+          {
+            kind: "return",
+            value: {
+              kind: "libCall",
+              fn: "dyn.reflectDefineProperty",
+              args: [target, actualArgument(args, 1, loc), actualArgument(args, 2, loc)],
+              type: BOOL,
+              loc,
+            },
             loc,
-            [
-              {
-                kind: "exprStmt",
-                expr: {
-                  kind: "libCall",
-                  fn: "dyn.defineProperty",
-                  args: [target, actualArgument(args, 1, loc), actualArgument(args, 2, loc)],
-                  type: DYN,
-                  loc,
-                },
-                loc,
-              },
-              { kind: "return", value: { kind: "boolLit", value: true, type: BOOL, loc }, loc },
-            ],
-            DEFINE_REJECTIONS,
-          ),
+          },
         ];
       });
     case "setPrototypeOf":
@@ -698,16 +685,6 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
           type: BOOL,
           loc,
         };
-        const unchanged: IrExpr = {
-          kind: "libCall",
-          fn: "dyn.sameValue",
-          args: [
-            prototype,
-            { kind: "libCall", fn: "dyn.getPrototype", args: [target], type: DYN, loc },
-          ],
-          type: BOOL,
-          loc,
-        };
         return [
           { kind: "varDecl", localId: "t.0", init: actualArgument(args, 0, loc), loc },
           guard(target),
@@ -731,13 +708,50 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
             else_: null,
             loc,
           },
+          // An unchanged prototype answers true without touching the
+          // target (a non-extensible object, even Object.prototype itself).
+          // A Proxy target skips this shortcut: its setPrototypeOf trap
+          // runs even when the prototype is unchanged.
           {
             kind: "if",
-            cond: unchanged,
-            then: [
-              { kind: "return", value: { kind: "boolLit", value: true, type: BOOL, loc }, loc },
+            cond: {
+              kind: "libCall",
+              fn: "util.typeIs",
+              args: [target, str("isProxy", loc)],
+              type: BOOL,
+              loc,
+            },
+            then: [],
+            else_: [
+              {
+                kind: "if",
+                cond: {
+                  kind: "libCall",
+                  fn: "dyn.sameValue",
+                  args: [
+                    prototype,
+                    {
+                      kind: "libCall",
+                      fn: "dyn.getPrototype",
+                      args: [target],
+                      type: DYN,
+                      loc,
+                    },
+                  ],
+                  type: BOOL,
+                  loc,
+                },
+                then: [
+                  {
+                    kind: "return",
+                    value: { kind: "boolLit", value: true, type: BOOL, loc },
+                    loc,
+                  },
+                ],
+                else_: null,
+                loc,
+              },
             ],
-            else_: null,
             loc,
           },
           answerFalseOnRejection(
@@ -895,6 +909,64 @@ function prototypeOfCallIn(
   return stdlibGlobalNameOf(lowerer, read.expression) === "Object" ? node : null;
 }
 
+/** Whether the checker types `node` as the standard library's Date
+ * interface itself — not a subclass, a union, or a program's own class of
+ * that name — so the value is a native Date in whatever compiled form. */
+function stdlibDateValue(lowerer: Lowerer, node: ts.Expression): boolean {
+  const symbol = lowerer.typeOf(node).getSymbol();
+  return (
+    symbol !== undefined &&
+    ts.symbolName(symbol) === "Date" &&
+    symbol.declarations.some(
+      (d) => ts.isInterfaceDeclaration(d) && lowerer.isStdlibFile(d.getSourceFile()),
+    )
+  );
+}
+
+/** Reflect.getPrototypeOf's refusal of a target that is not an object, which
+ * Object.getPrototypeOf does not make: it boxes the primitive instead. */
+function primitiveTargetRefusal(target: IrExpr, loc: SrcLoc): IrStmt {
+  return {
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "dyn.reflectGetPrototypeTarget",
+      args: [target],
+      type: VOID,
+      loc,
+    },
+    loc,
+  };
+}
+
+/** `answer` over the checked-dynamic target, binding it once when the refusal
+ * or a statement before the answer needs it, so Reflect refuses a primitive
+ * target whichever edge answers. */
+function checkedPrototypeAnswer(
+  lowerer: Lowerer,
+  value: IrExpr,
+  loc: SrcLoc,
+  rejectPrimitiveTarget: boolean,
+  answer: (target: IrExpr) => IrExpr,
+  options: { localName?: string; before?: IrStmt[] } = {},
+): IrExpr {
+  const before = options.before ?? [];
+  if (!rejectPrimitiveTarget && before.length === 0) return answer(value);
+  const local = lowerer.declareHiddenLocal(options.localName ?? "%reflectProtoTarget", DYN);
+  const target = varRef(local.id, DYN, loc);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: local.id, init: value, loc },
+      ...(rejectPrimitiveTarget ? [primitiveTargetRefusal(target, loc)] : []),
+      ...before,
+    ],
+    result: answer(target),
+    type: DYN,
+    loc,
+  };
+}
+
 export function lowerPrototypeReflectionCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -903,6 +975,31 @@ export function lowerPrototypeReflectionCall(
   rejectPrimitiveTarget = false,
 ): IrExpr | null {
   let object = lowerer.lowerExpr(call.arguments.nodes[0]!);
+  if (member === "getPrototypeOf" && stdlibDateValue(lowerer, call.arguments.nodes[0]!)) {
+    return checkedPrototypeAnswer(
+      lowerer,
+      lowerer.coerceToExpected(object, DYN),
+      loc,
+      rejectPrimitiveTarget,
+      (target) => ({ kind: "libCall", fn: "dyn.getPrototype", args: [target], type: DYN, loc }),
+      {
+        localName: "%prototypeTarget",
+        before: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "dyn.stdlibPrototype",
+              args: [str("Date", loc)],
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ],
+      },
+    );
+  }
   // A generator object's prototype has no value here; the runtime refuses the
   // edge by name, as it did before the checked-dynamic generator capsule
   // existed (which would otherwise answer a null prototype or a wrapper).
@@ -970,7 +1067,13 @@ export function lowerPrototypeReflectionCall(
   ) {
     const boxed = lowerer.coerceInto(call.arguments.nodes[0]!, object, DYN);
     if (boxed.type.kind === "dyn")
-      return { kind: "libCall", fn: "dyn.collectionGetPrototype", args: [boxed], type: DYN, loc };
+      return checkedPrototypeAnswer(lowerer, boxed, loc, rejectPrimitiveTarget, (target) => ({
+        kind: "libCall",
+        fn: "dyn.collectionGetPrototype",
+        args: [target],
+        type: DYN,
+        loc,
+      }));
   }
   if (
     object.type.kind !== "dyn" &&
@@ -1018,40 +1121,14 @@ export function lowerPrototypeReflectionCall(
       [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(
         parent.operatorToken.kind,
       );
-    const answer: IrExpr = {
+    return checkedPrototypeAnswer(lowerer, object, loc, rejectPrimitiveTarget, (target) => ({
       kind: "libCall",
       fn: "dyn.getPrototype",
-      args: [object],
+      args: [target],
       type: DYN,
       loc,
       ...(identityOnly ? { prototypeIdentityOnly: true as const } : {}),
-    };
-    if (!rejectPrimitiveTarget) return answer;
-    // Reflect.getPrototypeOf rejects every primitive target with its own
-    // TypeError, where Object.getPrototypeOf boxes it: the target is bound
-    // once and checked before the prototype edge is read.
-    const targetLocal = lowerer.declareHiddenLocal("%reflectProtoTarget", DYN);
-    const targetRef = varRef(targetLocal.id, DYN, loc);
-    return {
-      kind: "seqExpr",
-      stmts: [
-        { kind: "varDecl", localId: targetLocal.id, init: object, loc },
-        {
-          kind: "exprStmt",
-          expr: {
-            kind: "libCall",
-            fn: "dyn.reflectGetPrototypeTarget",
-            args: [targetRef],
-            type: VOID,
-            loc,
-          },
-          loc,
-        },
-      ],
-      result: { ...answer, args: [targetRef] },
-      type: DYN,
-      loc,
-    };
+    }));
   }
   const prototype = lowerer.lowerExprExpecting(call.arguments.nodes[1]!, DYN);
   if (prototype.type.kind !== "dyn") return null;
@@ -1302,6 +1379,10 @@ export function lowerReflectCall(
       (info !== undefined && hasRuntimeStatics(info) && lowerer.dynConvertible(target.type))
     )
       target = lowerer.coerceToExpected(target, DYN);
+    if (target.type.kind !== "dyn") {
+      const boxed = boxedHandleDeleteReceiver(lowerer, target);
+      if (boxed) target = boxed;
+    }
     if (target.type.kind !== "dyn") return null;
     return {
       kind: "libCall",

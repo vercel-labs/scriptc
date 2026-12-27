@@ -1,6 +1,7 @@
 `Promise.all([work(1), work(2)])` infers a tuple.
-Some tuple operations, such as `.at()` and `.concat()`, are unsupported.
-If you need array operations on the result, declare the input as an array:
+`.at()` and `.concat()` compile on that tuple, as `.join()`, `.slice()` and the other methods that read it do.
+Its writing methods, its iterators, its copy methods, and `.findLast()` and `.findLastIndex()` are unsupported.
+If you need one of those on the result, declare the input as an array:
 
 ```ts
 const jobs: Promise<number>[] = [work(1), work(2), work(3)];

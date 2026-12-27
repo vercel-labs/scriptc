@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cast-fresh-record-lifetime.ts"
+ ],
+ "diags": []
+}

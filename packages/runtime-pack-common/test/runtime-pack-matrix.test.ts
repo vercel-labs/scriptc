@@ -110,6 +110,43 @@ test("a process stream held as a value selects the island build that shares its 
   });
 });
 
+test("WebAssembly selects the async build that binds per-stack wasm state", () => {
+  // A program that compiles WebAssembly links the build whose fiber switches
+  // bind the wasm unit's per-stack execution state (its trap entries,
+  // externref keeps and stack limit); each build above gets its wasm twin, so
+  // islands and the reject-dynamic build keep carrying their defines. A
+  // program without WebAssembly keeps its object, byte for byte.
+  const plain = { webStreams: false, nodeIsland: false, workers: false };
+  expect(selected("scr_async.c", { ...plain, wasm: true }).defines).toEqual([
+    "SCR_WASM_FIBER_STATE",
+  ]);
+  expect(selected("scr_async.c", { ...plain, wasm: true, nodeIsland: true }).defines).toEqual([
+    "SCR_NODE_ISLANDS",
+    "SCR_WASM_FIBER_STATE",
+  ]);
+  expect(selected("scr_async.c", { ...plain, wasm: true, promiseRejectDyn: true }).defines).toEqual(
+    ["SCR_PROMISE_REJECT_DYN", "SCR_WASM_FIBER_STATE"],
+  );
+  expect(selected("scr_async.c", { ...plain, wasm: false })).toMatchObject({
+    id: "default",
+    defines: [],
+  });
+});
+
+test("stack switching selects the wasm unit's JSPI build", () => {
+  // A program that uses WebAssembly.Suspending, promising or SuspendError
+  // links the build that carries the stack-switching half; every other Wasm
+  // program keeps the default object, byte for byte.
+  expect(selected("scr_wasm.c", { workers: false }).defines).toEqual([]);
+  expect(selected("scr_wasm.c", { wasmJspi: true, workers: false }).defines).toEqual([
+    "SCR_WASM_JSPI",
+  ]);
+  expect(selected("scr_wasm.c", { wasmJspi: false, workers: false })).toMatchObject({
+    id: "default",
+    defines: [],
+  });
+});
+
 test("web streams select no async build of their own: every build has native reactions", () => {
   expect(
     selected("scr_async.c", { webStreams: true, nodeIsland: true, workers: false }).defines,
@@ -164,10 +201,28 @@ test("scr_json builds one object per flavor, plus its object model twin", () => 
   const variants = variantsFor("scr_json.c");
   expect(variants.map((variant: { id: string }) => variant.id)).toEqual([
     "default",
+    "native-proxy",
     "fn-member-props",
+    "fn-member-props-native-proxy",
     "js-om",
+    "js-om-native-proxy",
     "js-om-fn-member-props",
+    "js-om-fn-member-props-native-proxy",
   ]);
+  // A program that constructs a Proxy selects the feature build, which
+  // compiles scr_dyn_proxy.c instead of the default scr_json.c.
+  expect(selected("scr_json.c", { workers: false, nativeProxy: true }).id).toBe("native-proxy");
+  expect(selected("scr_json.c", { workers: false, nativeProxy: true }).defines).toEqual([
+    "SCR_NATIVE_PROXY",
+  ]);
+  expect(
+    selected("scr_json.c", {
+      workers: false,
+      nativeProxy: true,
+      jsObjectModel: true,
+      fnMemberProps: true,
+    }).id,
+  ).toBe("js-om-fn-member-props-native-proxy");
   for (const variant of variants) {
     if (!variant.id.startsWith("js-om")) continue;
     expect(variant.when.jsObjectModel).toBe(true);
@@ -397,7 +452,7 @@ test("a worker program links the symbol and assert units its env option needs", 
   // when it never uses a symbol itself; scr_symbol.c assembles symbol
   // equality messages through scr_assert.c, which travels with it.
   const symbol = matrix.runtime_units.find((u: { source: string }) => u.source === "scr_symbol.c");
-  expect(symbol.predicate).toEqual({ any: ["symbol", "workers"] });
+  expect(symbol.predicate).toEqual({ any: ["symbol", "workers", "napi"] });
   const assert = matrix.runtime_units.find((u: { source: string }) => u.source === "scr_assert.c");
   expect(assert.predicate).toEqual({ any: ["assert", "regex", "symbol", "workers"] });
 });
@@ -423,7 +478,11 @@ test("Node islands select no build of the units that reach them through the inst
   }
   expect(variantsFor("scr_exception.c").map((variant: { id: string }) => variant.id)).toEqual([
     "default",
+    "plain",
   ]);
+  expect(selected("scr_exception.c", { workers: false, plainErrorHandling: true }).defines).toEqual(
+    ["SCR_PLAIN_STACK"],
+  );
   // instanceof over web stream handles keeps its build, with or without islands.
   expect(
     selected("scr_dyn_builtin_class.c", { workers: false, webStreams: true, nodeIsland: true })

@@ -244,10 +244,16 @@ static ScrDyn *ut_apply(const ScrDyn *self, ScrDyn *const *args, size_t argc) {
 
 /* ── the signal ────────────────────────────────────────────────────── */
 
+static ScrDyn *ut_get(const ScrDyn *value, const char *key);
+
 static bool ut_signal_aborted(const UtState *s) {
-  if (!s->signal || !scr_et_signal_core_fn) return false;
+  if (!s->signal) return false;
   bool aborted = false;
-  (void)scr_et_signal_core_fn(s->signal, &aborted);
+  if (scr_et_signal_core_fn && scr_et_signal_core_fn(s->signal, &aborted)) return aborted;
+  ScrDyn *value = ut_get(s->signal, "aborted");
+  if (!value) return false;
+  aborted = scr_dyn_truthy(value);
+  scr_dyn_release(value);
   return aborted;
 }
 
@@ -256,9 +262,7 @@ static void ut_cancel_with_error(UtState *s, const ScrDyn *error);
 /* abort(): the first abort builds abortError from signal.reason. */
 static void ut_abort(UtState *s) {
   if (!s->abort_error) {
-    ScrStr *key = scr_str_new("reason", 6);
-    ScrDyn *reason = scr_dyn_handle_key_get(s->signal, key);
-    scr_str_release(key);
+    ScrDyn *reason = ut_get(s->signal, "reason");
     if (!reason) return;
     s->abort_error = ut_abort_error("The operation was aborted", reason->kind == SCR_DYN_UNDEF ? NULL : reason);
     scr_dyn_release(reason);
@@ -290,9 +294,54 @@ static bool ut_listen(UtState *s) {
   closure->caps[0] = scr_box_new_obj(ut_weak_retain, ut_weak_release, NULL);
   scr_box_set_ref(closure->caps[0], ut_weak_retain(weak));
   ScrDyn *listener = scr_dyn_new_func(closure, ut_abort_listener, 0, UT_SIG, "abort");
-  ScrDyn *disposable = scr_events_add_abort_listener(s->signal, listener);
+  bool aborted = false;
+  bool native = scr_et_signal_core_fn && scr_et_signal_core_fn(s->signal, &aborted);
+  if (native) {
+    ScrDyn *disposable = scr_events_add_abort_listener(s->signal, listener);
+    scr_dyn_release(disposable);
+    scr_dyn_release(listener);
+    return !scr_exc_pending();
+  }
+  ScrDyn *recheck = ut_get(s->signal, "aborted");
+  if (!recheck) {
+    scr_dyn_release(listener);
+    return false;
+  }
+  bool is_aborted = scr_dyn_truthy(recheck);
+  scr_dyn_release(recheck);
+  if (is_aborted) {
+    scr_queue_microtask_dyn(listener);
+    scr_dyn_release(listener);
+    return !scr_exc_pending();
+  }
+  ScrDyn *method = ut_get(s->signal, "addEventListener");
+  if (!method) {
+    scr_dyn_release(listener);
+    return false;
+  }
+  if (method->kind != SCR_DYN_FUNC) {
+    static const char no_listener[] = "signal.addEventListener is not a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, no_listener, sizeof no_listener - 1);
+    scr_dyn_release(method);
+    scr_dyn_release(listener);
+    return false;
+  }
+  ScrStr *event = scr_str_new("abort", 5);
+  ScrDyn *args[3];
+  args[0] = scr_dyn_new_str(event);
+  scr_str_release(event);
+  args[1] = listener;
+  args[2] = scr_dyn_new_obj();
+  scr_dyn_obj_set(args[2], "once", 4, scr_dyn_new_bool(true));
+  scr_dyn_this_push_dyn(s->signal);
+  ScrDyn *result = scr_dyn_call(method, args, 3, "addEventListener");
+  scr_dyn_this_pop();
+  scr_dyn_release(args[0]);
+  scr_dyn_release(args[2]);
   scr_dyn_release(listener);
-  scr_dyn_release(disposable);
+  scr_dyn_release(method);
+  if (!result) return false;
+  scr_dyn_release(result);
   return !scr_exc_pending();
 }
 
@@ -436,7 +485,9 @@ static void ut_cancel_with_error(UtState *s, const ScrDyn *error) {
 
 /* invoke(callArgs, calls): every call settles with fn's one result. */
 static void db_invoke(UtState *s, const ScrDyn *self, ScrDyn *const *args, size_t argc, UtCall *calls, size_t count) {
-  if (ut_signal_aborted(s)) {
+  bool aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) return;
+  if (aborted) {
     ut_abort(s);
     if (!s->abort_error) return;
     for (size_t i = 0; i < count; i++) ut_reject(calls[i].promise, s->abort_error);
@@ -479,7 +530,8 @@ static ScrDyn *db_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   UtState *s = ut_owner_state(closure);
   ScrDyn *self = ut_box_fn(s, closure);
   ScrDyn *out = NULL;
-  if (ut_signal_aborted(s)) ut_abort(s);
+  bool aborted = ut_signal_aborted(s);
+  if (aborted) ut_abort(s);
   if (scr_exc_pending()) goto done;
   if (s->abort_error) {
     out = ut_rejected(s->abort_error);
@@ -499,7 +551,9 @@ static ScrDyn *db_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   } else {
     ut_arm(s, self, s->wait, db_on_timeout);
   }
-  if (ut_signal_aborted(s)) {
+  aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) goto done;
+  if (aborted) {
     ut_abort(s);
     if (s->abort_error) out = ut_rejected(s->abort_error);
     goto done;
@@ -594,7 +648,9 @@ static void th_schedule(UtState *s, const ScrDyn *self) {
 }
 
 static void th_drain(UtState *s, const ScrDyn *self) {
-  if (ut_signal_aborted(s)) {
+  bool aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) return;
+  if (aborted) {
     ut_abort(s);
     return;
   }
@@ -671,7 +727,12 @@ static ScrDyn *th_has_immediate_capacity(ScrClosure *closure, ScrDyn *const *arg
   (void)argc;
   UtState *s = ut_cap_state(closure);
   bool capacity = false;
-  if (!ut_signal_aborted(s) && ut_pending_count(s) == 0 && s->active < s->concurrency) {
+  bool aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) {
+    ut_state_release(s);
+    return NULL;
+  }
+  if (!aborted && ut_pending_count(s) == 0 && s->active < s->concurrency) {
     double now = ut_now();
     if (s->strict) {
       size_t index = s->tick_head;
@@ -901,36 +962,41 @@ static bool ut_options_object(const ScrDyn *options) {
 }
 
 /* validateAbortSignal(signal, 'options.signal'), then Node's throw for an
- * already-aborted signal. Objects that pass Node's duck-typed check
- * without being AbortSignal instances are refused. */
-static bool ut_signal_option(const ScrDyn *signal, const char *api) {
+ * already-aborted signal. */
+static bool ut_signal_option(const ScrDyn *signal) {
   if (signal->kind == SCR_DYN_UNDEF) return true;
-  bool aborted = false;
-  if (scr_et_signal_core_fn && scr_et_signal_core_fn(signal, &aborted)) {
-    if (!aborted) return true;
-    ScrStr *key = scr_str_new("reason", 6);
-    ScrDyn *reason = scr_dyn_handle_key_get(signal, key);
-    scr_str_release(key);
-    if (!reason) return false;
-    ScrDyn *error = ut_abort_error("The operation was aborted", reason);
-    scr_dyn_release(reason);
-    scr_dyn_throw(error);
-    return false;
+  bool native = false;
+  if (scr_et_signal_core_fn) {
+    bool aborted = false;
+    native = scr_et_signal_core_fn(signal, &aborted);
   }
-  bool object = signal->kind == SCR_DYN_OBJ || signal->kind == SCR_DYN_TYPED_REF || signal->kind == SCR_DYN_HANDLE ||
-                signal->kind == SCR_DYN_PROXY;
+  const ScrDyn *signal_value = signal;
+  ScrDyn *view = NULL;
+  if (signal->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize(signal);
+    if (!view) return false;
+    signal_value = view;
+  }
   ScrStr *key = scr_str_new("aborted", 7);
-  bool duck = object && signal->kind != SCR_DYN_HANDLE && scr_dyn_in(signal, key);
+  bool duck = (signal_value->kind == SCR_DYN_OBJ || signal_value->kind == SCR_DYN_PROXY) &&
+              scr_dyn_in(signal_value, key);
   scr_str_release(key);
+  scr_dyn_release(view);
   if (scr_exc_pending()) return false;
-  if (duck) {
-    char message[112];
-    snprintf(message, sizeof message, "util.%s options.signal values that are not AbortSignal instances have no lowering",
-             api);
-    ut_fence(message);
+  if (!native && !duck) {
+    scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", signal);
     return false;
   }
-  scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", signal);
+  ScrDyn *aborted = ut_get(signal, "aborted");
+  if (!aborted) return false;
+  bool is_aborted = scr_dyn_truthy(aborted);
+  scr_dyn_release(aborted);
+  if (!is_aborted) return true;
+  ScrDyn *reason = ut_get(signal, "reason");
+  if (!reason) return false;
+  ScrDyn *error = ut_abort_error("The operation was aborted", reason->kind == SCR_DYN_UNDEF ? NULL : reason);
+  scr_dyn_release(reason);
+  scr_dyn_throw(error);
   return false;
 }
 
@@ -998,7 +1064,7 @@ ScrDyn *scr_util_debounce(ScrDyn *fn, ScrDyn *wait, ScrDyn *options) {
   ScrDyn *signal = reject_on_cancel ? ut_get(options, "signal") : NULL;
   bool lead = false, reject = false;
   bool ok = signal && ut_boolean(leading, "options.leading", &lead) &&
-            ut_boolean(reject_on_cancel, "options.rejectOnCancel", &reject) && ut_signal_option(signal, "debounce");
+            ut_boolean(reject_on_cancel, "options.rejectOnCancel", &reject) && ut_signal_option(signal);
   ScrDyn *result = NULL;
   if (ok) {
     UtState *s = ut_state_new(false, signal);
@@ -1045,7 +1111,7 @@ ScrDyn *scr_util_throttle(ScrDyn *fn, ScrDyn *limit, ScrDyn *interval, ScrDyn *o
       ok = false;
     }
   }
-  ok = ok && ut_signal_option(values[3], "throttle") && ut_boolean(values[4], "options.strict", &strict);
+  ok = ok && ut_signal_option(values[3]) && ut_boolean(values[4], "options.strict", &strict);
   ScrDyn *result = NULL;
   if (ok) {
     UtState *s = ut_state_new(true, values[3]);

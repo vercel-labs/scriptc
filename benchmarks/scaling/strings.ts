@@ -19,6 +19,19 @@ function concatNum(n: number): string {
   for (let i = 0; i < n; i++) s += i + ",";
   return `${s.length}`;
 }
+function dynObjectAppend(n: number): string {
+  // A dynamic-tier binding appending an object: ToPrimitive runs the object's
+  // valueOf and ToString runs after it, and the text the binding alone holds
+  // takes the suffix in its own block. A plain object (not a class instance)
+  // keeps the append on the runtime's own fast path.
+  let out: any = "";
+  const piece: any = { valueOf: () => "ab" };
+  for (let i = 0; i < n; i++) {
+    out += piece;
+    out += "\n";
+  }
+  return `${String(out).length}`;
+}
 function concatRead(n: number): string {
   // Append and read the tail every iteration (rope flatten pathology).
   let s = "";
@@ -213,6 +226,7 @@ let out = "";
 switch (which) {
   case "concat-loop": out = concatLoop(n); break;
   case "concat-num": out = concatNum(n); break;
+  case "dyn-object-append": out = dynObjectAppend(n); break;
   case "concat-read": out = concatRead(n); break;
   case "concat-then-scan": out = concatThenScan(n); break;
   case "concat-prepend": out = concatPrepend(n); break;

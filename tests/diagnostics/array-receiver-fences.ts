@@ -42,12 +42,6 @@ function tupleKeysValue(): number {
   return Array.from(sides.keys()).length;
 }
 // Methods a tuple has no in-place lowering for.
-function tupleAt(): string | undefined {
-  return sides.at(-1);
-}
-function tupleConcat(): number {
-  return sides.concat(["down"]).length;
-}
 function tupleToSorted(): string {
   return sides.toSorted().join(",");
 }
@@ -59,6 +53,4 @@ console.log(flatWithUndefined());
 console.log(flatComputedDepth());
 console.log(tupleEntriesValue());
 console.log(tupleKeysValue());
-console.log(tupleAt());
-console.log(tupleConcat());
 console.log(tupleToSorted());

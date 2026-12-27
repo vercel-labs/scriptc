@@ -59,6 +59,17 @@ export function withLibraryRuntimeFlavors(matrix) {
     // value calls scr_dyn_class_test_prototype, so the library flavors carry
     // the same optional unit the executable flavors compile.
     "scr_dyn_class_test.c",
+    // Native util parsing and comparison: a library whose program calls
+    // util.isDeepStrictEqual names scr_util_is_deep_strict_equal from
+    // scr_util_compare.c (with the parseArgs unit scr_util.c), so the library
+    // flavors carry the units the executable flavors compile.
+    "scr_util.c",
+    "scr_util_compare.c",
+    // A JavaScript source's Object(primitive) builds through
+    // scr_js_wrapper.c, so the library flavors carry the wrapper unit the
+    // executable flavors compile.
+    "scr_js_wrapper.c",
+    "scr_process_features.c",
   ]);
   const libraryUnits = [
     ...matrix.runtime_units.filter(
@@ -81,14 +92,56 @@ export function withLibraryRuntimeFlavors(matrix) {
         !variant.defines.includes("SCR_DYN_PROMISE_KEYS"),
     ),
   }));
+  // The host-loop flavors (profile_format 3): the same link set plus the
+  // scheduler unit (scr_async.c, which the async_free flavors drop) and the
+  // host-driven pump unit. Their promise machinery keeps the
+  // SCR_DYN_PROMISE_KEYS variants the async_free flavors strip.
+  // The checked-dynamic promise machinery is host-loop-only here: the
+  // async_free library flavors continue to carry no promise unit.
+  const hostLoopOptional = new Set([...optional, "scr_async_dyn.c", "scr_fsp_async.c"]);
+  const hostLoopUnits = [
+    ...matrix.runtime_units.filter(
+      (unit) =>
+        unit.source === "scr_async.c" ||
+        (!omitted.has(unit.source) &&
+          (unit.predicate === true || hostLoopOptional.has(unit.source))),
+    ),
+    {
+      source: "scr_library.c",
+      predicate: true,
+      variants: [{ id: "default", when: {}, defines: [] }],
+    },
+    {
+      source: "scr_host_loop.c",
+      predicate: true,
+      variants: [{ id: "default", when: {}, defines: [] }],
+    },
+  ].map((unit) => ({
+    ...unit,
+    // Worker-executable and young-nursery builds are executable-lane
+    // experiments; the pump links neither.
+    variants: unit.variants.filter(
+      (variant) => !variant.defines.includes("SCR_WORKERS") && !variant.defines.includes("SCR_YIN"),
+    ),
+  }));
   const flavors = { ...matrix.flavors };
   for (const [flavor, spec] of Object.entries(matrix.flavors)) {
     flavors[`library-${flavor}`] = { ...spec, defines: ["SCR_LIB"], runtime_units: libraryUnits };
+    flavors[`library-host-loop-${flavor}`] = {
+      ...spec,
+      defines: ["SCR_LIB", "SCR_HOST_LOOP"],
+      runtime_units: hostLoopUnits,
+    };
     if (matrix.target.object_format !== "wasm") {
       flavors[`library-thread-${flavor}`] = {
         ...spec,
         defines: ["SCR_LIB", "SCR_THREAD_INSTANCES"],
         runtime_units: libraryUnits,
+      };
+      flavors[`library-thread-host-loop-${flavor}`] = {
+        ...spec,
+        defines: ["SCR_LIB", "SCR_HOST_LOOP", "SCR_THREAD_INSTANCES"],
+        runtime_units: hostLoopUnits,
       };
     }
   }

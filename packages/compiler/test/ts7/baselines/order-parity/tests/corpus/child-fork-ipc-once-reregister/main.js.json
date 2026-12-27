@@ -1,1 +1,6 @@
-{"order":["<repo>/tests/corpus/child-fork-ipc-once-reregister/main.js"],"diags":[]}
+{
+ "order": [
+  "<repo>/tests/corpus/child-fork-ipc-once-reregister/main.js"
+ ],
+ "diags": []
+}

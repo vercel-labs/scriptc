@@ -1,4 +1,6 @@
 {
-  "order": ["<repo>/tests/corpus/9011-closure-factory-static-adapter.ts"],
-  "diags": []
+ "order": [
+  "<repo>/tests/corpus/9011-closure-factory-static-adapter.ts"
+ ],
+ "diags": []
 }

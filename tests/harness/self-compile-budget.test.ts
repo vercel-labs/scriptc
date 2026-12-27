@@ -8,7 +8,7 @@ import {
   budgetVerdict,
   dynamicClassesEnv,
   dynamicClassReport,
-  heapLimitMb,
+  heapLimitMbFor,
   HEAP_LIMIT_SHARE,
   HEAP_PROBE_FLAGS,
   judgesSelfCompile,
@@ -244,7 +244,12 @@ test("a change's own source may not cost more compile time than its share of sou
 test("the committed budget is complete and leaves room under the heap limit", () => {
   const committed = readBudget(root);
   expect(committed).not.toBeNull();
-  for (const key of ["heapLimitMb", "loweringPasses", "liveHeapBytesPerSourceByte"])
+  for (const key of [
+    "heapLimitMb",
+    "platformHeapLimits",
+    "loweringPasses",
+    "liveHeapBytesPerSourceByte",
+  ])
     expect(committed[key].reason, key).toMatch(/\S/);
   expect(committed.loweringPasses.value[0]).toMatch(/^reachable-emit/);
   expect(HEAP_LIMIT_SHARE).toBeLessThan(1);
@@ -272,13 +277,17 @@ function selfCompileHeapLiterals(): { file: string; limit: number }[] {
   return found;
 }
 
-test("every self-compile entry point runs with the budget's heap limit", () => {
-  const limit = heapLimitMb(readBudget(root));
+test("every self-compile entry point runs with its host's heap limit", () => {
+  const budget = readBudget(root);
   const literals = selfCompileHeapLiterals();
   // The root build script, the seed, the two profile refreshes, the bootstrap contracts' seed
   // builds and the platform packages.
   expect(literals.length).toBeGreaterThanOrEqual(7);
-  expect(literals.filter((entry) => entry.limit !== limit)).toEqual([]);
+  const over = literals.filter((entry) => {
+    const platform = /^packages\/cli-(.+)\/package\.json$/.exec(entry.file)?.[1];
+    return entry.limit !== heapLimitMbFor(budget, platform);
+  });
+  expect(over).toEqual([]);
 });
 
 test("every gate run that holds the self program judges the self-compile", () => {

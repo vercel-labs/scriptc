@@ -1,5 +1,9 @@
 name: ICU release archives
 description: Restore the cache of ICU's pinned release archives, read only
+inputs:
+  cache:
+    description: Restore the archive cache. Publishing workflows must set false.
+    default: "true"
 runs:
   using: composite
   steps:
@@ -18,6 +22,7 @@ runs:
     # reader verifies the archives against their pins and downloads through
     # the build's retry helper when one is absent or does not match.
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      if: inputs.cache != 'false'
       with:
         path: |
           node_modules/.cache/scriptc-icu-sources/icu4c-*-sources.tgz

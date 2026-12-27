@@ -39,7 +39,11 @@ export function inferredJsDiagnosticSuppressed(
         return "stop";
       }
     }
-    if (diagnostic.code === 2554 && ts.isCallExpression(node)) {
+    if (
+      diagnostic.code === 2554 &&
+      (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+      node.arguments !== undefined
+    ) {
       const signature = checker.getResolvedSignature(node);
       const declaration = signature && signature.declaration;
       if (
@@ -47,7 +51,8 @@ export function inferredJsDiagnosticSuppressed(
         isJsSourceFileName(ts.getSourceFileOfNode(declaration).fileName) &&
         (ts.isFunctionDeclaration(declaration) ||
           ts.isFunctionExpression(declaration) ||
-          ts.isMethodDeclaration(declaration)) &&
+          ts.isMethodDeclaration(declaration) ||
+          ts.isConstructorDeclaration(declaration)) &&
         node.arguments.nodes.length > declaration.parameters.nodes.length &&
         ts.tokenStartOfNode(node.arguments.nodes[declaration.parameters.nodes.length]!) ===
           diagnostic.pos &&

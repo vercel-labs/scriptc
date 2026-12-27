@@ -9,6 +9,7 @@ import type { Lowerer } from "./lowerer.js";
 import type { ClassInfo } from "./lower-classes.js";
 import {
   cycleEarlyBindings,
+  isJsSourceFile,
   locOf,
   moduleEarlyBindings,
   type CycleEarlyBinding,
@@ -16,6 +17,7 @@ import {
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
 import {
   BOOL,
+  DYN,
   STRING,
   VOID,
   type IrExpr,
@@ -27,6 +29,8 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { everyStmt, mapExprChildren, mapStmtChildren } from "../../ir/traverse.js";
+import { jsTypeTagIn } from "../tsc-codes.js";
+import type { UsingMarker } from "./lower-stmts.js";
 
 /** One flagged binding: its storage, its flag, and the module bodies whose
  * top-level code only runs after the declaration (no check needed). */
@@ -75,6 +79,25 @@ const NO_STATIC_GLOBALS: ReadonlySet<string> = new Set();
 
 /** The flags of a callee that names no flagged static owner. */
 const NO_STATIC_FLAGS: readonly CycleInitFlag[] = [];
+
+/** A JavaScript object binding a closure can read before its declaration
+ * runs holds whatever its call initializer answered, which the lowering may
+ * keep checked-dynamic: lowerVarDecl widens such a slot to DYN after it
+ * lowers the call. A read lowered before the declaration would carry the
+ * checker's object type and then disagree with the widened slot, so the
+ * widening decision is taken here, before any read lowers. */
+function widenEarlyCallStorage(global: IrGlobal, declaration: ts.Node | undefined): void {
+  if (global.type.kind !== "object" && global.type.kind !== "record") return;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return;
+  if (declaration.type !== undefined || !declaration.initializer) return;
+  if (!ts.isCallExpression(declaration.initializer)) return;
+  const sf = ts.getSourceFileOfNode(declaration);
+  if (!isJsSourceFile(sf)) return;
+  const list = declaration.parent;
+  const statement = list?.parent;
+  if (jsTypeTagIn(declaration, statement?.pos ?? declaration.pos)) return;
+  global.type = DYN;
+}
 
 /** Registers the initialization flags after global collection. Bindings
  * whose early access has no exact representation are refused: a `var`
@@ -164,6 +187,7 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     }
     const global = lowerer.globalsBySymbol.get(binding.symbol);
     if (global !== undefined && binding.folded === undefined) {
+      widenEarlyCallStorage(global, binding.symbol.valueDeclaration);
       registerInitFlag(lowerer, binding, global, false);
     }
   }
@@ -641,20 +665,20 @@ export function classInitFlagStore(
   return flag === undefined ? null : setFlag(flag, loc);
 }
 
-/** The declaring statement's IR with each flagged binding's flag set right
- * after the binding's first store (or after the whole statement when the
- * declaration stores nothing, as `let x;` can). */
 export function withCycleInitFlags(
   lowerer: Lowerer,
   stmt: ts.Statement,
   lowered: IrStmt[],
+  usingMarkers: UsingMarker[],
 ): IrStmt[] {
   const flags = lowerer.cycleInitDeclarations.get(stmt);
   if (flags === undefined) return lowered;
   const pending = new Map(flags.map((f) => [f.global.id, f] as const));
-  const place = (list: IrStmt[]): IrStmt[] => {
+  const storesAfter: number[] = [];
+  const place = (list: IrStmt[], trackStores: boolean): IrStmt[] => {
     const out: IrStmt[] = [];
-    for (const s of list) {
+    for (let index = 0; index < list.length; index++) {
+      const s = list[index]!;
       if (pending.size === 0) {
         out.push(s);
         continue;
@@ -662,10 +686,11 @@ export function withCycleInitFlags(
       if (s.kind === "assign" && pending.has(s.localId)) {
         out.push({ ...s, initializes: true }, setFlag(pending.get(s.localId)!, s.loc));
         pending.delete(s.localId);
+        if (trackStores) storesAfter.push(index);
         continue;
       }
       if (s.kind === "block") {
-        out.push({ ...s, body: place(s.body) });
+        out.push({ ...s, body: place(s.body, false) });
         continue;
       }
       out.push(s);
@@ -701,14 +726,20 @@ export function withCycleInitFlags(
         if (stores || nested) {
           out.push(setFlag(flag, s.loc));
           pending.delete(id);
+          if (trackStores) storesAfter.push(index);
         }
       }
     }
     return out;
   };
-  const out = place(lowered);
+  const out = place(lowered, true);
   const loc = locOf(stmt);
   for (const flag of pending.values()) out.push(setFlag(flag, loc));
+  for (const marker of usingMarkers) {
+    let inserted = 0;
+    for (const index of storesAfter) if (index < marker.start) inserted++;
+    marker.start += inserted;
+  }
   return out;
 }
 

@@ -20,6 +20,8 @@ import { afterEach, expect, test } from "vitest";
 import {
   compilerImplementationDependenciesStillMatch,
   compilerImplementationIdentity,
+  currentImplementationDependencies,
+  type CompilerImplementationDependency,
 } from "./compiler-self-identity.js";
 
 const scratch: string[] = [];
@@ -387,4 +389,54 @@ test("the lowered-build identity ignores host-specific installed packages", asyn
   expect((await compilerImplementationIdentity(false, linux)).digest).not.toBe(
     (await compilerImplementationIdentity(false, darwin)).digest,
   );
+});
+
+/** `dependencies` as captured from files that settled long ago. */
+function settled(
+  dependencies: readonly CompilerImplementationDependency[],
+): CompilerImplementationDependency[] {
+  return dependencies.map((entry) => {
+    const copy = { ...entry };
+    delete copy.recentlyChanged;
+    return copy;
+  });
+}
+
+test("a settled entry with unchanged metadata is not read again", async () => {
+  const root = await fixture();
+  await writeFile(join(root, "compiler.js"), "one");
+  const { dependencies } = await compilerImplementationIdentity(true, root);
+  const wrong = dependencies.map((entry) => ({ ...entry, content: "0" }));
+  expect(await compilerImplementationDependenciesStillMatch(settled(wrong))).toBe(true);
+  expect(await compilerImplementationDependenciesStillMatch(wrong)).toBe(false);
+});
+
+test("a same-size edit that restores the modification time is detected", async () => {
+  const root = await fixture();
+  const source = join(root, "compiler.js");
+  await writeFile(source, "one");
+  await utimes(source, new Date(1_000), new Date(1_000));
+  const before = settled((await compilerImplementationIdentity(true, root)).dependencies);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await writeFile(source, "two");
+  await utimes(source, new Date(1_000), new Date(1_000));
+  expect(await compilerImplementationDependenciesStillMatch(before)).toBe(false);
+});
+
+test("a rebuild with identical content refreshes the recorded metadata", async () => {
+  const root = await fixture();
+  const source = join(root, "compiler.js");
+  await writeFile(source, "one");
+  const before = await compilerImplementationIdentity(true, root);
+  await rm(source);
+  await writeFile(source, "one");
+  await utimes(source, new Date(5_000), new Date(5_000));
+  const after = await compilerImplementationIdentity(true, root);
+  expect(after.digest).toBe(before.digest);
+  const record = JSON.parse(
+    await readFile(join(root, ".scriptc", "install-digest.json"), "utf8"),
+  ) as { dependencies: CompilerImplementationDependency[] };
+  expect(record.dependencies.find((entry) => entry.path === source)?.mtimeMs).toBe(5_000);
+  const current = settled(record.dependencies);
+  expect(await currentImplementationDependencies(current)).toBe(current);
 });

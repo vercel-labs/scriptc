@@ -81,6 +81,8 @@ static const struct {
   {"String", "trim", 0, "native:String.prototype"},
   {"String", "trimStart", 0, "native:String.prototype"},
   {"String", "trimEnd", 0, "native:String.prototype"},
+  {"String", "isWellFormed", 0, "native:String.prototype"},
+  {"String", "toWellFormed", 0, "native:String.prototype"},
   {"RegExp", "exec", 1, "native:RegExp.prototype"},
   {"RegExp", "test", 1, "native:RegExp.prototype"},
   {"RegExp", "toString", 0, "native:RegExp.prototype"},
@@ -124,7 +126,9 @@ static void bm_incompatible(const char *owner, const ScrStr *member) {
 }
 
 /** One String method run on its receiver: RequireObjectCoercible, then
- * ToString, then the trim named by `member`. */
+ * ToString, then the member's operation. The trim family answers the
+ * trimmed text; isWellFormed/toWellFormed follow 22.1.3.32/33 on the same
+ * coerced text (well-formedness of the UTF-16 sequence). */
 static ScrDyn *bm_string_call(ScrStr *member, ScrDyn *receiver) {
   if (receiver->kind == SCR_DYN_UNDEF || receiver->kind == SCR_DYN_NULL) {
     char message[80];
@@ -135,6 +139,19 @@ static ScrDyn *bm_string_call(ScrStr *member, ScrDyn *receiver) {
   }
   ScrStr *text = scr_dyn_string_coerce_js(receiver);
   if (!text) return NULL;
+  if (!strcmp(member->data, "isWellFormed")) {
+    bool well_formed = scr_str_is_well_formed(text);
+    scr_str_release(text);
+    return scr_dyn_new_bool(well_formed);
+  }
+  if (!strcmp(member->data, "toWellFormed")) {
+    ScrStr *formed = scr_str_to_well_formed(text);
+    scr_str_release(text);
+    if (!formed) return NULL;
+    ScrDyn *result = scr_dyn_new_str(formed);
+    scr_str_release(formed);
+    return result;
+  }
   ScrStr *trimmed = !strcmp(member->data, "trimStart") ? scr_str_trim_start(text)
                     : !strcmp(member->data, "trimEnd") ? scr_str_trim_end(text)
                                                        : scr_str_trim(text);
@@ -156,7 +173,11 @@ static bool bm_native_regex_is(const ScrDyn *value) {
 
 /** RegExp.prototype.test's RegExpExec step (22.2.5.2): a native RegExp
  * runs its own exec; any other object runs a callable own `exec`, whose
- * result must be null or an object (undefined is neither). Answers the
+ * result must be null or an object (undefined is neither). IsCallable is
+ * the test, as in bm_function_call: a Proxy whose target is callable is
+ * callable (22.2.5.2 step 2 asks IsCallable, not the kind), so
+ * `test.call({ exec: new Proxy(function () {}, {}) }, s)` runs the target
+ * as Node does instead of reporting the brand TypeError. Answers the
  * match row (+1), which may be null, or NULL with the exception pending —
  * and NULL without an exception when the receiver has no callable `exec`,
  * the caller's signal to report the brand TypeError. */
@@ -165,7 +186,7 @@ static ScrDyn *bm_regexp_exec_step(ScrDyn *receiver, ScrDyn *const *args, size_t
     return scr_dyn_invoke(receiver, "exec", args, argc, "exec");
   ScrDyn *exec = scr_dyn_obj_read(receiver, "exec", 4);
   if (!exec) return NULL;
-  if (scr_exc_pending() || exec->kind != SCR_DYN_FUNC) {
+  if (scr_exc_pending() || !scr_dyn_is_callable(exec)) {
     scr_dyn_release(exec);
     return NULL;
   }
@@ -410,11 +431,26 @@ static void bm_install_prototype_members(void) {
   bm_installing_prototype_members = false;
 }
 
+/* A native RegExp's method member read through a checked-dynamic value: the
+ * interned RegExp.prototype value for `key`, or NULL for a name this unit
+ * does not model (`compile` keeps scr_regex.c's refusal). */
+static ScrDyn *bm_regexp_member(const char *key, size_t len) {
+  for (size_t i = 0; i < BM_COUNT; i++) {
+    if (strcmp(bm_methods[i].owner, "RegExp") != 0) continue;
+    if (strlen(bm_methods[i].member) == len && memcmp(bm_methods[i].member, key, len) == 0)
+      return bm_value_at(i);
+  }
+  return NULL;
+}
+
 /* The core function-member read calls this before it looks for one of the
  * four Function.prototype members, so a dynamic `fn.apply` read that
  * precedes the program's first static Function.prototype value still
- * answers the object that value read interns. */
-__attribute__((constructor)) static void bm_install_function_members_hook(void) {
+ * answers the object that value read interns. A native RegExp's method
+ * member read answers the value this unit interns through the same install,
+ * so a program that links this unit has both hooks filled. */
+__attribute__((constructor)) static void bm_install_member_hooks(void) {
   scr_dyn_function_members_hook = bm_install_prototype_members;
+  scr_dyn_regexp_method_hook = bm_regexp_member;
 }
 

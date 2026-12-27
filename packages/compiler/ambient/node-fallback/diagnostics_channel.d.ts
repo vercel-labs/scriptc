@@ -24,10 +24,16 @@ declare module "node:diagnostics_channel" {
     subscribe(onMessage: ChannelListener): void;
     unsubscribe(onMessage: ChannelListener): boolean;
     bindStore(
-      store: import("async_hooks").AsyncLocalStorage<any>,
+      store:
+        | import("async_hooks").AsyncLocalStorage<any>
+        | { run(context: any, next: () => any): any },
       transform?: (context: any) => any,
     ): void;
-    unbindStore(store: import("async_hooks").AsyncLocalStorage<any>): boolean;
+    unbindStore(
+      store:
+        | import("async_hooks").AsyncLocalStorage<any>
+        | { run(context: any, next: () => any): any },
+    ): boolean;
     runStores(context: unknown, fn: (...args: any[]) => any, thisArg?: any, ...args: any[]): any;
   }
   export function channel(name: string | symbol): Channel;
@@ -70,7 +76,7 @@ declare module "node:diagnostics_channel" {
       context?: object,
       thisArg?: ThisArg,
       ...args: Args
-    ): Promise<Result>;
+    ): any;
     traceCallback<ThisArg = any, Args extends any[] = any[], Result = any>(
       fn: (this: ThisArg, ...args: Args) => Result,
       position?: number,

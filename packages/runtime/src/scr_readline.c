@@ -1773,3 +1773,39 @@ void scr_rl_error_thunk0(ScrClosure *cb, ScrError *err) {
   (void)err;
   ((void (*)(ScrClosure *))cb->fn)(cb);
 }
+
+/* The stream unit's readline bridge calls through pointers it owns: the
+ * stream unit must not reference this one, since a program using streams
+ * alone links it without the readline units. Mach-O refuses an undefined
+ * weak data reference in an executable, so Apple gets weak definitions
+ * here; the stream unit's strong definitions replace them when both are
+ * linked. */
+#if defined(__APPLE__)
+__attribute__((weak)) void (*scr_stream_rl_input_bytes_hook)(double, ScrBytes *) = NULL;
+__attribute__((weak)) void (*scr_stream_rl_input_str_hook)(double, ScrStr *) = NULL;
+__attribute__((weak)) void (*scr_stream_rl_input_end_hook)(double) = NULL;
+__attribute__((weak)) void (*scr_stream_rl_input_error_hook)(double, ScrError *) = NULL;
+__attribute__((weak)) double (*scr_stream_rl_open_hook)(const ScrRlIo *, void *, void *, bool,
+                                                        double, ScrStr *, ScrDyn *,
+                                                        ScrAbortAddFn) = NULL;
+__attribute__((weak)) double (*scr_stream_rl_ui_open_hook)(const ScrRlIo *, void *, double,
+                                                           bool) = NULL;
+#else
+extern void (*scr_stream_rl_input_bytes_hook)(double, ScrBytes *) __attribute__((weak));
+extern void (*scr_stream_rl_input_str_hook)(double, ScrStr *) __attribute__((weak));
+extern void (*scr_stream_rl_input_end_hook)(double) __attribute__((weak));
+extern void (*scr_stream_rl_input_error_hook)(double, ScrError *) __attribute__((weak));
+extern double (*scr_stream_rl_open_hook)(const ScrRlIo *, void *, void *, bool, double, ScrStr *,
+                                         ScrDyn *, ScrAbortAddFn) __attribute__((weak));
+extern double (*scr_stream_rl_ui_open_hook)(const ScrRlIo *, void *, double, bool)
+    __attribute__((weak));
+#endif
+
+__attribute__((constructor)) static void scr_readline_install_stream_hooks(void) {
+  if (&scr_stream_rl_input_bytes_hook) scr_stream_rl_input_bytes_hook = scr_rl_input_bytes;
+  if (&scr_stream_rl_input_str_hook) scr_stream_rl_input_str_hook = scr_rl_input_str;
+  if (&scr_stream_rl_input_end_hook) scr_stream_rl_input_end_hook = scr_rl_input_end;
+  if (&scr_stream_rl_input_error_hook) scr_stream_rl_input_error_hook = scr_rl_input_error;
+  if (&scr_stream_rl_open_hook) scr_stream_rl_open_hook = scr_rl_open;
+  if (&scr_stream_rl_ui_open_hook) scr_stream_rl_ui_open_hook = scr_rl_ui_open;
+}

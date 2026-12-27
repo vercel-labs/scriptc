@@ -1,0 +1,8 @@
+fs-glob-union-exclude-callback/main.ts:16:15 - error SC2020: 'fs.globSync with an exclude function and withFileTypes' is part of the standard library types but has no scriptc lowering yet
+
+  15 | 
+  16 | globSync("*", options);
+     |               ^~~~~~~
+  17 | 
+
+  hint: pass exclude as a string[] of glob patterns, or match on names without withFileTypes

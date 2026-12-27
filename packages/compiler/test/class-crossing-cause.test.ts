@@ -125,7 +125,10 @@ function untyped(v: any): void {
 untyped(box);
 console.log(box.double);
 `);
-  const crossing = crossingOf(entries, "class.branchProperties");
+  // The read of `v.add` looks the method up without a dynamic operation of
+  // its own (an instance without own properties reads its prototype data), so
+  // the method value it selects is the helper that names the crossing.
+  const crossing = crossingOf(entries, "method.value:%Box.add");
   expect(crossing.where).toBe("main.ts:16");
   expect(entries.map((entry) => entry.name)).not.toContain("Box.add");
 });

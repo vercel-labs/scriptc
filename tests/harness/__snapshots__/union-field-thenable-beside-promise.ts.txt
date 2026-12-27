@@ -1,0 +1,6 @@
+union-field-thenable-beside-promise.ts:18:10 - error SC1090: reading 'value' on a union-typed value (every arm must be an object/record with a same-typed field 'value'; narrow first: check a discriminant field, or compare with '!== undefined'/'!== null' for unit arms) is not supported yet
+
+  17 | async function read(u: PromiseArm | ThenableArm): Promise<void> {
+  18 |   return u.value;
+     |          ^~~~~~~
+  19 | }

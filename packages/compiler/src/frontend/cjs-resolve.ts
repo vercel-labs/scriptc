@@ -16,6 +16,7 @@ import {
   toNamespacedPath,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parsePackageJson } from "./package-json.js";
 import {
   hostFact,
   trackedDirectoryExists,
@@ -195,16 +196,10 @@ class CjsResolver {
       this.packages.set(path, null);
       return null;
     }
-    let value: unknown;
-    try {
-      value = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
-    } catch {
+    const data = parsePackageJson(text);
+    if (data === null) {
       fail("ERR_INVALID_PACKAGE_CONFIG", `Invalid package config ${toNamespacedPath(path)}.`);
     }
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      fail("ERR_INVALID_PACKAGE_CONFIG", `Invalid package config ${toNamespacedPath(path)}.`);
-    }
-    const data = value as Record<string, unknown>;
     // Node's package reader only exposes non-null string/object map fields.
     for (const field of ["exports", "imports"]) {
       const entry = data[field];

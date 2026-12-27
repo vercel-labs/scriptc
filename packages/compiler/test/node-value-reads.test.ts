@@ -256,4 +256,34 @@ console.log(typeof performance.nodeTiming, typeof performance.nodeTiming.loopSta
     expect(ir).toContain("'module.register' is a Node value that native code does not provide");
     expect(ir).toContain("SC2020");
   });
+
+  test("a held performance object carries the unbound clock method, not a refusal", async () => {
+    // A clock chosen between the performance object and Date is a held
+    // value, and `clock.now()` dispatches on it at run time. Node's
+    // performance.now is a method that checks its receiver, so the object
+    // carries the program's one unbound method (issue #5660).
+    const ir = await irOf(
+      "held-performance-now.mjs",
+      `const clock = process.argv.length ? performance : Date;\nconsole.log(typeof clock.now());\n`,
+    );
+    expect(ir).toContain('"callee":"%perf.now.methodValue"');
+    expect(ir).toContain("ERR_INVALID_THIS");
+    expect(ir).toContain("must be of type Performance");
+    expect(ir).not.toContain("%builtin.fence.performance.now");
+  });
+
+  test("the held member and the spelled value are one unbound clock", async () => {
+    // `clock.now === performance.now` holds in Node: both read the same
+    // function. The bound wrapper `performance.now.bind(performance)`
+    // builds is a different function, which is why it runs detached.
+    const ir = await irOf(
+      "held-performance-identity.mjs",
+      `const clock = process.argv.length ? performance : Date;\nconst now = performance.now;\nconsole.log(clock.now === now, performance.now.bind(performance) === clock.now);\n`,
+    );
+    const count = (needle: string): number => ir.split(needle).length - 1;
+    expect(count('"name":"%perf.now.method"')).toBe(1);
+    expect(count('"callee":"%perf.now.methodValue"')).toBe(2);
+    expect(count('"name":"%perf.now.value"')).toBe(1);
+    expect(ir).not.toContain("%builtin.fence.performance.now");
+  });
 });

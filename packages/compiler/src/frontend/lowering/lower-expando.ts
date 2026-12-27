@@ -23,9 +23,10 @@
  * modeled — same as a top-level const read through an early call).
  *
  * Strict-mode JS (every module) throws TypeError on writes to the
- * non-writable function members `length`, `name`, `prototype` and the
- * poisoned `caller`/`arguments` pair; a table store would succeed, so
- * those writes fence by name too.
+ * non-writable function members `length` and `name` and the poisoned
+ * `caller`/`arguments` pair; a table store would succeed, so those writes
+ * fence by name too. An ordinary function's `prototype` is writable, so its
+ * store is the callable table write (callable-properties.ts), not a fence.
  *
  * Keys are spelled names, folded computed keys (foldedStringKeyOf's
  * contract), or statically-resolvable unique-symbol consts
@@ -64,8 +65,17 @@ function memberOf(
 /** Function members JS refuses to assign in strict mode (every module is
  * strict): non-writable own properties of functions plus the poisoned
  * caller/arguments pair. They are not table data; their writes keep their
- * own refusal. */
-const READONLY_FN_MEMBERS = new Set(["length", "name", "caller", "arguments", "prototype"]);
+ * own refusal. `prototype` is NOT one of them for an ordinary function: its
+ * own prototype is a writable data property (only a class constructor's is
+ * non-writable), so it lowers through the callable write target. */
+const READONLY_FN_MEMBERS = new Set(["length", "name", "caller", "arguments"]);
+
+/** The function members that are never expando table data. `prototype` is
+ * excluded from the expando registry for a different reason: it always
+ * exists on the function object (so a read above the first write answers
+ * the own prototype object, not `undefined`), and its store is the callable
+ * write target, not an expando entry. */
+const NON_EXPANDO_FN_MEMBERS = new Set([...READONLY_FN_MEMBERS, "prototype"]);
 
 /** The member key of an assignment target / read site: a spelled or
  * folded string name, a unique-symbol const's ts.Symbol, or null (not a
@@ -175,7 +185,7 @@ export function collectExpandoMembers(lowerer: Lowerer, sf: ts.SourceFile): void
       if (existing) {
         existing.firstWriteStart = Math.min(existing.firstWriteStart, ts.tokenStartOfNode(node));
       } else if (
-        !(typeof w.key === "string" && READONLY_FN_MEMBERS.has(w.key)) &&
+        !(typeof w.key === "string" && NON_EXPANDO_FN_MEMBERS.has(w.key)) &&
         !nsOwnedMember(lowerer, w.access)
       ) {
         const entry: ExpandoMember = {

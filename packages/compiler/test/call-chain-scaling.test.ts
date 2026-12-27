@@ -89,6 +89,20 @@ console.log(${chain("root", links, (i) => `.step(${i})`)}
 console.log(${chain("new Counter()", links, (i) => `.step(${i})`)}
   .total);
 `,
+  "getters on an instance a setPrototypeOf call may reprototype": (links) =>
+    `class Chain {
+  get next(): Chain {
+    return this;
+  }
+}
+const start = new Chain();
+Object.setPrototypeOf(start, {
+  get next() {
+    return start;
+  },
+});
+console.log(${chain("start", links, () => ".next")});
+`,
   "methods returning a new instance": (links) =>
     `class Money {
   constructor(readonly cents: number) {}

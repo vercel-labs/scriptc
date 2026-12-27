@@ -12,7 +12,7 @@ import {
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { mockTimerSym } from "./lib-shared.js";
 import { FN_ATTRS } from "./shapes.js";
 import { registerReplay } from "./emit-journal.js";
@@ -21,6 +21,20 @@ import { typedRefRecipe } from "./expr-calls.js";
 import { frameText } from "./frame-positions.js";
 
 export function emitChildProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
+  if (e.fn === "cp.stdioInvalid") {
+    const value = host.emitExpr(e.args[0]!);
+    host.declare(`declare void @scr_child_stdio_invalid(ptr)`);
+    host.B.line(`call void @scr_child_stdio_invalid(ptr ${value.name})`);
+    const ty = host.llType(e.type);
+    if (ty === "void") {
+      host.emitAlwaysPendingUnwind();
+      return { name: "", type: e.type };
+    }
+    const dummy = ty === "double" ? f64Lit(0) : ty === "i1" ? "false" : "null";
+    const out = host.own({ name: dummy, type: e.type });
+    host.emitAlwaysPendingUnwind();
+    return out;
+  }
   const B = host.B;
   // The shell command line reports DEP0190 on a next tick, so the loop runs
   // even when nothing else in the program is asynchronous (the
@@ -290,6 +304,7 @@ export function emitChildProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr
     const child = host.emitExpr(e.args[0]!);
     host.declare(`declare void @scr_child_ipc_disconnect(ptr)`);
     B.line(`call void @scr_child_ipc_disconnect(ptr ${child.name})`);
+    host.emitPendingCheck();
     return { name: "", type: e.type };
   }
   if (e.fn === "child.onMessage" || e.fn === "child.onDisconnect") {
@@ -657,7 +672,7 @@ function boundCallbackThunk(host: LlvmEmitterContext, cbT: IrType & { kind: "fun
   const params = cbT.params.map((p, i) => `${host.llType(p)} %a${i}`);
   const call = `call ${ret} %fn(${["ptr %cb", ...params].join(", ")})`;
   host.resolveThunkDefs.push(
-    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${typeKey(cbT)}`,
+    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %cb = call ptr @scr_als_bound_target(ptr %self)`,
     `  %prev = call ptr @scr_als_bound_enter(ptr %self)`,
@@ -679,6 +694,35 @@ registerReplay("boundCallbackThunk", (host, args) =>
 
 export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   const B = host.B;
+  if (e.fn === "stdio.onResize") {
+    // A resize listener on a process stream value: the compiled closure
+    // MOVES into the stream's listener list (the runtime boxes it as a
+    // zero-argument function value so a later removeListener matches the
+    // program's own function).
+    const fd = host.emitExpr(e.args[0]!);
+    const cbT = e.args[1]!.type;
+    if (cbT.kind !== "func" || cbT.params.length !== 0)
+      throw new InternalCompilerError(
+        "llvm emitter bug: stdio.onResize callback is not () => void",
+      );
+    const cb = host.emitExpr(e.args[1]!);
+    const once = host.emitExpr(e.args[2]!);
+    host.toHeap(cb);
+    host.declare(`declare void @scr_stdio_on_resize_static(double, ptr, i1 zeroext)`);
+    B.line(
+      `call void @scr_stdio_on_resize_static(double ${fd.name}, ptr ${cb.name}, i1 ${once.name})`,
+    );
+    return { name: "", type: e.type };
+  }
+  if (e.fn === "process.stdioFdOf") {
+    // The descriptor a stream value names: the runtime's handle read, with
+    // no path (this call cannot fail — the value was boxed from a stream).
+    const v = host.emitExpr(e.args[0]!);
+    host.declare(`declare double @scr_dyn_process_stdio_fd(ptr, ptr)`);
+    const out = B.tmp();
+    B.line(`${out} = call double @scr_dyn_process_stdio_fd(ptr ${v.name}, ptr null)`);
+    return { name: out, type: e.type };
+  }
   if (e.fn === "process.forkTarget") {
     const count = host.emitExpr(e.args[0]!);
     host.declare(`declare double @scr_process_fork_target(double)`);
@@ -716,6 +760,7 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     host.usesTimers = true;
     host.declare(`declare void @scr_process_ipc_disconnect()`);
     B.line(`call void @scr_process_ipc_disconnect()`);
+    host.emitPendingCheck();
     return { name: "", type: e.type };
   }
   if (e.fn === "process.onMessage" || e.fn === "process.onDisconnect") {
@@ -768,7 +813,12 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     B.line(`${t} = call ptr @scr_stdin_next_chunk()`);
     return host.own({ name: t, type: e.type });
   }
-  if (e.fn === "stdin.onData" || e.fn === "stdin.onEnd" || e.fn === "stdin.onError") {
+  if (
+    e.fn === "stdin.onData" ||
+    e.fn === "stdin.onDataDyn" ||
+    e.fn === "stdin.onEnd" ||
+    e.fn === "stdin.onError"
+  ) {
     // A stdin listener is a consumer: the loop watches fd 0 and stays
     // alive until EOF, so main must run it. The callback MOVES in.
     host.usesTimers = true;
@@ -781,6 +831,18 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     if (e.fn === "stdin.onEnd") {
       host.declare(`declare void @scr_stdin_on_end(ptr, i1 zeroext)`);
       B.line(`call void @scr_stdin_on_end(ptr ${cb.name}, i1 ${once.name})`);
+      return { name: "", type: e.type };
+    }
+    if (e.fn === "stdin.onDataDyn") {
+      // The chunk is a checked-dynamic value either way: bytes box as the
+      // Buffer the stream carries before setEncoding, the decoded text as
+      // a string after it (the two delivery slots the runtime fills).
+      host.declare(`declare void @scr_stdin_on_data_dyn(ptr, ptr, ptr, i1 zeroext)`);
+      const bytesThunk = host.childDataDynThunkFor("bytes");
+      const strThunk = host.childDataDynThunkFor("str");
+      B.line(
+        `call void @scr_stdin_on_data_dyn(ptr ${cb.name}, ptr @${bytesThunk}, ptr @${strThunk}, i1 ${once.name})`,
+      );
       return { name: "", type: e.type };
     }
     // A string listener takes the setEncoding-decoded chunk.
@@ -895,11 +957,64 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     B.line(`call void @${fn}(ptr ${cb.name}, ptr @${adapter}, i1 ${once.name})`);
     return { name: "", type: e.type };
   }
+  if (e.fn === "process.stdinRawMode") {
+    if (e.type.kind !== "union")
+      throw new InternalCompilerError(
+        `llvm emitter bug: process.stdinRawMode result is not a union`,
+      );
+    const def = host.unionsById.get(e.type.unionId);
+    const undefTag = undefinedArmTag(e.type, host.unionsById);
+    const strTag = def ? def.arms.findIndex((a) => a.kind === "string") : -1;
+    const boolTag = def ? def.arms.findIndex((a) => a.kind === "bool") : -1;
+    if (strTag < 0 || boolTag < 0 || undefTag < 0)
+      throw new InternalCompilerError(
+        `llvm emitter bug: process.stdinRawMode union lacks its arms`,
+      );
+    const slot = B.slot();
+    B.entryAllocas.push(`${slot} = alloca ptr`);
+    const raw = B.tmp();
+    const ls = B.newLabel("rawmode.s");
+    const lb = B.newLabel("rawmode.b");
+    const la = B.newLabel("rawmode.a");
+    const lp = B.newLabel("rawmode.p");
+    const lj = B.newLabel("rawmode.j");
+    host.declare(`declare double @scr_process_stdin_raw_mode()`);
+    B.line(`${raw} = call double @scr_process_stdin_raw_mode()`);
+    const present = B.tmp();
+    B.line(`${present} = fcmp oge double ${raw}, ${f64Lit(0)}`);
+    B.condBr(present, lp, la);
+    B.startBlock(lp);
+    const named = B.tmp();
+    B.line(`${named} = fcmp one double ${raw}, ${f64Lit(0)}`);
+    B.condBr(named, ls, lb);
+    B.startBlock(ls);
+    host.declare(`declare ptr @scr_process_stdin_raw_mode_name()`);
+    const name = B.tmp();
+    B.line(`${name} = call ptr @scr_process_stdin_raw_mode_name()`);
+    B.line(
+      `store ptr ${host.unionNewOwned(e.type.unionId, strTag, { name, type: STRING })}, ptr ${slot}`,
+    );
+    B.br(lj);
+    B.startBlock(lb);
+    B.line(
+      `store ptr ${host.unionNewOwned(e.type.unionId, boolTag, { name: "false", type: BOOL })}, ptr ${slot}`,
+    );
+    B.br(lj);
+    B.startBlock(la);
+    B.line(`store ptr ${host.unitInstanceRef(e.type.unionId, undefTag)}, ptr ${slot}`);
+    B.br(lj);
+    B.startBlock(lj);
+    const mode = B.tmp();
+    B.line(`${mode} = load ptr, ptr ${slot}`);
+    return host.own({ name: mode, type: e.type });
+  }
   if (
     e.fn === "process.envGet" ||
     e.fn === "process.envGetDyn" ||
     e.fn === "process.columns" ||
     e.fn === "process.rows" ||
+    e.fn === "process.columnsOf" ||
+    e.fn === "process.rowsOf" ||
     e.fn === "process.stdinIsRaw"
   ) {
     // getenv(3) / ioctl(TIOCGWINSZ) / termios: the runtime answers a +1
@@ -933,14 +1048,17 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
       B.line(`${raw} = call ptr @${getter}(ptr ${args[0]!.name})`);
       // The dynamic key's ToString (or a key object's toString) can throw;
       // the generic path's post-call check cannot see this hand-emitted call.
-      if (isEnvDyn) host.emitPendingCheck();
+      if (e.fn === "process.envGetDyn") host.emitPendingCheck();
       B.line(`${present} = icmp ne ptr ${raw}, null`);
     } else if (isRaw) {
       host.declare(`declare double @scr_process_stdin_is_raw()`);
       B.line(`${raw} = call double @scr_process_stdin_is_raw()`);
       B.line(`${present} = fcmp oge double ${raw}, ${f64Lit(0)}`);
     } else {
-      const runtimeFn = e.fn === "process.rows" ? "scr_process_rows" : "scr_process_columns";
+      const runtimeFn =
+        e.fn === "process.rows" || e.fn === "process.rowsOf"
+          ? "scr_process_rows"
+          : "scr_process_columns";
       host.declare(`declare double @${runtimeFn}(double)`);
       B.line(`${raw} = call double @${runtimeFn}(double ${args[0]!.name})`);
       B.line(`${present} = fcmp oge double ${raw}, ${f64Lit(0)}`);
@@ -1008,7 +1126,11 @@ export function emitErrorsEventsLibCall(host: LlvmEmitterContext, e: LibCallExpr
         fn.sourceName !== undefined &&
         !host.unframedFunctions.has(fn.name)
       )
-        through = host.cstr(frameText(fn.sourceName, host.emittedSourceFile(fn.loc.file)));
+        // A frame without positions holds its name and file, not a line
+        // (emit-function.ts), so the trim compares the interned name.
+        through = host.namedFrame(fn)
+          ? host.cstr(fn.sourceName)
+          : host.cstr(frameText(fn.sourceName, host.emittedSourceFile(fn.loc.file)));
     }
     host.declare(`declare void @scr_error_capture_stack_trace(ptr, ptr, i1)`);
     B.line(

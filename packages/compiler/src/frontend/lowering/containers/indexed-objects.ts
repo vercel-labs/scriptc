@@ -1,4 +1,8 @@
-import { lowerWrapperToObject, programCreatesWrappers } from "../primitive-wrappers.js";
+import {
+  lowerWrapperToObject,
+  programCreatesWrappers,
+  STATIC_WRAPPER_KIND,
+} from "../primitive-wrappers.js";
 import { keyedHelperName } from "../stable-names.js";
 import { COPY_HELPERS } from "../width-lift.js";
 import { nullProtoRecordShape, recordNullProtoTest } from "../null-prototype.js";
@@ -58,10 +62,15 @@ export function lowerObjectConstructor(
   // ToObject of a value that may be a primitive, once the program creates
   // wrapper objects (programCreatesWrappers counts this very call).
   if (
-    ["dyn", "string", "f64", "bool"].includes(value.type.kind) &&
+    ["dyn", "string", "f64", "bool", "bigint", "symbol"].includes(value.type.kind) &&
     (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
   )
-    return lowerWrapperToObject(lowerer, lowerer.coerceToExpected(value, DYN), loc);
+    return lowerWrapperToObject(
+      lowerer,
+      lowerer.coerceToExpected(value, DYN),
+      loc,
+      STATIC_WRAPPER_KIND[value.type.kind] ?? null,
+    );
   if (value.kind === "dynObjLit" || value.kind === "dynArrLit") return value;
   if (
     [
@@ -925,7 +934,11 @@ export function recordOvfCapturePlan(
   // Recursive shapes re-enter their own pair through a field: assume the
   // pair is coercible while the outer plan checks its other fields (the
   // same rule recordWidthPlan applies).
-  if (lowerer.coercions.planning.has(planningKey))
+  if (lowerer.coercions.planning.has(planningKey)) {
+    // A result computed from this optimistic "assume the pair coerces"
+    // answer is only valid while that assumption holds; taint the memo so a
+    // failed trial's overflow plan is not reused across sibling union arms.
+    lowerer.coercions.planningHits++;
     return {
       inits: [],
       fieldLifts: new Map(),
@@ -933,6 +946,7 @@ export function recordOvfCapturePlan(
       consumed: new Set(),
       ovfLift: null,
     };
+  }
   lowerer.coercions.planning.add(planningKey);
   try {
     const fIv = from.indexValue ?? null;
@@ -1923,7 +1937,17 @@ export function lowerObjectAssignIndexShape(
 /** One contributor of a pure-index-record MERGE literal: a full spread of
  * an index-signature record, or one explicit key. */
 export type IndexMergeContributor =
-  | { kind: "spread"; shapeId: string; value: IrExpr }
+  | {
+      kind: "spread";
+      shapeId: string;
+      value: IrExpr;
+      /** The source may hold the record or nothing (`Row | undefined`, a
+       * declared record with required fields, so no empty value of its
+       * shape exists): `value` is that union, and the helper writes the
+       * record's keys only when the value holds the record. CopyDataProperties
+       * spreads nothing for a nullish source. */
+      maybeAbsent?: { unionId: string; recordTag: number; undefinedTag: number };
+    }
   | { kind: "field"; name: string; value: IrExpr }
   /** A RUNTIME-keyed property (`{ ...m, ["a" + "b"]: v }`, `{ [K]: v }`
    * over a runtime string K): the key is its own helper argument, passed
@@ -2050,7 +2074,7 @@ export function lowerIndexMergeHelper(
     contributors
       .map((c) =>
         c.kind === "spread"
-          ? `s${c.shapeId}`
+          ? `s${c.shapeId}${c.maybeAbsent ? "?" : ""}`
           : c.kind === "condField"
             ? `c${c.name}`
             : c.kind === "keyedField"
@@ -2147,9 +2171,47 @@ export function lowerIndexMergeHelper(
     const from = lowerer.shapes.get(plan.shapeId)!;
     const fromT: IrType = { kind: "record", shapeId: plan.shapeId };
     const sid = `s.${ci}`;
-    params.push({ localId: sid, name: `s${ci}`, type: fromT });
-    locals.push({ id: sid, name: `s${ci}`, type: fromT, mutable: false });
-    const sRef = varRef(sid, fromT, loc);
+    // A source that may hold nothing arrives as its `Record | undefined`
+    // union; the record's keys copy only when the value holds the record.
+    const paramT: IrType = c.maybeAbsent ? c.value.type : fromT;
+    params.push({ localId: sid, name: `s${ci}`, type: paramT });
+    locals.push({ id: sid, name: `s${ci}`, type: paramT, mutable: false });
+    const heldRef = varRef(sid, paramT, loc);
+    const sRef: IrExpr =
+      c.maybeAbsent === undefined
+        ? heldRef
+        : {
+            kind: "unionNarrow",
+            unionId: c.maybeAbsent.unionId,
+            tag: c.maybeAbsent.recordTag,
+            value: heldRef,
+            type: fromT,
+            loc,
+          };
+    // The statements one present source contributes, in order: guarded
+    // below so a nullish source contributes none.
+    const present: IrStmt[] = [];
+    const emit = (): void => {
+      if (c.maybeAbsent === undefined) {
+        body.push(...present);
+        return;
+      }
+      body.push({
+        kind: "if",
+        cond: {
+          kind: "unionIsTag",
+          unionId: c.maybeAbsent.unionId,
+          tag: c.maybeAbsent.undefinedTag,
+          negated: true,
+          value: heldRef,
+          type: BOOL,
+          loc,
+        },
+        then: present,
+        else_: null,
+        loc,
+      });
+    };
     // A FIXED-shape source: each declared field keyed-writes through its
     // own planned lift (absent optionals skip — the unset convention);
     // no overflow exists to walk.
@@ -2326,7 +2388,8 @@ export function lowerIndexMergeHelper(
           { kind: "if", cond: recordSourceTest(sRef, loc), then: fromView, else_: fields, loc },
         ];
       });
-      body.push(group);
+      present.push(group);
+      emit();
       return;
     }
     const fIv = from.indexValue!;
@@ -2363,7 +2426,7 @@ export function lowerIndexMergeHelper(
         overflowOnly: true,
         loc,
       };
-      body.push(
+      present.push(
         utag >= 0 && ff.type.kind === "union"
           ? {
               kind: "if",
@@ -2384,7 +2447,7 @@ export function lowerIndexMergeHelper(
       { id: iv, name: `i${n}`, type: F64, mutable: true },
       { id: kv, name: `k${n}`, type: STRING, mutable: false },
     );
-    body.push(
+    present.push(
       {
         kind: "varDecl",
         localId: ks,
@@ -2456,6 +2519,7 @@ export function lowerIndexMergeHelper(
         loc,
       },
     );
+    emit();
   });
   body.push({ kind: "return", value: outRef, loc });
   lowerer.liftedFns.push({ name, params, returnType: toT, locals, body, loc });

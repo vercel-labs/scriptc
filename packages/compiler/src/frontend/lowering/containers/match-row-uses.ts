@@ -180,13 +180,17 @@ function forOfReadsByElements(
   if (!ts.isIdentifier(decl.name)) return false;
   const symbol = lowerer.resolveValueSymbol(decl.name);
   if (!symbol || !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) return false;
+  const scope = enclosingFunction(loop);
   return usesOf(lowerer, decl.name, symbol).every((use) => {
-    const parent = outerValue(use).parent;
+    // Property lowering reads the companion only for a bare receiver in this function.
+    const parent = use.parent;
     if (
       companion &&
       ts.isPropertyAccessExpression(parent) &&
+      parent.expression === use &&
       parent.name.text === "index" &&
       parent.questionDotToken === undefined &&
+      enclosingFunction(use) === scope &&
       isValueRead(parent)
     )
       return true;

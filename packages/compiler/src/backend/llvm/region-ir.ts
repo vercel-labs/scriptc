@@ -129,6 +129,7 @@ export function transparent(child: Node, parent: Node | undefined): boolean {
       return same(parent.result, child);
     case "unionWrap":
     case "unionRetype":
+    case "arrayRetype":
     case "unionNarrow":
     case "upcast":
     case "downcast":

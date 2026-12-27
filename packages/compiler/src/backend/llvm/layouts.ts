@@ -33,7 +33,7 @@ export function emitLlvmLayouts(
     classObjects,
     functions,
     llType,
-    mod.workers === true || mod.lib?.threadInstances === true,
+    host.threadLocalCode === true,
   );
   // This stage's definitions are spliced into the full module by
   // self-hosting consumers, so they carry the same entry alignment the

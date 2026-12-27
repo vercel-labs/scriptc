@@ -146,9 +146,14 @@ static const ScrZlibCodec scr_brotli_codec = {
 
 /* ── lib/zlib.js Brotli() ──────────────────────────────────────────── */
 
-static const ScrDyn *scr_brotli_opt(const ScrDyn *opts, const char *key) {
-  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return NULL;
-  return scr_dyn_obj_get((ScrDyn *)opts, key, strlen(key));
+/* `opts.params` and `opts.dictionary` are ordinary property reads: a getter
+ * runs with the option object as `this`, a member inherited from the
+ * prototype answers, and a missing one reads undefined. *out is +1 (the
+ * undefined value when absent); false means a getter threw and its exception
+ * is pending. NULL opts reads nothing, as Node's `if (opts)` does. */
+static bool scr_brotli_option(const ScrDyn *opts, const char *key, size_t key_len, ScrDyn **out) {
+  *out = opts == NULL ? NULL : scr_dyn_option_read(opts, key, key_len);
+  return opts == NULL || *out != NULL;
 }
 
 /* Uint32Array element assignment: ToUint32 of a number or boolean. */
@@ -173,53 +178,109 @@ static void scr_brotli_invalid_param(const ScrStr *key) {
   free(message);
 }
 
-/* opts.params: each own key must name a parameter (0..8) once, and each
- * value must be a number or boolean. */
-static bool scr_brotli_params(const ScrDyn *params, uint32_t values[SCR_BROTLI_PARAMS]) {
+/* `opts.params[key]`, the element read Node's loop performs at that key: a
+ * string answers its UTF-16 code unit when the key is the canonical index
+ * (Object.keys of a string names its indices, but a getter may hand back a
+ * string after an object whose key was `"00"`, which no string element
+ * answers), a typed array its element, and every other value the ordinary
+ * member read, so a getter runs and a Proxy's get trap answers. +1, or NULL
+ * with the exception pending. */
+static ScrDyn *scr_brotli_param_value(const ScrDyn *params, const ScrStr *key, double index) {
+  /* The key named a parameter (0..8), so its canonical spelling is one digit. */
+  if (params->kind == SCR_DYN_STR && key->len == 1) {
+    ScrDyn *unit = scr_dyn_string_index_get(params, index);
+    return unit ? unit : scr_dyn_retain(scr_dyn_undefined());
+  }
+  if (params->kind == SCR_DYN_BYTES) return scr_dyn_bytes_key_get(params, key);
+  return scr_dyn_option_read(params, key->data, key->len);
+}
+
+/* Node's member read on a nullish base: TypeError "Cannot read properties
+ * of null (reading '<key>')". */
+static void scr_brotli_nullish_read(const ScrDyn *base, const ScrStr *key) {
+  static const char head[] = "Cannot read properties of ";
+  static const char mid[] = " (reading '";
+  const char *kind = base->kind == SCR_DYN_NULL ? "null" : "undefined";
+  size_t kind_len = strlen(kind);
+  size_t len = sizeof head - 1 + kind_len + sizeof mid - 1 + key->len + 2;
+  char *message = malloc(len);
+  if (!message) scr_brotli_oom();
+  char *at = message;
+  memcpy(at, head, sizeof head - 1);
+  at += sizeof head - 1;
+  memcpy(at, kind, kind_len);
+  at += kind_len;
+  memcpy(at, mid, sizeof mid - 1);
+  at += sizeof mid - 1;
+  memcpy(at, key->data, key->len);
+  at += key->len;
+  memcpy(at, "')", 2);
+  scr_throw_error_msg(SCR_ERR_TYPE, message, len);
+  free(message);
+}
+
+/* A fresh `opts.params[key]`: `opts.params` is read again and indexed with
+ * the original key. The index is not optional, so a nullish `opts.params`
+ * throws Node's property-read TypeError instead of reading undefined. +1, or
+ * NULL with the exception pending. */
+static ScrDyn *scr_brotli_param_reread(const ScrDyn *opts, const ScrStr *key, double index) {
+  ScrDyn *params = scr_dyn_option_read(opts, "params", sizeof "params" - 1);
+  if (params == NULL) return NULL;
+  ScrDyn *value = NULL;
+  if (params->kind == SCR_DYN_UNDEF || params->kind == SCR_DYN_NULL)
+    scr_brotli_nullish_read(params, key);
+  else
+    value = scr_brotli_param_value(params, key, index);
+  scr_dyn_release(params);
+  return value;
+}
+
+/* `opts.params`, read at every point lib/zlib.js Brotli() reads it: once for
+ * the `if (opts?.params)` truthiness check, once as the Object.keys
+ * argument, and once per `opts.params[key]` (and again for the value a type
+ * error names). Each read is a fresh ordinary property read, so a getter
+ * runs once per observation and its throw lands where Node's does. Every key
+ * Object.keys visits must name a parameter (0..8) once, and each value must
+ * be a number or boolean. */
+static bool scr_brotli_params(const ScrDyn *opts, uint32_t values[SCR_BROTLI_PARAMS]) {
   for (size_t i = 0; i < SCR_BROTLI_PARAMS; i++) values[i] = SCR_BROTLI_UNSET;
-  if (params == NULL || !scr_dyn_truthy(params)) return true;
-  ScrDyn *view = params->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(params) : NULL;
-  if (scr_exc_pending()) return false;
-  const ScrDyn *p = view ? view : params;
-  if (p->kind == SCR_DYN_STR) {
-    /* Object.keys of a string names its indices; the first value is a
-     * one-character string, which the type check rejects. */
-    ScrStr *first = scr_str_new(p->v.str->data, 1);
-    ScrDyn *value = scr_dyn_new_str(first);
-    scr_str_release(first);
-    scr_dyn_prop_type_fail("options.params[key]", "of type number", value);
-    scr_dyn_release(value);
-    scr_dyn_release(view);
-    return false;
-  }
-  if (p->kind != SCR_DYN_OBJ && p->kind != SCR_DYN_ARR) {
-    scr_dyn_release(view);
-    return true;
-  }
-  ScrDyn *keys = scr_dyn_own_keys(p);
-  bool ok = keys != NULL;
-  size_t count = ok && keys->kind == SCR_DYN_ARR ? keys->v.arr.len : 0;
+  if (opts == NULL) return true;
+  ScrDyn *gate = scr_dyn_option_read(opts, "params", sizeof "params" - 1);
+  if (gate == NULL) return false;
+  bool named = scr_dyn_truthy(gate);
+  scr_dyn_release(gate);
+  if (!named) return true;
+  ScrDyn *params = scr_dyn_option_read(opts, "params", sizeof "params" - 1);
+  if (params == NULL) return false;
+  ScrDyn *keys = scr_dyn_obj_keys(params);
+  scr_dyn_release(params);
+  if (keys == NULL) return false;
+  bool ok = keys->kind == SCR_DYN_ARR;
+  size_t count = ok ? keys->v.arr.len : 0;
   for (size_t i = 0; ok && i < count; i++) {
     const ScrDyn *key = keys->v.arr.items[i];
     if (key->kind != SCR_DYN_STR) continue;
     double index = NAN;
-    if (!scr_dyn_number_coerce_js(key, &index)) {
-      ok = false;
-      break;
-    }
-    if (isnan(index) || index < 0 || index > SCR_BROTLI_PARAMS - 1 || trunc(index) != index ||
+    if (!scr_dyn_number_coerce_js(key, &index) || isnan(index) || index < 0 ||
+        index > SCR_BROTLI_PARAMS - 1 || trunc(index) != index ||
         values[(int)index] != SCR_BROTLI_UNSET) {
       scr_brotli_invalid_param(key->v.str);
       ok = false;
       break;
     }
-    ScrDyn *value = scr_dyn_obj_read(p, key->v.str->data, key->v.str->len);
-    if (!value) {
+    ScrDyn *value = scr_brotli_param_reread(opts, key->v.str, index);
+    if (value == NULL) {
       ok = false;
       break;
     }
     if (value->kind != SCR_DYN_NUM && value->kind != SCR_DYN_BOOL) {
-      scr_dyn_prop_type_fail("options.params[key]", "of type number", value);
+      /* ERR_INVALID_ARG_TYPE names a fresh `opts.params[key]`: when that read
+       * throws, its exception replaces the type error, as in Node. */
+      ScrDyn *shown = scr_brotli_param_reread(opts, key->v.str, index);
+      if (shown != NULL) {
+        scr_dyn_prop_type_fail("options.params[key]", "of type number", shown);
+        scr_dyn_release(shown);
+      }
       scr_dyn_release(value);
       ok = false;
       break;
@@ -228,7 +289,6 @@ static bool scr_brotli_params(const ScrDyn *params, uint32_t values[SCR_BROTLI_P
     scr_dyn_release(value);
   }
   scr_dyn_release(keys);
-  scr_dyn_release(view);
   return ok;
 }
 
@@ -270,10 +330,14 @@ static bool scr_brotli_options_object(int mode, const ScrDyn *opts, ScrZlibOptio
   out->finish_flush = BROTLI_OPERATION_FINISH;
   out->max_output = 9007199254740991.0;
   uint32_t params[SCR_BROTLI_PARAMS];
-  if (!scr_brotli_params(scr_brotli_opt(opts, "params"), params)) return false;
+  if (!scr_brotli_params(opts, params)) return false;
   unsigned char *dict;
   size_t dict_len;
-  if (!scr_brotli_dictionary(scr_brotli_opt(opts, "dictionary"), &dict, &dict_len)) return false;
+  ScrDyn *dictionary_value = NULL;
+  if (!scr_brotli_option(opts, "dictionary", sizeof "dictionary" - 1, &dictionary_value)) return false;
+  bool dict_ok = scr_brotli_dictionary(dictionary_value, &dict, &dict_len);
+  scr_dyn_release(dictionary_value);
+  if (!dict_ok) return false;
   ScrBrotli *b = calloc(1, sizeof *b);
   if (!b) scr_brotli_oom();
   b->encode = mode == SCR_BROTLI_ENCODE;
@@ -293,9 +357,25 @@ static bool scr_brotli_options_object(int mode, const ScrDyn *opts, ScrZlibOptio
   }
   out->codec_state = b;
   out->codec_state_free = scr_brotli_free;
-  /* ZlibBase's `if (opts)`: a falsy value reads no more options. */
+  /* ZlibBase's `if (opts)`: a falsy value reads no more options. A getter
+   * read above can adopt the option bag in place as a typed reference
+   * (scr_dyn_decl_become), whose members the base parser's own-member read
+   * does not answer; hand it the bag's current representation instead. */
   if (opts == NULL || !scr_dyn_truthy(opts)) return true;
-  return scr_zlib_base_options(opts, BROTLI_OPERATION_EMIT_METADATA, out);
+  const ScrDyn *base = opts;
+  ScrDyn *view = NULL;
+  if (opts->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize(opts);
+    if (view == NULL || scr_exc_pending()) {
+      scr_dyn_release(view);
+      scr_zlib_options_drop(out);
+      return false;
+    }
+    base = view;
+  }
+  bool ok = scr_zlib_base_options(base, BROTLI_OPERATION_EMIT_METADATA, out);
+  scr_dyn_release(view);
+  return ok;
 }
 
 /* A typed options object is read through its materialized view. */

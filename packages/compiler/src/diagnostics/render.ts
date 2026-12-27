@@ -37,6 +37,19 @@ function lineIndex(text: string): LineIndex {
   return { lines: text.split("\n"), lineStarts };
 }
 
+/** How many characters of the source-shadow ranges in `inserted` fall inside
+ * [from, to), so a column can be counted over the file as written. */
+function insertedIn(
+  inserted: readonly (readonly [start: number, length: number])[],
+  from: number,
+  to: number,
+): number {
+  let n = 0;
+  for (const [start, length] of inserted)
+    n += Math.max(0, Math.min(to, start + length) - Math.max(from, start));
+  return n;
+}
+
 const RED = "\x1b[31m";
 const YELLOW = "\x1b[33m";
 const CYAN = "\x1b[36m";
@@ -70,12 +83,6 @@ export function renderDiagnostic(
     // What a source shadow inserted into the frame's lines is left out: the
     // column and the lines are the file's as written.
     const inserted = diag.inserted ?? [];
-    const insertedIn = (from: number, to: number): number => {
-      let n = 0;
-      for (const [start, length] of inserted)
-        n += Math.max(0, Math.min(to, start + length) - Math.max(from, start));
-      return n;
-    };
     const written = (n: number): string | undefined => {
       let text = lines[n - 1];
       if (text === undefined || inserted.length === 0) return text;
@@ -87,8 +94,15 @@ export function renderDiagnostic(
       }
       return text;
     };
-    colNum = diag.loc.start - lineStarts[lo]! - insertedIn(lineStarts[lo]!, diag.loc.start) + 1;
-    const spanLength = diag.loc.end - diag.loc.start - insertedIn(diag.loc.start, diag.loc.end);
+    // A diagnostic can point before the file's first character (a synthetic
+    // -1 offset), which puts its one-based column at 0: the header and the
+    // frame both start at column 1.
+    colNum = Math.max(
+      1,
+      diag.loc.start - lineStarts[lo]! - insertedIn(inserted, lineStarts[lo]!, diag.loc.start) + 1,
+    );
+    const spanLength =
+      diag.loc.end - diag.loc.start - insertedIn(inserted, diag.loc.start, diag.loc.end);
 
     const lineText = written(lineNum) ?? "";
     // The window every frame line shows: the whole line, or for a long
@@ -112,7 +126,7 @@ export function renderDiagnostic(
     };
     emitLine(lineNum - 1);
     emitLine(lineNum);
-    const caretCol = colNum - 1 - windowStart + (windowStart > 0 ? 1 : 0);
+    const caretCol = Math.max(0, colNum - 1 - windowStart + (windowStart > 0 ? 1 : 0));
     const visibleEnd =
       windowStart === 0 && lineText.length <= FRAME_MAX_WIDTH
         ? lineText.length
@@ -187,11 +201,12 @@ export function renderDiagnostics(
 /** Divergence warnings after a successful build: the rendered sites plus a
  * one-line count, on stderr. */
 /** The warning severities: the divergence band (SC6xxx), where the program
- * compiles and the site can behave differently from Node, and unknown
- * settings in the project's scriptc configuration (SC8004), which builds do
- * not use. */
+ * compiles and the site can behave differently from Node, unknown settings
+ * in the project's scriptc configuration (SC8004), which builds do not use,
+ * a manifest binding the program does not declare (SC5005), and type patches
+ * that did not apply (SC8030–SC8033). */
 export function isWarningCode(code: string): boolean {
-  return /^SC6\d{3}$/.test(code) || code === "SC8004" || isTypePatchCode(code);
+  return /^SC6\d{3}$/.test(code) || code === "SC8004" || code === "SC5005" || isTypePatchCode(code);
 }
 
 /** A build's type patch warnings (SC8030–SC8033). */
@@ -231,9 +246,10 @@ export function renderStartupWarnings(
   sourceTextByFile: Map<string, string>,
   opts: RenderOptions = {},
 ): string {
+  const n = diags.length;
   return (
     renderDiagnostics([...diags], sourceTextByFile, opts) +
-    "\n\n1 warning: the program compiled, but it fails at start-up, as it does under Node."
+    `\n\n${n} warning${n === 1 ? "" : "s"}: the program compiled, but it fails at start-up, as it does under Node.`
   );
 }
 
@@ -267,7 +283,8 @@ export function renderDeferredWarnings(
         if (lineStarts[mid]! <= d.loc.start) lo = mid;
         else hi = mid - 1;
       }
-      at = `:${lo + 1}:${d.loc.start - lineStarts[lo]! + 1}`;
+      const inserted = d.inserted ?? [];
+      at = `:${lo + 1}:${d.loc.start - lineStarts[lo]! - insertedIn(inserted, lineStarts[lo]!, d.loc.start) + 1}`;
     }
     // A TypeScript statement's warning wraps the refusal; print the refusal.
     const wrapped =

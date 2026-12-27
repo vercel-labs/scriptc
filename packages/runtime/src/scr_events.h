@@ -73,11 +73,19 @@ void scr_exit_thunk_code(ScrClosure *cb, double code);
  * object (+1). Its callbacks run from process listeners this unit installs
  * on the first registration for each event. */
 ScrDyn *scr_process_finalization(void);
+/* Registers a resize (SIGWINCH) listener for process stdio fd 1 or 2; the
+ * emitter's static onResize call (lib-process.ts), which moves the closure. */
+void scr_stdio_on_resize_static(double fd, ScrClosure *cb, bool once);
 void scr_stdin_on_data(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *), bool once);
 /* A string 'data' listener (moves cb): receives each chunk decoded by the
  * stdin's setEncoding decoder; with no encoding set, a delivery throws
  * the setEncoding-state TypeError instead (Node would pass a Buffer). */
 void scr_stdin_on_data_str(ScrClosure *cb, void (*fn)(ScrClosure *, ScrStr *), bool once);
+/* A 'data' listener whose chunk is a checked-dynamic value (moves cb):
+ * bytes arrive through fn and, once setEncoding ran, decoded strings
+ * through str_fn; each adapter boxes what it receives. */
+void scr_stdin_on_data_dyn(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *),
+                           void (*str_fn)(ScrClosure *, ScrStr *), bool once);
 /* process.stdin.setEncoding: the canonical encoding (borrowed). */
 void scr_stdin_set_encoding(ScrStr *enc);
 void scr_stdin_data_thunk_str(ScrClosure *cb, ScrStr *text);

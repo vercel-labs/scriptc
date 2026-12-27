@@ -563,6 +563,10 @@ ScrDyn *scr_dyn_using_method(const ScrDyn *value, bool async) {
   return record;
 }
 
+bool scr_dyn_using_sync_fallback(const ScrDyn *method) {
+  return method->kind == SCR_DYN_ARR && method->v.arr.items[1]->v.b;
+}
+
 ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value) {
   if (method->kind == SCR_DYN_UNDEF) return scr_dyn_retain(scr_dyn_undefined());
   bool sync_fallback = false;
@@ -669,7 +673,7 @@ static void scr_ds_push(ScrDisposableStack *s, ScrDyn *value, ScrDyn *method, un
 
 /* V8's rendering of a value in a TypeError: primitives by ToString,
  * arrays as [object Array], other objects as #<Constructor>. */
-static void scr_ds_put_value(ScrJsonBuf *b, const ScrDyn *value) {
+void scr_ds_put_value(ScrJsonBuf *b, const ScrDyn *value) {
   switch (value->kind) {
   case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); return;
   case SCR_DYN_NULL: scr_jb_puts(b, "null"); return;
@@ -750,7 +754,7 @@ static ScrDisposableStack *scr_ds_receiver(const ScrDyn *self, const char *name,
   return s;
 }
 
-static bool scr_ds_callable(const ScrDyn *value) {
+bool scr_disposable_callable(const ScrDyn *value) {
   if (scr_using_typeof_is(value, "function", 8)) return true;
   ScrJsonBuf message;
   scr_jb_init(&message);
@@ -779,14 +783,14 @@ bool scr_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value,
 
 bool scr_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *on_dispose) {
   ScrDisposableStack *s = scr_ds_receiver(stack, "adopt", false, true);
-  if (!s || !scr_ds_callable(on_dispose)) return false;
+  if (!s || !scr_disposable_callable(on_dispose)) return false;
   scr_ds_push(s, scr_dyn_retain((ScrDyn *)value), scr_dyn_retain((ScrDyn *)on_dispose), SCR_DS_ADOPT);
   return true;
 }
 
 static bool scr_disposable_stack_defer(const ScrDyn *stack, const ScrDyn *on_dispose) {
   ScrDisposableStack *s = scr_ds_receiver(stack, "defer", false, true);
-  if (!s || !scr_ds_callable(on_dispose)) return false;
+  if (!s || !scr_disposable_callable(on_dispose)) return false;
   scr_ds_push(s, NULL, scr_dyn_retain((ScrDyn *)on_dispose), SCR_DS_DEFER);
   return true;
 }
@@ -907,16 +911,22 @@ static bool scr_ds_set(void *ptr, const char *key, size_t len, const ScrDyn *val
   return false;
 }
 
-/* [Symbol.dispose] is the dispose method itself, as in Node. */
+/* [Symbol.dispose] is the dispose method itself, and [Symbol.toStringTag]
+ * the class name, as DisposableStack.prototype carries both in Node. */
 static ScrDyn *scr_ds_symbol_get(void *ptr, const ScrDyn *key) {
   (void)ptr;
   if (key->kind != SCR_DYN_SYMBOL) return NULL;
-  ScrStr *name = scr_str_new("dispose", 7);
-  ScrSym *dispose = scr_sym_well_known(name);
-  scr_str_release(name);
-  bool match = key->v.symbol.value == dispose;
-  scr_sym_release(dispose);
-  return match ? scr_ds_method_value(SCR_DS_M_DISPOSE) : NULL;
+  if (scr_dyn_is_dispose_symbol(key)) return scr_ds_method_value(SCR_DS_M_DISPOSE);
+  const ScrDyn *tag = scr_dyn_to_string_tag_symbol();
+  if (tag && key->v.symbol.value == tag->v.symbol.value) {
+    /* scr_dyn_new_str retains the string: the box owns the answer's only
+     * reference, so the read releases the one scr_str_new made here. */
+    ScrStr *text = scr_str_new("DisposableStack", 15);
+    ScrDyn *value = scr_dyn_new_str(text);
+    scr_str_release(text);
+    return value;
+  }
+  return NULL;
 }
 
 static ScrDyn *scr_ds_inspect_view(void *ptr) {
@@ -938,6 +948,7 @@ static const ScrDynHandleOps scr_ds_ops = {
     .get = scr_ds_get,
     .set = scr_ds_set,
     .inspect_view = scr_ds_inspect_view,
+    .to_string_tag = "DisposableStack",
     .json_empty_object = true,
     .inspect_view_empty = true,
     .symbol_get = scr_ds_symbol_get,

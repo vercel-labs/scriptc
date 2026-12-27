@@ -140,6 +140,15 @@ declare namespace WebAssembly {
     new (message?: string): CompileError;
     (message?: string): CompileError;
   };
+  interface Exception {
+    stack?: any;
+    getArg(tag: Tag, index: number): any;
+    is(tag: Tag): boolean;
+  }
+  var Exception: {
+    prototype: Exception;
+    new (tag: Tag, payload: ArrayLike<unknown>, options?: ExceptionOptions): Exception;
+  };
   interface Global<T extends ValueType = ValueType> {
     value: ValueTypeMap[T];
     valueOf(): ValueTypeMap[T];
@@ -186,6 +195,17 @@ declare namespace WebAssembly {
     new (message?: string): RuntimeError;
     (message?: string): RuntimeError;
   };
+  interface SuspendError extends Error {}
+  var SuspendError: {
+    prototype: SuspendError;
+    new (message?: string): SuspendError;
+    (message?: string): SuspendError;
+  };
+  interface Suspending {}
+  var Suspending: {
+    prototype: Suspending;
+    new (func: Function): Suspending;
+  };
   interface Table {
     readonly length: number;
     get(index: number): any;
@@ -196,6 +216,14 @@ declare namespace WebAssembly {
     prototype: Table;
     new (descriptor: TableDescriptor, value?: any): Table;
   };
+  interface Tag {}
+  var Tag: {
+    prototype: Tag;
+    new (type: TagType): Tag;
+  };
+  interface ExceptionOptions {
+    traceStack?: boolean;
+  }
   interface GlobalDescriptor<T extends ValueType = ValueType> {
     mutable?: boolean;
     value: T;
@@ -213,6 +241,9 @@ declare namespace WebAssembly {
     kind: ImportExportKind;
     module: string;
     name: string;
+  }
+  interface TagType {
+    parameters: ValueType[];
   }
   interface TableDescriptor {
     element: TableKind;
@@ -252,4 +283,5 @@ declare namespace WebAssembly {
     importObject?: Imports,
   ): Promise<WebAssemblyInstantiatedSource>;
   function validate(bytes: BufferSource): boolean;
+  function promising(func: Function): Function;
 }

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/process-no-warnings-share-env-online.ts"
+ ],
+ "diags": []
+}

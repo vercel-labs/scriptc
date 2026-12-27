@@ -732,6 +732,10 @@ export function runsOverDynamicReceiver(
   );
 }
 
+/** Installed-method values being built: classMethodValue asks the
+ * reflective path first, which asks it back. */
+const installedValuesInProgress = new Set<string>();
+
 function reflectedMethodValue(
   lowerer: Lowerer,
   info: ClassInfo,
@@ -739,6 +743,38 @@ function reflectedMethodValue(
   staticMethod: boolean,
   tableValue = false,
 ): IrExpr | null {
+  // A member a linked module installed on the prototype
+  // (prototype-augmentation.ts): its body is the installed function, and
+  // its value is the ordinary method thunk over `%C.method`.
+  if (!staticMethod) {
+    const installed = info.installedMethods?.get(method);
+    if (installed !== undefined) {
+      // Written as its own statements rather than
+      // `(x ??= new Map()).get(...)`: the self-hosted frontend fences a Map
+      // method call on a receiver it cannot prove is a map, and this
+      // compiler compiles its own source.
+      let cachedValues = info.prototypeMethodValues;
+      if (cachedValues === undefined) {
+        cachedValues = new Map();
+        info.prototypeMethodValues = cachedValues;
+      }
+      const cached = cachedValues.get(method);
+      if (cached !== undefined) return cached;
+      const key = `${info.def.name}\0${method}`;
+      if (!installedValuesInProgress.has(key)) {
+        installedValuesInProgress.add(key);
+        try {
+          const value = classMethodValue(lowerer, installed, info, method, locOf(installed));
+          if (value !== null) {
+            cachedValues.set(method, value);
+            return value;
+          }
+        } finally {
+          installedValuesInProgress.delete(key);
+        }
+      }
+    }
+  }
   const existing = (
     tableValue
       ? info.staticTableMethodValues

@@ -1392,14 +1392,20 @@ test("Node islands (report-only): one package per class, gap islands first", asy
   await expect(report(entry)).toMatchFileSnapshot("__snapshots__/coverage-node-islands.txt");
   const { coverage, sourceTexts } = analyze(entry);
   const islands = coverage.nodeIslands!;
+  // ni-gap compiles statically on this branch (its builtin-alias escape runs
+  // like Node); a package whose code generates code from strings still
+  // diverges (SC6010: it throws where Node compiles), so ni-eval stays a
+  // would-be runtime island even though the build does not refuse it.
   expect(islands.islands.map((i) => [i.package, i.class])).toEqual([
-    ["ni-gap", "gap"],
     ["ni-eval", "runtime"],
     ["ni-ctor", "object-model"],
     ["ni-bundled", "packaging"],
   ]);
+  // ni-gap compiles like Node now, so it is a native package of the program
+  // with no island of its own.
   expect(islands.packages.map((p) => [p.package, p.status, p.islands])).toEqual([
     ["ni-dep", "inside", ["ni-ctor"]],
+    ["ni-gap", "native", []],
     ["ni-typed", "shared", ["ni-ctor"]],
   ]);
   await expect(
@@ -1412,7 +1418,6 @@ test("Node islands (report-only): one package per class, gap islands first", asy
   const envelope = coverageEnvelope(coverage, { compilerVersion: "test", sourceTexts });
   expect(envelope.nodeIslands?.mode).toBe("would-be");
   expect(envelope.nodeIslands?.islands.map((i) => [i.package, i.class, i.at?.line])).toEqual([
-    ["ni-gap", "gap", 7],
     ["ni-eval", "runtime", 4],
     ["ni-ctor", "object-model", 26],
     ["ni-bundled", "packaging", undefined],
@@ -1421,7 +1426,10 @@ test("Node islands (report-only): one package per class, gap islands first", asy
   // ni-bundled with SC2013, and nothing else); the island gates fail on
   // the would-be islands.
   expect(coverage.diagnostics.every((d) => d.code === "SC2013")).toBe(true);
-  expect(coveragePasses(coverage, "island-gaps")).toBe(false);
+  // No package is a gap island on this branch: the builtin-alias escape
+  // compiles and runs like Node, so the gap gate passes; the would-be
+  // runtime island (ni-eval) still fails the islands gate.
+  expect(coveragePasses(coverage, "island-gaps")).toBe(true);
   expect(coveragePasses(coverage, "node-islands")).toBe(false);
 });
 
@@ -1557,7 +1565,6 @@ test("Node island policy from the command line: native, forced, off", () => {
   // compiles: its class is the CLI mark, and its own module body contributes
   // no coverage failures, exactly as a build's SC8001 note reports it.
   expect(forced.islands.map((i) => [i.package, i.class, i.decision])).toEqual([
-    ["ni-gap", "gap", "auto"],
     ["ni-ctor", "object-model", "auto"],
     ["ni-bundled", "packaging", "auto"],
     ["ni-typed", "marked", "cli"],
@@ -1571,16 +1578,16 @@ test("Node island policy from the command line: native, forced, off", () => {
       d.loc.file.includes("ni-typed"),
     ),
   ).toEqual([]);
-  expect(forced.violations.map((v) => v.code)).toEqual(["SC8003"]);
+  // ni-eval's only reason is code generated from strings, which compiles
+  // natively and throws where Node compiles it (SC6010): a native mark builds
+  // it rather than failing it as outside the native subset.
+  expect(forced.violations).toEqual([]);
   expect(forced.unknownPackages).toEqual(["not-a-dependency"]);
   const off = analyze(entry, { nodeIslands: { mode: "off" } }).coverage;
   expect(off.nodeIslands!.islands).toEqual([]);
-  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual([
-    "SC8002",
-    "SC8002",
-    "SC8002",
-    "SC8002",
-  ]);
+  // ni-eval (code from strings) compiles natively, so the two packages that
+  // cannot are the violations; the comment on the line above names them.
+  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual(["SC8002", "SC8002"]);
   expect(coveragePasses(off, "island-gaps")).toBe(false);
 });
 

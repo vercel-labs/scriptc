@@ -6,7 +6,8 @@
  * observable results against Node): the C-level contracts — RC accounting
  * of results, catchable throws through the exception cell (replaceAll
  * without /g), capture-group splitting, the CESU-8 pattern re-encoding
- * for non-/u astral patterns, and the UTF-16 buffer round-trip.
+ * for non-/u astral patterns, the UTF-16 buffer round-trip, and the
+ * constructor's first-byte analysis staying linear in the pattern.
  *
  */
 #include "../src/scr_runtime.h"
@@ -15,9 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef SCR_RC_AUDIT
 long scr_str_live_count(void); /* provided by scr_string.c */
+#endif
+
+#ifdef SCR_REGEX_TEST_HOOKS
+extern long scr_first_work_hook; /* defined in scr_regex.c via scr_regex_native.h */
 #endif
 
 static long total = 0, failed = 0;
@@ -574,6 +580,84 @@ static void test_string_replace_one_char(void) {
   scr_str_release(a);
 }
 
+/* Builds `^(?:[a-z][a-z])?` repeated `groups` times followed by `$`,
+ * constructs its RegExp and, when the test hook is compiled in, records the
+ * FIRST-analysis edge relaxations performed by construction in *work. The
+ * caller owns the returned regex. */
+static ScrRegex *build_optional_run(int groups, long *work) {
+  static const char UNIT[] = "(?:[a-z][a-z])?";
+  const size_t unit = sizeof UNIT - 1;
+  char *text = malloc((size_t)groups * unit + 3);
+  if (!text) return NULL;
+  size_t at = 0;
+  text[at++] = '^';
+  for (int i = 0; i < groups; i++) {
+    memcpy(text + at, UNIT, unit);
+    at += unit;
+  }
+  text[at++] = '$';
+  text[at] = '\0';
+  ScrStr *pattern = scr_str_new(text, at);
+  free(text);
+  ScrStr *flags = S("");
+  (void)work;
+#ifdef SCR_REGEX_TEST_HOOKS
+  scr_first_work_hook = 0;
+#endif
+  ScrRegex *re = scr_regex_new(pattern, flags);
+#ifdef SCR_REGEX_TEST_HOOKS
+  if (work) *work = scr_first_work_hook;
+#endif
+  scr_str_release(pattern);
+  scr_str_release(flags);
+  return re;
+}
+
+/* A RegExp whose body is a flat run of optional multi-character groups makes
+ * every split's alternative the rest of the body. Construction walks the FIRST
+ * set of each split, and doing that from scratch per split is quadratic in the
+ * pattern (it quadrupled for every doubling of the group count); the analysis
+ * now memoizes each op's set. Measure the FIRST-analysis edge relaxations at
+ * two sizes of that shape: linear work doubles with the group count, so the
+ * larger run must stay within 2.2x of the smaller. Then check a long run still
+ * matches what it describes: an anchored run of lowercase letters of even
+ * length. */
+static void test_first_set_analysis(void) {
+#ifdef SCR_REGEX_TEST_HOOKS
+  long small = 0, large = 0;
+  ScrRegex *re_small = build_optional_run(2000, &small);
+  ScrRegex *re_large = build_optional_run(4000, &large);
+  check(re_small != NULL && re_large != NULL,
+        "first-set analysis: both runs of optional groups construct");
+  char what[160];
+  snprintf(what, sizeof what,
+           "first-set analysis: edge relaxations stay linear (%ld at 2000 vs %ld at 4000)", small,
+           large);
+  check(small > 0 && large <= small * 22 / 10, what);
+  if (re_small) scr_regex_release(re_small);
+  if (re_large) scr_regex_release(re_large);
+#endif
+
+  enum { GROUPS = 12000 };
+  ScrRegex *re = build_optional_run(GROUPS, NULL);
+  check(re != NULL, "first-set analysis: a long run of optional groups constructs");
+  if (re) {
+    /* Only subjects a greedy pass settles in one linear walk: a failing
+     * match against a long chain of optional groups backtracks through every
+     * split combination, which no engine here tries to make cheap. */
+    ScrStr *even = S("ababababababababababababababababababababababababababababababababababab");
+    check(scr_regex_test(re, even), "first-set analysis: an even-length run matches");
+    scr_str_release(even);
+    ScrStr *empty = S("");
+    check(scr_regex_test(re, empty), "first-set analysis: every group skips on an empty subject");
+    scr_str_release(empty);
+    ScrStr *upper = S("AB");
+    check(!scr_regex_test(re, upper), "first-set analysis: a subject outside the groups does not match");
+    scr_str_release(upper);
+    scr_regex_release(re);
+  }
+}
+
 int main(int argc, char **argv) {
   (void)argc;
   (void)argv;
@@ -598,6 +682,7 @@ int main(int argc, char **argv) {
   test_replace_matcher();
   test_exec_spans();
   test_replace_chars();
+  test_first_set_analysis();
 
 #ifdef SCR_RC_AUDIT
   check(scr_str_live_count() == 0, "no live heap strings at exit (RC audit)");

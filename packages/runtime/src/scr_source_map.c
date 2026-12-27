@@ -394,8 +394,10 @@ static ScrDyn *scr_source_map_entry_answer(const ScrSourceMapRange *range) {
   return answer;
 }
 
-static double scr_source_map_argument(ScrDyn *const *args, size_t argc, size_t index) {
-  return scr_dyn_number_coerce(index < argc ? args[index] : scr_dyn_undefined());
+/* ToNumber of one call argument; false with the exception pending when a
+ * conversion hook throws, so the caller stops before reading the next one. */
+static bool scr_source_map_argument(ScrDyn *const *args, size_t argc, size_t index, double *out) {
+  return scr_dyn_number_coerce_js(index < argc ? args[index] : scr_dyn_undefined(), out);
 }
 
 /* findOrigin's answer: the entry's origin with the call site's offset added
@@ -440,14 +442,21 @@ static ScrDyn *scr_source_map_invoke(void *ptr, ScrDyn *self, const char *method
     scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, NULL);
     return NULL;
   }
-  if (strcmp(method, "findEntry") == 0) {
-    ScrSourceMapRange *range = scr_source_map_lookup(
-        map, scr_source_map_argument(args, argc, 0), scr_source_map_argument(args, argc, 1));
-    return range == NULL ? scr_dyn_new_obj() : scr_source_map_entry_answer(range);
+  const bool find_entry = strcmp(method, "findEntry") == 0;
+  if (find_entry || strcmp(method, "findOrigin") == 0) {
+    /* ToNumber runs in argument order and an argument that throws ends the
+     * call: the next argument's hooks do not run and no answer is built. */
+    double line_number;
+    double column_number;
+    if (!scr_source_map_argument(args, argc, 0, &line_number) ||
+        !scr_source_map_argument(args, argc, 1, &column_number))
+      return NULL;
+    if (find_entry) {
+      ScrSourceMapRange *range = scr_source_map_lookup(map, line_number, column_number);
+      return range == NULL ? scr_dyn_new_obj() : scr_source_map_entry_answer(range);
+    }
+    return scr_source_map_origin_answer(map, line_number, column_number);
   }
-  if (strcmp(method, "findOrigin") == 0)
-    return scr_source_map_origin_answer(map, scr_source_map_argument(args, argc, 0),
-                                        scr_source_map_argument(args, argc, 1));
   ScrJsonBuf message;
   scr_jb_init(&message);
   scr_jb_puts(&message, what);

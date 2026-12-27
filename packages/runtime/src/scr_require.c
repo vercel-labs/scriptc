@@ -863,6 +863,496 @@ ScrDyn *scr_require_computed(ScrDyn *id, ScrStr *importer, ScrStr *site, ScrArr 
   return NULL;
 }
 
+/* module.findPackageJSON()'s own missing-argument error, which Node raises
+ * before it looks at a base at all. */
+ScrDyn *scr_module_find_package_json_missing(void) {
+  static const char message[] = "The \"specifier\" argument must be specified";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_MISSING_ARGS");
+  return NULL;
+}
+
+/* The specifier as a string: a URL's href, or String(value). A symbol takes
+ * Node's ERR_INVALID_ARG_TYPE for the coerced value. */
+static ScrStr *req_find_specifier(const ScrDyn *value) {
+  if (scr_dyn_native_url_is(value)) return scr_url_href(value->v.handle.ptr);
+  if (value->kind == SCR_DYN_SYMBOL) {
+    scr_dyn_arg_type_fail("specifier", "of type string", value);
+    return NULL;
+  }
+  ScrStr *text = scr_util_to_usv_string(value);
+  if (text == NULL && scr_exc_pending()) {
+    scr_exc_clear();
+    scr_dyn_arg_type_fail("specifier", "of type string", value);
+  }
+  return text;
+}
+
+/* Node's parentURL for findPackageJSON: a URL value as itself, an absolute
+ * path through pathToFileURL, any other string through new URL, and 'data:'
+ * when the argument is absent. */
+static ScrUrl *req_find_base(const ScrDyn *base) {
+  if (base == NULL || base->kind == SCR_DYN_UNDEF) {
+    ScrStr *text = req_cstr("data:");
+    ScrUrl *u = scr_url_new(text);
+    scr_str_release(text);
+    return u;
+  }
+  if (scr_dyn_native_url_is(base)) return scr_url_retain((ScrUrl *)base->v.handle.ptr);
+  if (base->kind != SCR_DYN_STR) {
+    scr_dyn_arg_type_fail("base", "of type string", base);
+    return NULL;
+  }
+  return req_is_absolute(base->v.str) ? scr_url_from_path(base->v.str) : scr_url_new(base->v.str);
+}
+
+/* Throw one of Node's coded errors from the buffered message it formats:
+ * `kind` is its Error class (SCR_ERR_ERROR, SCR_ERR_TYPE). */
+static ScrStr *req_throw_message(int kind, const char *code, ScrJsonBuf *text) {
+  ScrStr *message = scr_jb_finish(text);
+  scr_throw_error_msg_code(kind, message->data, message->len, code);
+  return message;
+}
+
+static ScrStr *req_scope_start(ScrStr *path) {
+  if (path->len == 0) return req_cstr(".");
+  char last = path->len > 1 ? path->data[path->len - 1] : 0;
+  if (last == '/'
+#ifdef _WIN32
+      || last == '\\'
+#endif
+  )
+    return scr_str_new(path->data, path->len - 1);
+  return req_dirname(path);
+}
+
+/* How a package scope lookup ended: a package.json was found, there is none
+ * at or above the path (Node answers the queried path itself), or the nearest
+ * document is one Node refuses to parse (ERR_INVALID_PACKAGE_CONFIG is then
+ * the pending exception). */
+typedef enum {
+  REQ_SCOPE_FOUND,
+  REQ_SCOPE_NONE,
+  REQ_SCOPE_INVALID,
+} ReqScopeResult;
+
+/* The nearest package.json at or above `path`'s traversal start: its path
+ * (+1) and parsed contents (+1, or NULL when unreadable). The walk stops at a
+ * node_modules directory, as Node's does, so it never reads a document above
+ * one. */
+static ReqScopeResult req_nearest_package_json(ScrStr *path, ScrStr **pjson, ScrDyn **contents) {
+  *pjson = NULL;
+  *contents = NULL;
+  ScrStr *dir = req_scope_start(path);
+  for (;;) {
+    if (req_has_suffix(dir, "/node_modules")
+#ifdef _WIN32
+        || req_has_suffix(dir, "\\node_modules")
+#endif
+    ) {
+      scr_str_release(dir);
+      return REQ_SCOPE_NONE;
+    }
+    ScrStr *name = req_cstr("package.json");
+    ScrStr *candidate = req_resolve2(dir, name);
+    scr_str_release(name);
+    if (req_stat(candidate) == 0) {
+      scr_str_release(dir);
+      ScrRequire r = {NULL, NULL, NULL, NULL};
+      *contents = req_read_package(&r, candidate);
+      if (r.refusal != NULL) {
+        ScrJsonBuf text;
+        scr_jb_init(&text);
+        scr_jb_puts(&text, "Invalid package config ");
+        scr_jb_write(&text, candidate->data, candidate->len);
+        scr_jb_puts(&text, ".");
+        ScrStr *message = req_throw_message(SCR_ERR_ERROR, "ERR_INVALID_PACKAGE_CONFIG", &text);
+        scr_str_release(message);
+        scr_str_release(candidate);
+        return REQ_SCOPE_INVALID;
+      }
+      *pjson = candidate;
+      return REQ_SCOPE_FOUND;
+    }
+    scr_str_release(candidate);
+    ScrStr *parent = req_dirname(dir);
+    bool root = scr_str_eq(parent, dir);
+    scr_str_release(dir);
+    if (root) {
+      scr_str_release(parent);
+      return REQ_SCOPE_NONE;
+    }
+    dir = parent;
+  }
+}
+
+/* The nearest package.json for a resolved target (+1), the target path itself
+ * when there is none, or NULL with Node's error pending. */
+static ScrStr *req_scope_json_of(ScrStr *path) {
+  ScrStr *pjson = NULL;
+  ScrDyn *contents = NULL;
+  ReqScopeResult scope = req_nearest_package_json(path, &pjson, &contents);
+  scr_dyn_release(contents);
+  if (scope == REQ_SCOPE_INVALID) return NULL;
+  return scope == REQ_SCOPE_FOUND ? pjson : scr_str_retain(path);
+}
+
+/* Node's parsePackageName: the name a bare specifier starts with, or a
+ * thrown ERR_INVALID_MODULE_SPECIFIER when it is not a package name. The
+ * message names the base's path, so a base that is not a file URL throws
+ * fileURLToPath's own error in its place. */
+static ScrStr *req_package_name(ScrStr *spec, ScrUrl *parent) {
+  size_t sep = SIZE_MAX;
+  size_t first = 0;
+  for (size_t i = 0; i < spec->len; i++)
+    if (spec->data[i] == '/') {
+      sep = i;
+      first = i;
+      break;
+    }
+  bool valid = true;
+  if (spec->len > 0 && spec->data[0] == '@') {
+    if (sep == SIZE_MAX) {
+      valid = false;
+    } else {
+      sep = SIZE_MAX;
+      for (size_t i = first + 1; i < spec->len; i++)
+        if (spec->data[i] == '/') {
+          sep = i;
+          break;
+        }
+      if (sep == SIZE_MAX) sep = spec->len;
+    }
+  }
+  size_t len = sep == SIZE_MAX ? spec->len : sep;
+  for (size_t i = 0; i < len; i++)
+    if (spec->data[i] == '%' || spec->data[i] == '\\') valid = false;
+  if (len > 0 && spec->data[0] == '.') valid = false;
+  if (!valid) {
+    ScrStr *base_path = scr_url_to_path(parent);
+    if (base_path == NULL) return NULL;
+    ScrJsonBuf text;
+    scr_jb_init(&text);
+    scr_jb_puts(&text, "Invalid module \"");
+    scr_jb_write(&text, spec->data, spec->len);
+    scr_jb_puts(&text, "\" is not a valid package name imported from ");
+    scr_jb_write(&text, base_path->data, base_path->len);
+    ScrStr *message = scr_jb_finish(&text);
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message->data, message->len,
+                             "ERR_INVALID_MODULE_SPECIFIER");
+    scr_str_release(message);
+    scr_str_release(base_path);
+    return NULL;
+  }
+  return scr_str_new(spec->data, len);
+}
+
+/* Node's `packageJSONPath.slice(0, -13)`: the directory a package.json path
+ * names, counted from the end, so a path shorter than that keeps the prefix
+ * the slice leaves. */
+static ScrStr *req_manifest_dir(ScrStr *path) {
+  size_t end = path->len >= 13 ? path->len - 13 : (2 * path->len > 13 ? 2 * path->len - 13 : 0);
+  return scr_str_new(path->data, end);
+}
+
+/* Node's getPackageJSONURL: the package scope of the base when its exports
+ * cover the name, else the nearest node_modules directory holding it. */
+static ScrStr *req_find_bare_json(ScrStr *spec, ScrUrl *parent) {
+  ScrStr *name = req_package_name(spec, parent);
+  if (name == NULL) return NULL;
+  ScrStr *protocol = scr_url_protocol(parent);
+  bool file = req_eq(protocol, "file:");
+  scr_str_release(protocol);
+  if (!file) {
+    static const char message[] = "Invalid URL";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_URL");
+    scr_str_release(name);
+    return NULL;
+  }
+  ScrStr *base_path = scr_url_to_path(parent);
+  if (base_path == NULL) {
+    scr_str_release(name);
+    return NULL;
+  }
+  ScrDyn *scope = NULL;
+  ScrStr *scope_json = NULL;
+  ReqScopeResult scope_result = req_nearest_package_json(base_path, &scope_json, &scope);
+  if (scope_result == REQ_SCOPE_INVALID) {
+    scr_str_release(name);
+    scr_str_release(base_path);
+    return NULL;
+  }
+  if (scope_result == REQ_SCOPE_FOUND && scope != NULL) {
+    ScrStr *scope_name = req_package_string(scope, "name");
+    const ScrDyn *exports = req_package_map(scope, "exports");
+    bool self = scope_name != NULL && exports != NULL && scr_str_eq(scope_name, name);
+    scr_dyn_release(scope);
+    if (self) {
+      scr_str_release(name);
+      scr_str_release(base_path);
+      return scope_json;
+    }
+  }
+  if (scope_json != NULL) scr_str_release(scope_json);
+  ScrJsonBuf first_text;
+  scr_jb_init(&first_text);
+  scr_jb_puts(&first_text, "./node_modules/");
+  scr_jb_write(&first_text, name->data, name->len);
+  scr_jb_puts(&first_text, "/package.json");
+  ScrStr *first = scr_jb_finish(&first_text);
+  ScrJsonBuf walk_text;
+  scr_jb_init(&walk_text);
+  if (name->len > 0 && name->data[0] == '@') scr_jb_puts(&walk_text, "../");
+  scr_jb_puts(&walk_text, "../../../node_modules/");
+  scr_jb_write(&walk_text, name->data, name->len);
+  scr_jb_puts(&walk_text, "/package.json");
+  ScrStr *walk = scr_jb_finish(&walk_text);
+  ScrStr *from = scr_url_href(parent);
+  ScrStr *step = scr_str_retain(first);
+  ScrStr *answer = NULL;
+  bool have_previous = false;
+  size_t previous_len = 0;
+  for (;;) {
+    ScrUrl *candidate = scr_url_new_base(step, from);
+    scr_str_release(from);
+    from = NULL;
+    if (candidate == NULL) break;
+    from = scr_url_href(candidate);
+    ScrStr *path = scr_url_to_path(candidate);
+    scr_url_release(candidate);
+    if (path == NULL) break;
+    ScrStr *target = req_manifest_dir(path);
+    bool found = req_stat(target) == 1;
+    if (found && name->len == 0) {
+      ScrStr *modules = req_scope_start(target);
+      ScrJsonBuf empty;
+      scr_jb_init(&empty);
+      scr_jb_puts(&empty, "Cannot find package '");
+      scr_jb_write(&empty, modules->data, modules->len);
+      scr_jb_puts(&empty, "/index.js' imported from ");
+      scr_jb_write(&empty, base_path->data, base_path->len);
+      ScrStr *message = req_throw_message(SCR_ERR_ERROR, "ERR_MODULE_NOT_FOUND", &empty);
+      scr_str_release(message);
+      scr_str_release(modules);
+    } else if (found) {
+      answer = scr_str_retain(path);
+    }
+    scr_str_release(target);
+    bool stop = found || (have_previous && path->len == previous_len);
+    have_previous = true;
+    previous_len = path->len;
+    scr_str_release(path);
+    if (stop) break;
+    scr_str_release(step);
+    step = scr_str_retain(walk);
+  }
+  scr_str_release(step);
+  scr_str_release(walk);
+  scr_str_release(first);
+  if (from != NULL) scr_str_release(from);
+  if (answer != NULL) {
+    scr_str_release(name);
+    scr_str_release(base_path);
+    return answer;
+  }
+  if (scr_exc_pending()) {
+    scr_str_release(name);
+    scr_str_release(base_path);
+    return NULL;
+  }
+  ScrJsonBuf text;
+  scr_jb_init(&text);
+  scr_jb_puts(&text, "Cannot find package '");
+  scr_jb_write(&text, name->data, name->len);
+  scr_jb_puts(&text, "' imported from ");
+  scr_jb_write(&text, base_path->data, base_path->len);
+  ScrStr *message = req_throw_message(SCR_ERR_ERROR, "ERR_MODULE_NOT_FOUND", &text);
+  scr_str_release(message);
+  scr_str_release(name);
+  scr_str_release(base_path);
+  return NULL;
+}
+
+/* Node's encodedSepRegEx: a pathname holding %2F or %5C in either case cannot
+ * be decoded into a file path. */
+static bool req_has_encoded_separator(ScrStr *pathname) {
+  for (size_t i = 0; i + 2 < pathname->len; i++) {
+    if (pathname->data[i] != '%') continue;
+    int hi = (unsigned char)pathname->data[i + 1] | 0x20;
+    int lo = (unsigned char)pathname->data[i + 2] | 0x20;
+    if ((hi == '2' && lo == 'f') || (hi == '5' && lo == 'c')) return true;
+  }
+  return false;
+}
+
+/* Node's ERR_UNSUPPORTED_RESOLVE_REQUEST for a specifier resolved against a
+ * base whose scheme is not hierarchical. Always throws. */
+static void req_unresolvable_request(ScrStr *spec, ScrStr *base_href) {
+  ScrJsonBuf text;
+  scr_jb_init(&text);
+  scr_jb_puts(&text, "Failed to resolve module specifier \"");
+  scr_jb_write(&text, spec->data, spec->len);
+  scr_jb_puts(&text, "\" from \"");
+  scr_jb_write(&text, base_href->data, base_href->len);
+  scr_jb_puts(&text, "\": Invalid relative URL or base scheme is not hierarchical.");
+  ScrStr *message = req_throw_message(SCR_ERR_TYPE, "ERR_UNSUPPORTED_RESOLVE_REQUEST", &text);
+  scr_str_release(message);
+}
+
+/* Node's ERR_INVALID_MODULE_SPECIFIER for a resolved URL whose pathname holds
+ * an encoded separator. Always throws. */
+static void req_encoded_separator(ScrStr *pathname, ScrStr *base_label) {
+  ScrJsonBuf text;
+  scr_jb_init(&text);
+  scr_jb_puts(&text, "Invalid module \"");
+  scr_jb_write(&text, pathname->data, pathname->len);
+  scr_jb_puts(&text, "\" must not include encoded \"/\" or \"\\\" characters imported from ");
+  scr_jb_write(&text, base_label->data, base_label->len);
+  ScrStr *message = req_throw_message(SCR_ERR_TYPE, "ERR_INVALID_MODULE_SPECIFIER", &text);
+  scr_str_release(message);
+}
+
+/* Node's label for the base in a resolution error: the base's path, or the
+ * base URL itself when it has none. Node converts inside a try, so the
+ * conversion's error is swallowed there. */
+static ScrStr *req_find_base_label(ScrUrl *parent) {
+  ScrStr *path = scr_url_to_path(parent);
+  if (path != NULL) return path;
+  if (scr_exc_pending()) scr_exc_clear();
+  return scr_url_href(parent);
+}
+
+/* The nearest package.json of a resolved file: URL's target: its pathname is
+ * checked for encoded separators before it is decoded, a path spelled with a
+ * trailing separator is a directory (Node stats "/"), a file's symlinks are
+ * resolved, and a directory keeps the URL's own path. */
+static ScrStr *req_find_target_json(ScrUrl *target, ScrUrl *parent) {
+  ScrStr *pathname = scr_url_pathname(target);
+  ScrStr *base_label = req_find_base_label(parent);
+  ScrStr *answer = NULL;
+  if (req_has_encoded_separator(pathname)) {
+    req_encoded_separator(pathname, base_label);
+  } else {
+    ScrStr *path = scr_url_to_path(target);
+    if (path != NULL) {
+      bool trailing = path->len > 0 && path->data[path->len - 1] == '/';
+      int kind = trailing ? 1 : req_stat(path);
+      if (kind == 1) {
+        answer = req_scope_json_of(path);
+      } else if (kind == 0) {
+        ScrStr *real = scr_fs_realpath(path);
+        if (real != NULL) {
+          scr_str_release(path);
+          path = real;
+        } else if (scr_exc_pending()) {
+          scr_exc_clear();
+        }
+        answer = req_scope_json_of(path);
+      } else {
+        ScrJsonBuf text;
+        scr_jb_init(&text);
+        scr_jb_puts(&text, "Cannot find module '");
+        scr_jb_write(&text, path->data, path->len);
+        scr_jb_puts(&text, "' imported from ");
+        scr_jb_write(&text, base_label->data, base_label->len);
+        ScrStr *message = req_throw_message(SCR_ERR_ERROR, "ERR_MODULE_NOT_FOUND", &text);
+        scr_str_release(message);
+      }
+      scr_str_release(path);
+    }
+  }
+  scr_str_release(pathname);
+  scr_str_release(base_label);
+  return answer;
+}
+
+/* shouldBeTreatedAsRelativeOrAbsolutePath: a leading '/', or Node's
+ * isRelativeSpecifier, which admits ".", "..", "./" and "../" and nothing else
+ * that starts with a dot. */
+static bool req_find_relative(const ScrStr *spec) {
+  if (spec->len == 0) return false;
+  if (spec->data[0] == '/') return true;
+  if (spec->data[0] != '.') return false;
+  if (spec->len == 1 || spec->data[1] == '/') return true;
+  if (spec->data[1] != '.') return false;
+  return spec->len == 2 || spec->data[2] == '/';
+}
+
+/* Node's package branch for a specifier that is not a URL, a relative or an
+ * absolute path: an empty name walks the chain and a dot-prefixed one fails the
+ * package name check, while a data: base refuses the specifier first. */
+static ScrStr *req_find_package_json(ScrStr *spec, ScrUrl *parent) {
+  ScrStr *protocol = scr_url_protocol(parent);
+  bool data = req_eq(protocol, "data:");
+  scr_str_release(protocol);
+  if (!data) return req_find_bare_json(spec, parent);
+  ScrStr *base_href = scr_url_href(parent);
+  req_unresolvable_request(spec, base_href);
+  scr_str_release(base_href);
+  return NULL;
+}
+
+/* A relative, absolute or URL specifier through Node's default ES module
+ * resolution: the URL it resolves against the base, then its target. A
+ * specifier that is none of those takes moduleResolve's package branch. */
+static ScrStr *req_find_resolved_json(ScrStr *spec, ScrUrl *parent) {
+  ScrUrl *target = NULL;
+  if (scr_url_can_parse(spec)) {
+    target = scr_url_new(spec);
+  } else if (!req_find_relative(spec)) {
+    return req_find_package_json(spec, parent);
+  } else {
+    ScrStr *base_href = scr_url_href(parent);
+    if (scr_url_can_parse_base(spec, base_href)) {
+      target = scr_url_new_base(spec, base_href);
+    } else {
+      req_unresolvable_request(spec, base_href);
+    }
+    scr_str_release(base_href);
+  }
+  if (target == NULL) return NULL;
+  ScrStr *protocol = scr_url_protocol(target);
+  ScrStr *answer = NULL;
+  if (req_eq(protocol, "file:")) {
+    answer = req_find_target_json(target, parent);
+  } else if (req_eq(protocol, "node:")) {
+    ScrUrl *raw = scr_url_new(spec);
+    if (raw != NULL) {
+      static const char message[] = "The URL must be of scheme file";
+      scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_URL_SCHEME");
+      scr_url_release(raw);
+    }
+  } else {
+    static const char message[] = "The URL must be of scheme file";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_URL_SCHEME");
+  }
+  scr_str_release(protocol);
+  scr_url_release(target);
+  return answer;
+}
+
+/* module.findPackageJSON(specifier[, base]) as Node answers it: a bare name
+ * through the package scope and the node_modules walk, everything else through
+ * the ESM resolution's target. */
+ScrDyn *scr_module_find_package_json(const ScrDyn *specifier, const ScrDyn *base) {
+  ScrStr *spec = req_find_specifier(specifier);
+  if (spec == NULL) return NULL;
+  ScrUrl *parent = req_find_base(base);
+  if (parent == NULL) {
+    scr_str_release(spec);
+    return NULL;
+  }
+  bool bare = spec->len > 0 && spec->data[0] != '.' && spec->data[0] != '/' &&
+              !scr_url_can_parse(spec);
+  ScrStr *answer = bare ? req_find_bare_json(spec, parent)
+                        : req_find_resolved_json(spec, parent);
+  scr_url_release(parent);
+  scr_str_release(spec);
+  if (answer == NULL) return NULL;
+  ScrDyn *out = scr_dyn_new_str(answer);
+  scr_str_release(answer);
+  return out;
+}
+
 /* require.resolve's options: Node reads `paths` and `conditions` from an
  * object; other values select the default lookup. */
 static const char *req_options_refusal(const ScrDyn *options) {

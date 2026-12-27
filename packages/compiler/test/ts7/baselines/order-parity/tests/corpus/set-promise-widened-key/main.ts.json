@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/set-promise-widened-key/main.ts"
+ ],
+ "diags": []
+}

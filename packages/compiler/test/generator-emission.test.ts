@@ -250,3 +250,35 @@ console.log(pick({ a: 1 }).next().value);
   );
   expect(definition(llvm, "sc_gs_pick")).toContain("call void @scr_gen_bind(ptr %gg)");
 });
+
+test("yield* hands the delegate's IteratorResult object to an untyped consumer", async () => {
+  const llvm = await emit(`
+class Tagged {
+  private count = 0;
+  next(): { value: number; done: boolean; extra: string } {
+    this.count += 1;
+    return { value: this.count, done: this.count > 2, extra: "tag-" + this.count };
+  }
+  [Symbol.iterator]() {
+    return this;
+  }
+}
+function* over(source: any): Generator<number, unknown, unknown> {
+  return yield* source;
+}
+const it: any = over(new Tagged());
+console.log(it.next().extra);
+`);
+  // The delegation loop parks each step object on the generator before the
+  // suspension that answers with it.
+  expect(definition(llvm, "sc_f_over")).toContain("call void @scr_gen_park_delegate_result(ptr");
+  // An untyped resume answers that object when the body delegated, and the
+  // record as a dyn otherwise; a typed resume keeps building the record.
+  expect(llvm).toContain("call ptr @scr_gen_take_delegate_result(ptr");
+  expect(llvm).toContain("call ptr @scr_gen_delegate_result_or(ptr");
+  const takes = llvm.match(/call ptr @scr_gen_take_delegate_result\(ptr/g) ?? [];
+  expect(takes.length).toBeGreaterThan(0);
+  // Only a consumer's resume answers with the object: the delegating body
+  // parks one and yields the value, it never takes a result itself.
+  expect(definition(llvm, "sc_f_over")).not.toContain("@scr_gen_take_delegate_result");
+});

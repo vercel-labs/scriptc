@@ -46,6 +46,10 @@ type Plan =
 interface ToStringTag {
   owner: ClassInfo;
   getter: boolean;
+  /* The getter or field's type is dynamic (a JavaScript source's inferred
+   * return, an `unknown` field): the tag is read at run time, where a
+   * non-string answer falls back to Object's, as Node's does. */
+  runtime?: true;
 }
 
 const PRIMITIVE_KINDS = new Set(["f64", "string", "bool", "bigint", "undefinedT", "nullT"]);
@@ -111,12 +115,6 @@ function numberOfPrimitive(
   operator: "Number" | "unary plus",
 ): IrExpr {
   const loc = value.loc;
-  if (operator === "unary plus" && mayBeBigint(lowerer, value.type))
-    lowerer.unsupported(
-      "SC1090",
-      node,
-      "unary plus of class instances whose conversion can return a bigint",
-    );
   switch (value.type.kind) {
     case "f64":
       return value;
@@ -132,26 +130,21 @@ function numberOfPrimitive(
         loc,
       };
     case "bigint":
-      return { kind: "libCall", fn: "bigint.toF64", args: [value], type: F64, loc };
-    default:
-      if (!lowerer.dynConvertible(value.type))
-        lowerer.unsupported("SC1090", node, "number conversions of this class's primitive value");
-      return {
-        kind: "libCall",
-        fn: "dyn.numberConstructor",
-        args: [lowerer.coerceToExpected(value, DYN)],
-        type: F64,
-        loc,
-      };
+      // Number() converts the BigInt; unary plus is ToNumber, which throws
+      // instead, as the checked-dynamic conversion below does.
+      if (operator === "Number")
+        return { kind: "libCall", fn: "bigint.toF64", args: [value], type: F64, loc };
+      break;
   }
-}
-
-function mayBeBigint(lowerer: Lowerer, type: IrType): boolean {
-  if (type.kind === "bigint") return true;
-  return (
-    type.kind === "union" &&
-    lowerer.unions.get(type.unionId)?.arms.some((arm) => arm.kind === "bigint") === true
-  );
+  if (!lowerer.dynConvertible(value.type))
+    lowerer.unsupported("SC1090", node, "number conversions of this class's primitive value");
+  return {
+    kind: "libCall",
+    fn: operator === "unary plus" ? "dyn.toNumberCoerce" : "dyn.numberConstructor",
+    args: [lowerer.coerceToExpected(value, DYN)],
+    type: F64,
+    loc,
+  };
 }
 
 function classConversion(
@@ -303,6 +296,14 @@ function plannedConversion(
       return finish(dateValueMethod(plan.date, time, loc)!);
     }
     if (plan.method === null && plan.tag) {
+      if (plan.tag.runtime)
+        return finish({
+          kind: "libCall",
+          fn: "dyn.objectTag",
+          args: [lowerer.coerceToExpected(object, DYN)],
+          type: STRING,
+          loc,
+        });
       // Object.prototype.toString: "[object " + the tag + "]".
       const owner = plan.tag.owner.def.name;
       const tag: IrExpr = plan.tag.getter
@@ -574,7 +575,12 @@ function depth(info: ClassInfo): number {
 
 function samePlan(a: Plan, b: Plan): boolean {
   if (a.method !== null || b.method !== null) return a.method === b.method;
-  return a.date === b.date && a.tag?.owner === b.tag?.owner && a.tag?.getter === b.tag?.getter;
+  return (
+    a.date === b.date &&
+    a.tag?.owner === b.tag?.owner &&
+    a.tag?.getter === b.tag?.getter &&
+    a.tag?.runtime === b.tag?.runtime
+  );
 }
 
 /** The class's Symbol.toStringTag, when it has one: the class at the top
@@ -585,15 +591,24 @@ function samePlan(a: Plan, b: Plan): boolean {
 function toStringTagOf(lowerer: Lowerer, info: ClassInfo, node: ts.Node): ToStringTag | null {
   const type = info.fields.get(TO_STRING_TAG_FIELD);
   if (type !== undefined) {
-    if (type.kind !== "string") refuse(lowerer, node, info, "a non-string Symbol.toStringTag");
+    if (type.kind !== "string") {
+      if (!lowerer.dynConvertible(type))
+        refuse(lowerer, node, info, "a non-string Symbol.toStringTag");
+      let owner = info;
+      while (owner.base?.fields.has(TO_STRING_TAG_FIELD)) owner = owner.base;
+      return { owner, getter: false, runtime: true };
+    }
     let owner = info;
     while (owner.base?.fields.has(TO_STRING_TAG_FIELD)) owner = owner.base;
     return { owner, getter: false };
   }
   const getter = findMethodOn(lowerer, info, "get:sym:toStringTag");
   if (!getter) return null;
-  if (getter.sig.ret.kind !== "string")
-    refuse(lowerer, node, info, "a non-string Symbol.toStringTag");
+  if (getter.sig.ret.kind !== "string") {
+    if (!lowerer.dynConvertible(getter.sig.ret))
+      refuse(lowerer, node, info, "a non-string Symbol.toStringTag");
+    return { owner: getter.declarer, getter: true, runtime: true };
+  }
   return { owner: getter.declarer, getter: true };
 }
 

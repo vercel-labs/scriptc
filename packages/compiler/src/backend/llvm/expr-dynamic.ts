@@ -25,10 +25,10 @@ import {
   typeKey,
   VOID,
 } from "../../ir/ir.js";
-import { BYTES_ELEM_NUM, closureIdentityEqual } from "./common.js";
+import { llvmCommentText, BYTES_ELEM_NUM, closureIdentityEqual } from "./common.js";
 import { DYN_KIND } from "./dyn.js";
 import { elemAccess, releaseSym, vAdapters } from "./shapes.js";
-import { JS_BITS } from "./jsval-encoding.js";
+import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import { emitUnionWiden } from "./expr-records.js";
@@ -73,20 +73,22 @@ export function emitDynamicExpr(
       // Static value → fresh dyn tree (+1) through the interned per-type
       // converter; the operand stays borrowed (frame-released as usual).
       // Bare unit literals (an `undefined`/`null` stored under an
-      // `unknown` index signature) are the dyn unit values directly.
+      // `unknown` index signature, a hoisted `var`'s initial value) are the
+      // dyn unit values directly. Both are immortal runtime nodes (rc ==
+      // SIZE_MAX), so the value needs no retain and its temp no release.
+      // scr_dyn_undefined() only returns the address of its static node, so
+      // the call is `memory(none)`: LLVM merges the calls of one function
+      // (a function with many hoisted `var`s makes one per binding).
       if (e.value.kind === "unitLit") {
         const t = B.tmp();
         if (e.value.unit === "undefined") {
           host.declare(`declare ptr @scr_dyn_undefined()`);
-          host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
-          const u = B.tmp();
-          B.line(`${u} = call ptr @scr_dyn_undefined()`);
-          B.line(`${t} = call ptr @scr_dyn_retain_v(ptr ${u})`);
+          B.line(`${t} = call ptr @scr_dyn_undefined() nounwind willreturn memory(none)`);
         } else {
           host.declare(`declare ptr @scr_dyn_new_null()`);
           B.line(`${t} = call ptr @scr_dyn_new_null()`);
         }
-        return host.own({ name: t, type: e.type });
+        return host.markImmortal({ name: t, type: e.type });
       }
       const v = emitBorrowedInput(host, e.value);
       const identityRef =
@@ -652,6 +654,9 @@ export function emitDynamicExpr(
           );
           const v = B.tmp();
           B.line(`${v} = call ${accTy} @scr_arr_get_${acc}(ptr ${payload}, double ${k.name})`);
+          // The array arm may be shared with a union array view
+          // (arrayRetype): the element is checked before it is the arm's.
+          if (acc === "ref") host.guardRetargetedElem(v, arm.elem);
           if (typeEquals(arm.elem, e.type)) {
             B.line(`store ${ty} ${v}, ptr ${slot}`);
             B.br(join);
@@ -936,11 +941,18 @@ export function emitDynamicExpr(
         const pv = B.tmp();
         const eq = B.tmp();
         if (st.kind === "string") {
-          host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
           B.line(`${pv} = getelementptr inbounds i8, ptr ${d.name}, i64 16 ; ->v.str`);
           const sv = B.tmp();
           B.line(`${sv} = load ptr, ptr ${pv}`);
-          B.line(`${eq} = call zeroext i1 @sc_str_eq(ptr ${sv}, ptr ${s.name})`);
+          const literal = e.left.type.kind === "dyn" ? e.right : e.left;
+          if (literal.kind === "strLit") {
+            // A literal side compares its length and bytes inline, as typed
+            // string equality does (no runtime call for short literals).
+            B.line(`${eq} = call zeroext i1 ${host.literalEquals(literal.value)}(ptr ${sv})`);
+          } else {
+            host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
+            B.line(`${eq} = call zeroext i1 @sc_str_eq(ptr ${sv}, ptr ${s.name})`);
+          }
         } else if (st.kind === "f64") {
           B.line(`${pv} = getelementptr inbounds i8, ptr ${d.name}, i64 16 ; ->v.num`);
           const nv = B.tmp();
@@ -966,6 +978,8 @@ export function emitDynamicExpr(
       return { name: neg, type: e.type };
     }
     case "dynTest": {
+      const unboxed = emitJsvalUnitTest(host, e);
+      if (unboxed !== null) return unboxed;
       // Scalar tests preserve existing owners. Brand tests may materialize
       // a native view, so only independently owned locals borrow there.
       const d = preservesDynTest(e.test)
@@ -1112,8 +1126,39 @@ export function emitDynamicExpr(
           test = B.tmp();
           B.line(`${test} = load i1, ptr ${answer}`);
         } else if (e.test === "array") {
-          // Array.isArray accepts native arrays and typed array capsules.
-          test = orNativeRef(oneOf([DYN_KIND.ARR]), "scr_dyn_ref_is_array");
+          // Array.isArray: a native array answers inline; a capsule or a
+          // Proxy asks scr_dyn_is_array, which follows the target chain and
+          // throws for a revoked Proxy. `instanceof Array` stays a
+          // prototype-chain walk and runs the getPrototypeOf trap. The
+          // helper lives in the Proxy build of the runtime, so a program
+          // without that build keeps the capsule-only test.
+          if (!host.runtimeFeatures.nativeProxy) {
+            test = orNativeRef(oneOf([DYN_KIND.ARR]), "scr_dyn_ref_is_array");
+            if (!e.negated) return { name: test, type: e.type };
+            const neg = B.tmp();
+            B.line(`${neg} = xor i1 ${test}, true`);
+            return { name: neg, type: e.type };
+          }
+          const array = oneOf([DYN_KIND.ARR]);
+          const asks = oneOf([DYN_KIND.TYPED_REF, DYN_KIND.PROXY]);
+          const answer = B.slot();
+          B.entryAllocas.push(`${answer} = alloca i1`);
+          B.line(`store i1 ${array}, ptr ${answer}`);
+          const ask = B.newLabel("darr.ask");
+          const store = B.newLabel("darr.store");
+          const done = B.newLabel("darr.j");
+          B.condBr(asks, ask, done);
+          B.startBlock(ask);
+          host.declare("declare zeroext i1 @scr_dyn_is_array(ptr)");
+          const slow = B.tmp();
+          B.line(`${slow} = call zeroext i1 @scr_dyn_is_array(ptr ${d.name})`);
+          B.br(store);
+          B.startBlock(store);
+          B.line(`store i1 ${slow}, ptr ${answer}`);
+          B.br(done);
+          B.startBlock(done);
+          test = B.tmp();
+          B.line(`${test} = load i1, ptr ${answer}`);
         } else if (e.test === "function") {
           host.declare("declare zeroext i1 @scr_dyn_is_callable(ptr)");
           test = B.tmp();
@@ -1278,6 +1323,18 @@ export function emitDynamicExpr(
             B.line(`store i1 ${t}, ptr ${slot}`);
             break;
           }
+          case "i64":
+          case "u64": {
+            // A native-integer arm compares its 64-bit payload, never the
+            // payload slot read as a pointer: a pointer compare truncates the
+            // value on wasm32, where 1 and 4294967297 would answer equal.
+            const a = host.unionGetI64(l.name);
+            const b = host.unionGetI64(r.name);
+            const t = B.tmp();
+            B.line(`${t} = icmp eq i64 ${a}, ${b}`);
+            B.line(`store i1 ${t}, ptr ${slot}`);
+            break;
+          }
           default: {
             // Ref arms: pointer identity, exactly JS object equality.
             // Function arms compare identity roots (adapters included),
@@ -1290,7 +1347,7 @@ export function emitDynamicExpr(
             else if (arm.kind === "promise") {
               host.declare(`declare zeroext i1 @scr_promise_identity_equal(ptr, ptr)`);
               B.line(`${t} = call zeroext i1 @scr_promise_identity_equal(ptr ${a}, ptr ${b})`);
-            } else B.line(`${t} = icmp eq ptr ${a}, ${b} ; ${arm.kind}`);
+            } else B.line(`${t} = icmp eq ptr ${a}, ${b} ; ${llvmCommentText(arm.kind)}`);
             B.line(`store i1 ${t}, ptr ${slot}`);
             break;
           }
@@ -1386,7 +1443,7 @@ export function emitDynamicExpr(
       B.line(`${kp} = getelementptr inbounds %ScrCaught, ptr ${c.name}, i64 0, i32 1`);
       B.line(`${k} = load i32, ptr ${kp}`);
       B.line(
-        `${t} = icmp ${e.negated === true ? "ne" : "eq"} i32 ${k}, ${tag} ; typeof e === "${e.test}"`,
+        `${t} = icmp ${e.negated === true ? "ne" : "eq"} i32 ${k}, ${tag} ; typeof e === "${llvmCommentText(e.test)}"`,
       );
       return { name: t, type: e.type };
     }
@@ -1783,4 +1840,83 @@ function dynInvokeCalleeName(host: LlvmEmitterContext, e: ExprOf<"dynInvoke">): 
   const name = host.B.tmp();
   host.B.line(`${name} = getelementptr inbounds %ScrStr, ptr ${value.name}, i32 1`);
   return name;
+}
+
+/** `v === undefined`, `v === null` and `v == null` of a jsval the jsval pass
+ * converted for the test (`js.toDyn(word)`, as a dynamic-tier property read
+ * leaves it): the word answers without the dyn node the conversion would
+ * build for an immediate (scr_js_to_dyn). The unit's own word answers true,
+ * a cell answers by its node's kind (js.fromDyn tags any node, the unit
+ * nodes included), and every other word is a number, a string, a bigint or
+ * another immediate. Null for any other test or operand. */
+function emitJsvalUnitTest(host: LlvmEmitterContext, e: ExprOf<"dynTest">): LlValue | null {
+  if (e.test !== "undefined" && e.test !== "null" && e.test !== "nullish") return null;
+  if (!jsImmediates(host)) return null;
+  const value = e.value;
+  if (value.kind !== "libCall" || value.fn !== "js.toDyn" || value.args.length !== 1) return null;
+  const operand = value.args[0]!;
+  if (operand.type.kind !== "jsval") return null;
+  const B = host.B;
+  const word = host.emitExpr(operand).name;
+  const units =
+    e.test === "undefined"
+      ? [JS_BITS.undefined]
+      : e.test === "null"
+        ? [JS_BITS.null]
+        : [JS_BITS.undefined, JS_BITS.null];
+  const kinds =
+    e.test === "undefined"
+      ? [DYN_KIND.UNDEF]
+      : e.test === "null"
+        ? [DYN_KIND.NULL]
+        : [DYN_KIND.UNDEF, DYN_KIND.NULL];
+  const bits = B.tmp();
+  B.line(`${bits} = ptrtoint ptr ${word} to i64`);
+  let unit = "";
+  for (const u of units) {
+    const c = B.tmp();
+    B.line(`${c} = icmp eq i64 ${bits}, ${u}`);
+    if (unit === "") {
+      unit = c;
+    } else {
+      const o = B.tmp();
+      B.line(`${o} = or i1 ${unit}, ${c}`);
+      unit = o;
+    }
+  }
+  const tag = B.tmp();
+  const isCell = B.tmp();
+  B.line(`${tag} = lshr i64 ${bits}, 48`);
+  B.line(`${isCell} = icmp eq i64 ${tag}, ${JS_TAGS.cell}`);
+  const from = B.currentLabel();
+  const cellBlock = B.newLabel("dtu.c");
+  const done = B.newLabel("dtu.j");
+  B.condBr(isCell, cellBlock, done);
+  B.startBlock(cellBlock);
+  const address = B.tmp();
+  const cell = B.tmp();
+  B.line(`${address} = and i64 ${bits}, ${JS_BITS.payloadMask}`);
+  B.line(`${cell} = inttoptr i64 ${address} to ptr`);
+  const kind = host.dynKind(cell);
+  let cellUnit = "";
+  for (const k of kinds) {
+    const c = B.tmp();
+    B.line(`${c} = icmp eq i32 ${kind}, ${k}`);
+    if (cellUnit === "") {
+      cellUnit = c;
+    } else {
+      const o = B.tmp();
+      B.line(`${o} = or i1 ${cellUnit}, ${c}`);
+      cellUnit = o;
+    }
+  }
+  const cellEnd = B.currentLabel();
+  B.br(done);
+  B.startBlock(done);
+  const test = B.tmp();
+  B.line(`${test} = phi i1 [ ${unit}, %${from} ], [ ${cellUnit}, %${cellEnd} ]`);
+  if (!e.negated) return { name: test, type: e.type };
+  const neg = B.tmp();
+  B.line(`${neg} = xor i1 ${test}, true`);
+  return { name: neg, type: e.type };
 }

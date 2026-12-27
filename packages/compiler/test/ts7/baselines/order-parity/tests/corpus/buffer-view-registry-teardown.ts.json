@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/buffer-view-registry-teardown.ts"
+ ],
+ "diags": []
+}

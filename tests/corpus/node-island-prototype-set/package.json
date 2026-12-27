@@ -1,0 +1,6 @@
+{
+  "name": "node-island-prototype-set",
+  "private": true,
+  "type": "commonjs",
+  "scriptc": { "packages": { "proto-kit": "node" } }
+}

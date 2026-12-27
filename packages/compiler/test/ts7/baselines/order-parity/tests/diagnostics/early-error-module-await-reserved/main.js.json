@@ -1,0 +1,44 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/early-error-module-await-reserved/names.js",
+  "<repo>/tests/diagnostics/early-error-module-await-reserved/main.js"
+ ],
+ "diags": [
+  {
+   "code": "SC0001",
+   "message": "Identifier expected. 'await' is a reserved word at the top-level of a module.",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/early-error-module-await-reserved/main.js",
+    "start": 836,
+    "end": 841
+   }
+  },
+  {
+   "code": "SC0011",
+   "message": "'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/early-error-module-await-reserved/main.js",
+    "start": 586,
+    "end": 591
+   }
+  },
+  {
+   "code": "SC0011",
+   "message": "'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/early-error-module-await-reserved/main.js",
+    "start": 552,
+    "end": 557
+   }
+  },
+  {
+   "code": "SC0011",
+   "message": "'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/early-error-module-await-reserved/main.js",
+    "start": 512,
+    "end": 517
+   }
+  }
+ ]
+}

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/worker-argv-replaces-options.ts"
+ ],
+ "diags": []
+}

@@ -94,6 +94,18 @@ attempt("redefine-class-hidden", () =>
 );
 attempt("reflect-define", () => Reflect.defineProperty(db, "reflected", { value: 9, enumerable: true }));
 attempt("reflect-read", () => dbFields.reflected);
+// A definition the class refuses is a REJECTED definition: Reflect answers
+// false for it, where Object.defineProperty keeps the TypeError. The same
+// holds for a non-configurable expando and for a limit's attributes.
+attempt("reflect-class-accessor", () => Reflect.defineProperty(db, "isOpen", { configurable: true }));
+attempt("reflect-locked-expando", () => {
+  Object.defineProperty(db, "locked", { value: 1 });
+  return Reflect.defineProperty(db, "locked", { enumerable: true });
+});
+attempt("reflect-stmt-accessor", () => Reflect.defineProperty(stmt, "sourceSQL", { configurable: true }));
+attempt("reflect-limit-attributes", () =>
+  Reflect.defineProperty(db.limits, "length", { configurable: true }),
+);
 attempt("stmt-define", () => {
   Object.defineProperty(stmt, "note", { value: "n", enumerable: true });
   return stmtFields.note;

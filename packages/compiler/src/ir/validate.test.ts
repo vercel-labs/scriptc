@@ -2234,3 +2234,15 @@ test("a record arm without the literal key answers undefined in unionKeyGet", ()
     ),
   ).toBe(true);
 });
+
+test("workerThreads is a boolean that requires worker execution mode", () => {
+  const mod = expressionModule({ kind: "numLit", value: 0, type: F64, loc }, []);
+  expect(validateModule({ ...mod, workers: true, workerThreads: true })).toEqual([]);
+  expect(validateModule({ ...mod, workers: true, workerThreads: false })).toEqual([]);
+  expect(validateModule({ ...mod, workerThreads: true }).map((e) => e.message)).toContain(
+    "workerThreads requires worker execution mode",
+  );
+  expect(
+    validateModule({ ...mod, workers: true, workerThreads: "yes" as never }).map((e) => e.message),
+  ).toContain("workerThreads must be a boolean");
+});

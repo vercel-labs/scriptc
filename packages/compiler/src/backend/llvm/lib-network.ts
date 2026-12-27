@@ -18,7 +18,7 @@ import { arrayOf, NETSOCKET_T, STRING } from "../../ir/ir.js";
 import { mangleRecordNew, mangleRecordStruct } from "../mangle.js";
 import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 
 export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   if (
@@ -35,9 +35,14 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     return emitTlsLibCall(host, e);
   if (e.fn === "net.connectLookup") return emitLookupConnect(host, e);
   if (e.fn === "http.serverOnConnect") return emitConnectListener(host, e);
-  if (e.fn === "http.reqH2Stream") {
+  if (e.fn === "http.reqH2Stream" || e.fn === "http.resH2Stream") {
     const args = e.args.map((arg) => abiValue(host, host.emitExpr(arg)));
-    const value = callRuntime(host, "scr_http_req_h2_stream", "ptr", args);
+    const value = callRuntime(
+      host,
+      e.fn === "http.reqH2Stream" ? "scr_http_req_h2_stream" : "scr_http_res_h2_stream",
+      "ptr",
+      args,
+    );
     return nullableReference(host, e.type, value, "http2Stream", "undefinedT");
   }
   if (e.fn === "http.requestConn" || e.fn === "http.requestConnCb") {
@@ -178,16 +183,16 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     // the event-target unit (runtime-features links it for this call).
     const args = e.args.map((a) => host.emitExpr(a));
     const withCb = e.fn === "net.listenDynCb";
-    const fence = args[withCb ? 5 : 4]!;
+    const fence = args[withCb ? 6 : 5]!;
     let cb = "null";
     if (withCb) {
-      host.toHeap(args[4]!);
-      cb = args[4]!.name;
+      host.toHeap(args[5]!);
+      cb = args[5]!.name;
     }
-    host.declare(`declare void @scr_net_listen_dyn(ptr, ptr, ptr, ptr, ptr, ptr, ptr)`);
+    host.declare(`declare void @scr_net_listen_dyn(ptr, ptr, ptr, ptr, double, ptr, ptr, ptr)`);
     host.declare(`declare ptr @scr_events_add_abort_listener(ptr, ptr)`);
     B.line(
-      `call void @scr_net_listen_dyn(ptr ${args[0]!.name}, ptr ${args[1]!.name}, ptr ${args[2]!.name}, ptr ${args[3]!.name}, ptr ${cb}, ptr @scr_events_add_abort_listener, ptr ${fence.name})`,
+      `call void @scr_net_listen_dyn(ptr ${args[0]!.name}, ptr ${args[1]!.name}, ptr ${args[2]!.name}, ptr ${args[3]!.name}, double ${args[4]!.name}, ptr ${cb}, ptr @scr_events_add_abort_listener, ptr ${fence.name})`,
     );
     host.emitPendingCheck();
     return { name: "", type: e.type };
@@ -333,7 +338,7 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
       B.line(
         `${p} = getelementptr inbounds %${mangleRecordStruct(recT.shapeId)}, ptr ${rec}, i64 0, i32 ${fieldIdx(name)}`,
       );
-      B.line(`store ${ty} ${v}, ptr ${p} ; ${name}`);
+      B.line(`store ${ty} ${v}, ptr ${p} ; ${llvmCommentText(name)}`);
     };
     store("address", "ptr", ip);
     const fam = B.tmp();

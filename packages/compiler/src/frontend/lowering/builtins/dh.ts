@@ -14,8 +14,8 @@ import { dynArguments, refuseUnmatchedOverload } from "./ecdh.js";
  * constructors take any arguments; method calls are refused when their
  * argument types leave the Buffer or string result undetermined. */
 
-/** Whether a checker type is node:crypto's DiffieHellman class or its
- * DiffieHellmanGroup alias, or a union of them. */
+/** Whether a checker type is node:crypto's DiffieHellman or
+ * DiffieHellmanGroup, or a union of them. */
 export function isDiffieHellmanType(lowerer: Lowerer, type: ts.Type): boolean {
   if (type.isUnionType())
     return ts.constituentTypes(type).every((part) => isDiffieHellmanType(lowerer, part));
@@ -23,12 +23,6 @@ export function isDiffieHellmanType(lowerer: Lowerer, type: ts.Type): boolean {
   if (!symbol || !lowerer.isStdlibSymbol(symbol)) return false;
   const name = ts.symbolName(symbol);
   return name === "DiffieHellman" || name === "DiffieHellmanGroup";
-}
-
-function isDiffieHellmanGroupType(type: ts.Type): boolean {
-  if (type.isUnionType()) return ts.constituentTypes(type).some(isDiffieHellmanGroupType);
-  const symbol = type.getAliasSymbol();
-  return !!symbol && ts.symbolName(symbol) === "DiffieHellmanGroup";
 }
 
 function newHandle(
@@ -116,9 +110,16 @@ export function lowerDiffieHellmanCall(lowerer: Lowerer, call: ts.CallExpression
   const receiver = lowerer.typeOf(access.expression);
   if (!isDiffieHellmanType(lowerer, receiver)) return null;
   const name = access.name.text;
+  // A spread argument has no lowering here; refuse it before the call's
+  // arguments are lowered one by one.
+  if (call.arguments.nodes.some(ts.isSpreadElement))
+    lowerer.noLowering(`DiffieHellman.${name} with spread arguments`, call);
   const loc = locOf(call);
   const setter = name === "setPublicKey" || name === "setPrivateKey";
-  if (!DH_METHODS.has(name) || (setter && isDiffieHellmanGroupType(receiver))) {
+  // A value typed DiffieHellmanGroup may hold a DiffieHellman handle: the type
+  // is structural, so it does not prove the receiver lacks key setters. Key
+  // setters dispatch dynamically and the runtime rejects them on a real group.
+  if (!DH_METHODS.has(name)) {
     if (OBJECT_METHODS.has(name))
       lowerer.noLowering(
         `DiffieHellman.${name}`,
@@ -126,9 +127,8 @@ export function lowerDiffieHellmanCall(lowerer: Lowerer, call: ts.CallExpression
         "generateKeys(), computeSecret(), getPrime(), getGenerator(), getPublicKey(), getPrivateKey(), " +
           "setPublicKey(), setPrivateKey() and verifyError are supported",
       );
-    // Node reads the member as undefined (a DiffieHellmanGroup has no key
-    // setters) and throws a TypeError once the receiver and arguments are
-    // evaluated.
+    // Node reads an unsupported member as undefined and throws a TypeError
+    // once the receiver and arguments are evaluated.
     const evaluated = [access.expression, ...call.arguments.nodes].map((node): IrStmt => ({
       kind: "exprStmt",
       expr: lowerer.lowerExpr(node),
@@ -142,8 +142,6 @@ export function lowerDiffieHellmanCall(lowerer: Lowerer, call: ts.CallExpression
       loc,
     };
   }
-  if (call.arguments.nodes.some(ts.isSpreadElement))
-    lowerer.noLowering(`DiffieHellman.${name} with spread arguments`, call);
   refuseAnyOutputEncoding(lowerer, call, name);
   refuseUnmatchedOverload(lowerer, call, `DiffieHellman.${name}`);
   const invoke: IrExpr = {

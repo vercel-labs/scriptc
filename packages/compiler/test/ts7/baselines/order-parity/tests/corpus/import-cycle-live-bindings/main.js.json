@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-live-bindings/b.js",
+  "<repo>/tests/corpus/import-cycle-live-bindings/a.js",
+  "<repo>/tests/corpus/import-cycle-live-bindings/main.js"
+ ],
+ "diags": []
+}

@@ -40,6 +40,10 @@ const MODULE_FIELDS = new Set([
   "path",
   "paths",
   "require",
+  // Node's prototype members: a standalone read still needs the module
+  // graph, or the member has no Module object to answer for.
+  "load",
+  "_compile",
 ]);
 
 function cjsGlobal(lowerer: Lowerer, node: ts.Expression, name: "module" | "require"): boolean {
@@ -705,8 +709,91 @@ export function lowerNodeModuleProperty(
   expr: ts.PropertyAccessExpression,
 ): IrExpr | null {
   const direct = isCjsModuleGlobal(lowerer, expr.expression);
-  if (!direct && !nodeModuleType(lowerer, expr.expression)) return null;
-  if (expr.questionDotToken) return null;
+  // An optional read answers undefined for a nullish receiver without
+  // reading the member: the generic optional-chain lowering owns it. The
+  // CommonJS `module` global is never nullish, so `module?.load` is the
+  // plain member read.
+  if (expr.questionDotToken && !direct) {
+    // A receiver that cannot return (`function bad() { throw … }`) has no
+    // represented union for the generic lowering, which would refuse and
+    // skip the call. Node evaluates the receiver first — its exception
+    // escapes — and an optional read after a throw never happens, so the
+    // evaluation with an undefined answer is the whole call.
+    const name = expr.name.text;
+    if (name === "require" || name === "load" || name === "_compile") {
+      const memberLoc = locOf(expr);
+      const recv = expr.expression;
+      // A literal nullish receiver (`null?.load`, `undefined?.load`) is
+      // statically nullish: the chain answers undefined and there is nothing
+      // to evaluate. The generic optional lowering does not answer these — a
+      // null literal loses the chain, and the `undefined` identifier is a
+      // binding form with no lowering — so answer here.
+      const undefinedLiteral =
+        ts.isIdentifier(recv) &&
+        recv.text === "undefined" &&
+        (() => {
+          const symbol = lowerer.resolveValueSymbol(recv);
+          return (
+            symbol === null ||
+            (symbol.declarations ?? []).every((decl) => decl.getSourceFile().isDeclarationFile)
+          );
+        })();
+      const literalNullish = recv.kind === ts.SyntaxKind.NullKeyword || undefinedLiteral;
+      if (literalNullish)
+        return {
+          kind: "seqExpr",
+          stmts: [],
+          result: dynUndefinedExpr(memberLoc),
+          type: DYN,
+          loc: memberLoc,
+        };
+      const recvType = lowerer.mapTypeOf(lowerer.typeOf(recv));
+      if (recvType !== null && recvType.kind === "void") {
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(recv), loc: memberLoc }],
+          result: dynUndefinedExpr(memberLoc),
+          type: DYN,
+          loc: memberLoc,
+        };
+      }
+    }
+    return null;
+  }
+  if (!direct && !nodeModuleType(lowerer, expr.expression)) {
+    // Node's Module.prototype members are ordinary properties of whatever
+    // the receiver evaluates to: an object the analysis cannot prove is a
+    // module answers its own member (undefined on a plain object), and a
+    // receiver that cannot return still runs — Node throws from it before
+    // the read, and a returned undefined throws the read's TypeError.
+    if (
+      expr.name.text === "require" ||
+      expr.name.text === "load" ||
+      expr.name.text === "_compile"
+    ) {
+      const memberLoc = locOf(expr);
+      const recv = lowerer.lowerExpr(expr.expression);
+      const read = (value: IrExpr): IrExpr => ({
+        kind: "dynKeyGet",
+        value,
+        key: strLit(expr.name.text, memberLoc),
+        type: DYN,
+        loc: memberLoc,
+      });
+      const recvType = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+      if (recvType !== null && (recvType.kind === "undefinedT" || recvType.kind === "void"))
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: recv, loc: memberLoc }],
+          result: read(dynUndefinedExpr(memberLoc)),
+          type: DYN,
+          loc: memberLoc,
+        };
+      if (recv.type.kind !== "void") return read(lowerer.coerceToExpected(recv, DYN));
+    }
+    return null;
+  }
+  if (expr.questionDotToken && !direct) return null;
   const member = expr.name.text;
   if (member === "exports" && direct) {
     // A module whose whole export a run-time write chooses: the read is the
@@ -721,15 +808,42 @@ export function lowerNodeModuleProperty(
     const value = lowerCjsExportsObjectValue(lowerer, expr);
     if (value) return value;
   }
-  if (member === "exports" || member === "require") return null;
+  // `module.require(...)` as a CALL keeps its own lowering; the value form
+  // reads the prototype's function, as Node's does.
+  const requireCall =
+    member === "require" && ts.isCallExpression(expr.parent) && expr.parent.expression === expr;
+  if (member === "exports" || (member === "require" && requireCall)) return null;
   let moduleRef = direct
     ? cjsModuleRef(lowerer, expr.expression)
     : lowerer.lowerExpr(expr.expression);
   // A binding that holds a module view in checked-dynamic storage reads as
   // the view itself: the checker's handle type must not narrow the read back
   // to a number before the member is chosen.
-  if (moduleRef && moduleRef.kind === "dynCheck" && moduleRef.value.type.kind === "dyn")
-    moduleRef = moduleRef.value;
+  if (moduleRef && moduleRef.kind === "dynCheck" && moduleRef.value.type.kind === "dyn") {
+    // A dynamic value the checker asserts is a module is not a module view:
+    // coercing it to the view's type would check the value as a number and
+    // throw before the member was read. Node reads the member off the value
+    // itself, so evaluate the value (its own effects and exceptions stand)
+    // and answer the keyed read on it, which is undefined for a plain object.
+    const checked = moduleRef;
+    // The value is evaluated ONCE: a call that parses, or a getter, must not
+    // run twice for one member read, and both the effects and the exceptions
+    // belong to that single evaluation.
+    const viewValue = lowerer.declareHiddenLocal("%moduleViewValue", DYN);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: viewValue.id, init: checked.value, loc: checked.loc }],
+      result: {
+        kind: "dynKeyGet",
+        value: varRef(viewValue.id, DYN, checked.loc),
+        key: strLit(member, checked.loc),
+        type: DYN,
+        loc: checked.loc,
+      },
+      type: DYN,
+      loc: checked.loc,
+    };
+  }
   if (moduleRef?.type.kind === "union") {
     // `module.parent` is `ScriptcModule | null | undefined`; the module arm
     // is the only non-unit arm, and it is the one every field read wants.
@@ -753,6 +867,24 @@ export function lowerNodeModuleProperty(
     // of `module`, `require.main` or `module.children[i]`), so its members
     // read from that object.
     const memberLoc = locOf(expr);
+    if (member === "require" || member === "load" || member === "_compile") {
+      // Node's Module.prototype members: the view inherits them, and the
+      // prototype object answers the very functions the global `module` does.
+      const read: IrExpr = {
+        kind: "dynKeyGet",
+        value: { kind: "libCall", fn: "module.ctorPrototype", args: [], type: DYN, loc: memberLoc },
+        key: strLit(member, memberLoc),
+        type: DYN,
+        loc: memberLoc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: moduleRef, loc: memberLoc }],
+        result: read,
+        type: DYN,
+        loc: memberLoc,
+      };
+    }
     return {
       kind: "dynKeyGet",
       value: moduleRef,
@@ -809,6 +941,39 @@ export function lowerNodeModuleProperty(
       return call("module.loaded", BOOL);
     case "isPreloading":
       return boolLit(false, loc);
+    case "require":
+    case "load":
+    case "_compile": {
+      // Node's prototype members: function values with empty names and
+      // Node's lengths. A compiled program loads no module at run time, so
+      // calling one refuses; reading, typeof, .name/.length and identity
+      // with Module.prototype.<member> answer Node's.
+      const prototype: IrExpr = {
+        kind: "libCall",
+        fn: "module.ctorPrototype",
+        args: [],
+        type: DYN,
+        loc,
+      };
+      const read: IrExpr = {
+        kind: "dynKeyGet",
+        value: prototype,
+        key: strLit(member, loc),
+        type: DYN,
+        loc,
+      };
+      // The receiver is the Module-typed expression, not the shared
+      // prototype: Node evaluates it before the member is read, so a helper
+      // returning a Module runs its effects, and one that throws throws,
+      // exactly once (the dynamic path above sequences it the same way).
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: moduleRef, loc }],
+        result: read,
+        type: DYN,
+        loc,
+      };
+    }
     case "parent": {
       if (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
         // The runtime keeps Node's two absent cases apart: the entry is

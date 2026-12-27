@@ -7,7 +7,7 @@
   "scripts": {
     "build": "pnpm -r --filter \"./packages/*\" run build",
     "build:fresh": "rm -rf packages/compiler/dist packages/cli/dist node_modules/.cache/scriptc-tsc && pnpm build",
-    "build:native-compiler": "node --max-old-space-size=8192 --import tsx scripts/build-native-cli.mts",
+    "build:native-compiler": "node --max-old-space-size=12288 --import tsx scripts/build-native-cli.mts",
     "bench:builds": "node scripts/bench-builds.mjs",
     "bench:package-fixtures": "node scripts/bench-package-fixtures.mjs",
     "bench:runtime": "node scripts/bench-runtime.mjs",
@@ -58,7 +58,8 @@
     "typescript": "7.1.0-beta",
     "typescript5": "npm:typescript@5.9.3",
     "vercel": "58.1.0",
-    "vitest": "^3.0.0"
+    "vitest": "^3.0.0",
+    "yaml": "2.8.1"
   },
   "packageManager": "pnpm@11.1.3"
 }

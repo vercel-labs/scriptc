@@ -53,6 +53,9 @@ export class CheckerCache {
   readonly tupleTypeAnswer = new Map<Type, boolean>();
   readonly callSigsOf = new Map<Type, readonly Signature[]>();
   readonly ctorSigsOf = new Map<Type, readonly Signature[]>();
+  /** The members a type's own declaration states; null when the type has
+   * none, or when another declaration or a spread can add to them. */
+  readonly declarationMembersOf = new Map<Type, readonly Node[] | null>();
   readonly constantValueOf = new Map<Node, string | number | undefined>();
   unknownType: Type | null = null;
 
@@ -98,6 +101,7 @@ export class CheckerCache {
     this.tupleTypeAnswer.clear();
     this.callSigsOf.clear();
     this.ctorSigsOf.clear();
+    this.declarationMembersOf.clear();
     this.constantValueOf.clear();
     this.unknownType = null;
   }

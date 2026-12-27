@@ -81,6 +81,23 @@ attempt("zstd param unknown", () => zlib.zstdCompressSync(text, { params: { 9999
 attempt("zstd param wrong type", () =>
   zlib.zstdCompressSync(text, { params: { [zlib.constants.ZSTD_c_compressionLevel]: anyString } }),
 );
+// A params string names its own indices, so the first value is its first
+// UTF-16 code unit; the type error prints the whole character, not one byte.
+attempt("zstd params string", () =>
+  zlib.zstdCompressSync(text, untyped<zlib.ZstdOptions>({ params: "é" })),
+);
+
+// rejectGarbageAfterEnd is a boolean; the other types reach the ZlibBase
+// ladder after the members above and are rejected there.
+attempt("zstd rejectGarbageAfterEnd string", () =>
+  zlib.zstdCompressSync(text, untyped<zlib.ZstdOptions>({ rejectGarbageAfterEnd: "yes" })),
+);
+attempt("zstd rejectGarbageAfterEnd number", () =>
+  zlib.zstdCompressSync(text, untyped<zlib.ZstdOptions>({ rejectGarbageAfterEnd: 1 })),
+);
+attempt("zstd rejectGarbageAfterEnd null", () =>
+  zlib.zstdDecompressSync(zlib.zstdCompressSync(text), untyped<zlib.ZstdOptions>({ rejectGarbageAfterEnd: null })),
+);
 
 // Dictionaries take byte inputs and reject the other primitive types.
 attempt("brotli dictionary", () =>

@@ -1,3 +1,4 @@
+import { llvmCommentText } from "./common.js";
 /* Runtime guards for checker-proven narrowings.
  *
  * `unionNarrow`, `downcast` and `caughtNarrow` extract a payload whose arm,
@@ -25,16 +26,22 @@ export const NARROW_GUARD_MESSAGES = {
   union: `scriptc: a narrowed value does not have the type its narrowing proved${NARROW_GUARD_HINT}`,
   downcast: `scriptc: a narrowed object is not an instance of the class its narrowing proved${NARROW_GUARD_HINT}`,
   caught: `scriptc: a narrowed catch binding does not have the type its narrowing proved${NARROW_GUARD_HINT}`,
+  // An array shared with a union array view (arrayRetype) holds another arm
+  // where a narrower view of the same array reads it (guardRetargetedElem).
+  element:
+    "scriptc: an array element read through a narrower view of the array holds a value of another type " +
+    "(it was stored through a wider view of the same array)\n",
 } as const;
 
 /** Continues in a fresh block where `ok` holds; otherwise traps with the
- * message for `kind`. */
+ * message for `kind`. `B` is the builder of the function being emitted
+ * unless a helper's own builder is passed. */
 export function emitNarrowGuard(
   host: LlvmEmitterContext,
   ok: string,
   kind: keyof typeof NARROW_GUARD_MESSAGES,
+  B: BlockBuilder = host.B,
 ): void {
-  const B = host.B;
   host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
   host.declare(`declare void @scr_trap(ptr)`);
   const expected = B.tmp();
@@ -89,7 +96,7 @@ export function emitClassMembership(
       test = B.tmp();
     B.line(`${ge} = icmp uge ${host.sizeType} ${pre}, ${interval.pre}`);
     B.line(`${le} = icmp ule ${host.sizeType} ${pre}, ${interval.post}`);
-    B.line(`${test} = and i1 ${ge}, ${le} ; ${comment}`);
+    B.line(`${test} = and i1 ${ge}, ${le} ; ${llvmCommentText(comment)}`);
     if (result === undefined) result = test;
     else {
       const combined = B.tmp();

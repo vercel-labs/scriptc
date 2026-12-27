@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/child-env-absent-effects/main.ts"
+ ],
+ "diags": []
+}

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/mutable-node-global-computed-reads.js"
+ ],
+ "diags": []
+}

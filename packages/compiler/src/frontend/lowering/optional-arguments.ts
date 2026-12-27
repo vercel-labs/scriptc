@@ -32,12 +32,29 @@ export function lowerStaticallyUndefinedArgument(
   return sawVoid ? lowerer.lowerExpr(expr) : lowerer.lowerExpr(node);
 }
 
+/** A statement that runs `value` for its effects alone. A conditional whose
+ * arms both answer nothing (`c ? f() : g()` with `f` and `g` returning
+ * undefined) lowers to a void ternary, which is not a value: it runs as an
+ * `if` over its arms instead. */
+function effectStmt(value: IrExpr): IrStmt {
+  if (value.kind === "ternary" && value.type.kind === "void") {
+    return {
+      kind: "if",
+      cond: value.cond,
+      then: [effectStmt(value.then)],
+      else_: [effectStmt(value.else_)],
+      loc: value.loc,
+    };
+  }
+  return { kind: "exprStmt", expr: value, loc: value.loc };
+}
+
 /** Preserve an explicitly undefined argument's effects, then use its default. */
 export function defaultAfterUndefined(value: IrExpr, defaultValue: IrExpr): IrExpr {
   if (isSafeToDiscard(value)) return defaultValue;
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: value, loc: value.loc }],
+    stmts: [effectStmt(value)],
     result: defaultValue,
     type: defaultValue.type,
     loc: value.loc,

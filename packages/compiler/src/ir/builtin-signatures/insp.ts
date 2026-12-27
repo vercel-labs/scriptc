@@ -26,11 +26,24 @@ export const inspSignatures = defineLibFnSignatures({
   /** A u8 byte view in a union arm, element or field: a DataView, Buffer
    * or Uint8Array by its own flags. */
   "insp.bytes": { argTypes: [null, F64, F64], result: STRING },
+  /** The same view with custom inspection off (console.dir's Buffer). */
+  "insp.bytesPlain": { argTypes: [null, F64, F64], result: STRING },
   "insp.error": { argTypes: [null, F64, F64], result: STRING },
   "insp.errorHasCause": { argTypes: [null], result: BOOL },
   "insp.errorBagHasProperties": { argTypes: [DYN], result: BOOL },
   "insp.errorCause": { argTypes: [null, F64, F64], result: STRING },
   "insp.dyn": { argTypes: [DYN, F64, F64], result: STRING },
+  "insp.promisePending": { argTypes: [null, F64, F64], result: STRING },
+  "insp.promiseIsPending": { argTypes: [null], result: BOOL },
+  "insp.promiseIsRejected": { argTypes: [null], result: BOOL },
+  "insp.promiseBlocks": { argTypes: [null, F64, F64], result: BOOL },
+  "insp.promiseBlocked": { argTypes: [null, F64, F64], result: STRING },
+  "insp.promiseFulfilled": { argTypes: [null, STRING, F64, F64], result: STRING },
+  "insp.promiseRejected": { argTypes: [null, F64, F64], result: STRING },
+  "promise.payloadF64": { argTypes: [null], result: F64 },
+  "promise.payloadBool": { argTypes: [null], result: BOOL },
+  "promise.payloadStr": { argTypes: [null], result: STRING },
+  "promise.payloadRef": { argTypes: [null], result: DYN },
   "insp.dynS": { argTypes: [DYN, F64], result: STRING },
   /** util.format over a dyn array of its arguments, and
    * util.formatWithOptions(options, pack): the runtime formatter for format
@@ -49,6 +62,9 @@ export const inspSignatures = defineLibFnSignatures({
    * count: the runtime reads the options and renders the checked-dynamic
    * view. */
   "insp.inspect": { argTypes: [DYN, DYN, DYN, DYN, F64], result: STRING },
+  /** insp.inspect as the value it answers: a stylize callback that answers a
+   * non-string for a top-level primitive answers that value itself. */
+  "insp.inspectValue": { argTypes: [DYN, DYN, DYN, DYN, F64], result: DYN },
   "insp.inspectDir": { argTypes: [DYN, DYN, F64], result: STRING },
   /** A [util.inspect.custom] method's call: whether ctx.customInspect is
    * set, its depth argument (the remaining depth at recursion r of depth

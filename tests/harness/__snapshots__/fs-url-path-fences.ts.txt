@@ -24,12 +24,3 @@ fs-url-path-fences.ts:13:30 - error SC2020: 'statSync with a URL path and a late
   14 | // fs.promises checks the string source inside the call, after the
 
   hint: convert the URL first: fileURLToPath(url) from node:url
-
-fs-url-path-fences.ts:16:6 - error SC2020: 'fs.promises.copyFile with a string path before a URL path' is part of the standard library types but has no scriptc lowering yet
-
-  15 | // conversion would have run.
-  16 | void fsp.copyFile("/tmp/source", url);
-     |      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  17 | 
-
-  hint: convert the URL first: fileURLToPath(url) from node:url

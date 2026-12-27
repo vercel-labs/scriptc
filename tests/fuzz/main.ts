@@ -6,6 +6,7 @@
 //   main http-client <port> <first> <count>
 import * as bytes from "./bytes.ts";
 import { drive } from "./fz.ts";
+import * as http2 from "./http2.ts";
 import { requests } from "./http-client.ts";
 import { serve } from "./http-server.ts";
 import * as json from "./json.ts";
@@ -25,6 +26,7 @@ else if (target === "regex") drive(rest, regex.generate, regex.execute);
 else if (target === "url") drive(rest, url.generate, url.execute);
 else if (target === "zlib") drive(rest, zlib.generate, zlib.execute);
 else if (target === "http-server") serve(Number(rest[0] ?? "0"), rest[1] === "log");
+else if (target === "http2") http2.serve(Number(rest[0] ?? "0"));
 else if (target === "http-client") await requests(Number(rest[0] ?? "0"), Number(rest[1] ?? "0"), Number(rest[2] ?? "1"));
 else {
   console.error("unknown target:", target);

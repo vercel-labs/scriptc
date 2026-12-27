@@ -619,6 +619,20 @@ function checkedDynPromise(
   return { kind: "call", callee: helper, args: [promise], type: declared, loc };
 }
 
+function lowerDnsCallbackValue(lowerer: Lowerer, node: ts.Expression, what: string, loc: SrcLoc) {
+  let inline: ts.Expression = node;
+  while (ts.isParenthesizedExpression(inline)) inline = inline.expression;
+  const dynCallback = ts.isArrowFunction(inline) || ts.isFunctionExpression(inline);
+  const typed = dynCallback ? boolLit(false, loc) : callbackTakesPlaceholder(lowerer, node, loc);
+  if (!dynCallback) return { cb: lowerDnsCallback(lowerer, node, what), typed };
+  lowerer.dynParamLambdas.add(inline);
+  try {
+    return { cb: lowerDnsCallback(lowerer, node, what), typed };
+  } finally {
+    lowerer.dynParamLambdas.delete(inline);
+  }
+}
+
 /** dns module calls: lookup(hostname[, options], callback) with Node's
  * option forms, lookupService(address, port, callback), getServers() and
  * get/setDefaultResultOrder(). The runtime validates the arguments as
@@ -660,25 +674,7 @@ function lowerDnsModuleCall(
     // `all: true`. An inline callback then binds its parameters as
     // checked-dynamic values, whatever the overload the checker picked
     // says, and its body tests what actually arrived.
-    let runtimeOptions = false;
-    if (args.length === 3) {
-      let inner: ts.Expression = args[1]!;
-      while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner))
-        inner = inner.expression;
-      runtimeOptions = lowerer.mapTypeOf(lowerer.typeOf(inner))?.kind === "dyn";
-    }
-    let callbackNode: ts.Expression = last;
-    while (ts.isParenthesizedExpression(callbackNode)) callbackNode = callbackNode.expression;
-    const dynCallback =
-      runtimeOptions && (ts.isArrowFunction(callbackNode) || ts.isFunctionExpression(callbackNode));
-    const typed = dynCallback ? boolLit(false, loc) : callbackTakesPlaceholder(lowerer, last, loc);
-    if (dynCallback) lowerer.dynParamLambdas.add(callbackNode);
-    let cb: IrExpr;
-    try {
-      cb = lowerDnsCallback(lowerer, last, "lookup callbacks");
-    } finally {
-      if (dynCallback) lowerer.dynParamLambdas.delete(callbackNode);
-    }
+    const { cb, typed } = lowerDnsCallbackValue(lowerer, last, "lookup callbacks", loc);
     return {
       kind: "libCall",
       fn: "dns.lookupDyn",
@@ -696,8 +692,7 @@ function lowerDnsModuleCall(
         "the form is lookupService(address, port, callback)",
       );
     }
-    const typed = callbackTakesPlaceholder(lowerer, args[2]!, loc);
-    const cb = lowerDnsCallback(lowerer, args[2]!, "lookupService callbacks");
+    const { cb, typed } = lowerDnsCallbackValue(lowerer, args[2]!, "lookupService callbacks", loc);
     return {
       kind: "libCall",
       fn: "dns.lookupService",

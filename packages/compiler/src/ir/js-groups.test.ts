@@ -1,10 +1,12 @@
 import { expect, test } from "vitest";
-import { JS_GROUP_KEYS, planJsGroups } from "./js-groups.js";
+import { inertValue, JS_GROUP_KEYS, planJsGroups } from "./js-groups.js";
 import type { JsIcSite } from "./js-ic.js";
 import {
+  BIGINT_T,
   BOOL,
   DYN,
   F64,
+  JSVAL,
   STRING,
   VOID,
   type IrExpr,
@@ -49,6 +51,37 @@ const boxed = (value: number): IrExpr => ({
   loc,
   kind: "dynFrom",
   value: num(value),
+  type: DYN,
+});
+
+const bool = (value: boolean): IrExpr => ({ loc, kind: "boolLit", value, type: BOOL });
+const str = (value: string): IrExpr => ({ loc, kind: "strLit", value, type: STRING });
+
+/** A lib call whose name the test writes. */
+const libCall = (fn: string, args: IrExpr[], type: IrExpr["type"]): IrExpr => ({
+  loc,
+  kind: "libCall",
+  fn: fn as Extract<IrExpr, { kind: "libCall" }>["fn"],
+  args,
+  type,
+});
+
+/** A static value converted to a jsval (`ir/jsval.ts` STATIC_SOURCES). */
+const jsvalOf = (fn: string, value: IrExpr): IrExpr => libCall(fn, [value], JSVAL);
+
+/** The jsval pass boxes a jsval back into a cell for a dyn store. */
+const boxJs = (value: IrExpr): IrExpr => libCall("js.toDyn", [value], DYN);
+
+/** A unit stored into a dynamic property (`dynFrom` of `unitLit`). */
+const unit = (value: "null" | "undefined"): IrExpr => ({
+  loc,
+  kind: "dynFrom",
+  value: {
+    loc,
+    kind: "unitLit",
+    unit: value,
+    type: value === "null" ? { kind: "nullT" } : { kind: "undefinedT" },
+  },
   type: DYN,
 });
 
@@ -471,13 +504,58 @@ test("a store to an error-synchronized key is not a member", () => {
   }
 });
 
-test("a store through a jsval word is a member", () => {
-  const word: IrExpr = { loc, kind: "libCall", fn: "js.toDyn", args: [num(3)], type: DYN };
+test("a store of a boxed immediate is a member", () => {
+  for (const word of [
+    boxJs(jsvalOf("js.fromF64", num(3))),
+    boxJs(jsvalOf("js.fromBool", bool(false))),
+    boxJs(jsvalOf("js.fromStr", str("x"))),
+  ]) {
+    const fn = fnBody([
+      { loc, kind: "exprStmt", expr: write(setOf("qty"), "item", word) },
+      ret(read(getOf("qty"), "item")),
+    ]);
+    expect(summarize(fn)).toEqual([{ subject: "item", keys: ["qty"], members: ["0s", "0"] }]);
+  }
+});
+
+test("a store of a boxed value of unknown kind is a clobber", () => {
+  for (const word of [
+    boxJs(jsvalOf("js.fromBigInt", ref("big", BIGINT_T))),
+    boxJs(ref("word", JSVAL)),
+    boxJs({ loc, kind: "call", callee: "pick", args: [], type: JSVAL }),
+  ]) {
+    const fn = fnBody([
+      { loc, kind: "exprStmt", expr: read(getOf("price"), "item") },
+      { loc, kind: "exprStmt", expr: write(setOf("qty"), "item", word) },
+      { loc, kind: "exprStmt", expr: read(getOf("meta"), "item") },
+    ]);
+    expect(summarize(fn)).toEqual([
+      { subject: "item", keys: ["price", "meta"], members: ["0", "1r"] },
+    ]);
+  }
+});
+
+test("stores of null and undefined join the group", () => {
   const fn = fnBody([
-    { loc, kind: "exprStmt", expr: write(setOf("qty"), "item", word) },
-    ret(read(getOf("qty"), "item")),
+    { loc, kind: "exprStmt", expr: read(getOf("kind"), "item") },
+    { loc, kind: "exprStmt", expr: write(setOf("left"), "item", unit("null")) },
+    { loc, kind: "exprStmt", expr: write(setOf("right"), "item", unit("undefined")) },
+    ret(read(getOf("kind"), "item")),
   ]);
-  expect(summarize(fn)).toEqual([{ subject: "item", keys: ["qty"], members: ["0s", "0"] }]);
+  expect(summarize(fn)).toEqual([
+    { subject: "item", keys: ["kind", "left", "right"], members: ["0", "1s", "2s", "0"] },
+  ]);
+});
+
+test("inert values are the region's immediate kinds and their boxes", () => {
+  expect(inertValue(boxed(1))).toBe(true);
+  expect(inertValue(unit("null"))).toBe(true);
+  expect(inertValue(unit("undefined"))).toBe(true);
+  for (const fn of ["js.fromF64", "js.fromBool", "js.fromStr"])
+    expect(inertValue(boxJs(jsvalOf(fn, num(1))))).toBe(true);
+  expect(inertValue(boxJs(jsvalOf("js.fromBigInt", ref("big", BIGINT_T))))).toBe(false);
+  expect(inertValue(boxJs(ref("word", JSVAL)))).toBe(false);
+  expect(inertValue({ ...boxed(1), liveRef: true } as IrExpr)).toBe(false);
 });
 
 test("a clean store leaves the members after it clean", () => {

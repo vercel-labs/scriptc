@@ -158,6 +158,10 @@ nativeToolchainTest(
       // node:sqlite's unit and the vendored SQLite engine it links.
       "scr_sqlite_db_new",
       "sqlite3_step",
+      // The channel's listener introspection hooks are published when a fork
+      // creates the process channel, not by a load-time constructor, which
+      // would retain the hook table and scr_dyn_dispose with it everywhere.
+      "scr_ipc_listener_hooks",
     ]) {
       expect(helloSymbols, `hello retains ${family}`).not.toContain(family);
     }

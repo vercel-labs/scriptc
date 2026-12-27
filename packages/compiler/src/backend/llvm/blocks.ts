@@ -9,6 +9,7 @@
  * code after it); here the lines are DROPPED instead, and emitStmts skips
  * whole statements once the current block is terminated, so no dropped
  * definition can leak into a later block. */
+import { sanitizeLlvmComments } from "../literals.js";
 import { UNWIND_RESUME, UNWIND_SLOT } from "./unwind-abi.js";
 
 /** An inline dyn release call, and the comment that marks one emitted
@@ -32,6 +33,10 @@ export class BlockBuilder {
   excCellInvariant = false;
   /** The entry-block load of the active exception cell, once requested. */
   excCell: string | null = null;
+  /** The address of each thread-local global this function addresses, by
+   * global symbol: threads reach their own copy through a call on Darwin, so
+   * one per global stays here rather than at each use. */
+  readonly threadLocalAddresses = new Map<string, string>();
   /** Function epilogue shared by normal and exceptional returns. */
   returnEpilogue: string | null = null;
   /** Temps known to hold immortal values (temp names are only unique
@@ -71,7 +76,7 @@ export class BlockBuilder {
     if (this.cur.term === null) {
       const call = this.unmergedCalls && s.startsWith("call ") ? `${s} nomerge` : s;
       const marked = this.loopDepth > 0 && s.startsWith(DYN_RELEASE_CALL) ? call + LOOP_SITE : call;
-      this.cur.lines.push(`  ${this.withDebugLocation(marked)}`);
+      this.cur.lines.push(`  ${this.withDebugLocation(sanitizeLlvmComments(marked))}`);
     }
   }
 

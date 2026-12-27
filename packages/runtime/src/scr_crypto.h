@@ -124,6 +124,7 @@ extern int (*scr_crypto_crypto_key_info)(const ScrDyn *value, const unsigned cha
  * the ciphers and Hmac constructors call it when a CryptoKey supplies the
  * key bytes. */
 extern void (*scr_crypto_deprecate_crypto_key)(void);
+extern void (*scr_crypto_deprecate_non_extractable_from)(void);
 /* Throws Node's ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE for a public or private
  * key used where a secret key is expected (scr_lib.c). */
 void scr_crypto_invalid_key_object_type(bool private_key);

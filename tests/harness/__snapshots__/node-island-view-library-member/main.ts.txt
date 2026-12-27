@@ -1,4 +1,4 @@
-node-island-view-library-member/main.ts:12:11 - error SC8010: an island object typed as the program record 'Url', whose member 'query' is declared 'ParsedUrlQuery' (an island array, tuple, Map, Set or library object has no native counterpart yet; declare the member with the island's type or 'unknown') cannot cross into or out of a Node island yet
+node-island-view-library-member/main.ts:12:11 - error SC8010: an island object typed as the program record 'Url', whose member 'query.[key]' is declared 'string[]' (an island array, tuple, Map, Set or library object has no native counterpart yet; declare the member with the island's type or 'unknown') cannot cross into or out of a Node island yet
 
   11 | 
   12 | const u = parseLink("/path?k=v&k=w", true);

@@ -1,18 +1,22 @@
-import { arrayOf, BOOL, DYN, F64, STRING } from "../ir.js";
+import { arrayOf, BOOL, DYN, F64, STRING, VOID } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The wrapper builtin call slots. */
 export const wrapperSignatures = defineLibFnSignatures({
   /** A primitive wrapper object (scr_js_wrapper_new): the kind
-   * (0 String, 1 Number, 2 Boolean), the value it converts, and the three
-   * constructor values for the prototypes' `constructor`. */
-  "wrapper.new": { argTypes: [F64, DYN, DYN, DYN, DYN], result: DYN },
+   * (0 String, 1 Number, 2 Boolean), the value it converts, and the
+   * compiled constructor of that kind, for the prototype's `constructor`. */
+  "wrapper.new": { argTypes: [F64, DYN, DYN], result: DYN },
   /** ToObject (scr_js_wrapper_to_object): a wrapper for a primitive, the
-   * value for an object, a fresh object for null/undefined; then the
-   * three constructor values. */
-  "wrapper.toObject": { argTypes: [DYN, DYN, DYN, DYN], result: DYN },
-  /** `value instanceof String/Number/Boolean` (scr_js_wrapper_instance_of):
-   * the kind's prototype on the value's chain. */
+   * value for an object, a fresh object for null/undefined; then the same
+   * constructor values and Symbol's. */
+  "wrapper.toObject": { argTypes: [DYN, DYN, DYN, DYN, DYN, DYN], result: DYN },
+  /** The program's own constructor for one wrapper kind, installed when a
+   * module body starts (scr_js_wrapper_install_constructors). */
+  "wrapper.installConstructors": { argTypes: [F64, DYN], result: VOID },
+  /** `value instanceof String/Number/Boolean/BigInt/Symbol`
+   * (scr_js_wrapper_instance_of): the kind's prototype on the value's
+   * chain. */
   "wrapper.instanceOf": { argTypes: [DYN, F64], result: BOOL },
   /** Object.prototype.toString with the [[PrimitiveValue]] brands
    * (scr_js_wrapper_object_tag); dyn.objectTag otherwise. */

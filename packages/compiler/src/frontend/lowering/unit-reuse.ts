@@ -1,4 +1,4 @@
-/* Reuse of lowered units across builds (SCRIPTC_INCR_LOWERING=1).
+/* Reuse of lowered units across builds (on by default; SCRIPTC_INCR_LOWERING=0 turns it off).
  *
  * A build with a unit store records every reachable-emit unit
  * (unit-journal.ts) and writes the records to the store, one entry per
@@ -66,6 +66,7 @@ import {
   type StoredRecord,
   type UnitRecord,
 } from "./unit-journal.js";
+import { RESPONSE_OWN_MEMBERS } from "./lower-stdlib.js";
 
 /** Where a build's unit entries live. The store's owner keys the program
  * entry by everything the lowered module depends on besides the program's
@@ -129,9 +130,14 @@ export function directoryUnitStore(directory: string, key: string): UnitStore {
   };
 }
 
-/** Whether builds reuse lowered units (SCRIPTC_INCR_LOWERING=1). */
-export function unitReuseEnabled(): boolean {
-  return process.env["SCRIPTC_INCR_LOWERING"] === "1";
+/** Whether builds reuse lowered units. On by default: a build with a
+ * persistent cache records the units it lowers so the next build can apply
+ * them. `SCRIPTC_INCR_LOWERING=0` turns it off and `=1` states it. This is
+ * the lowering posture, not whether a store exists: a build with
+ * SCRIPTC_NO_CACHE keeps no store but still lowers the same way, so its
+ * output matches a cached build's. */
+export function unitReuseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env["SCRIPTC_INCR_LOWERING"] !== "0";
 }
 
 /** Whether every unit whose record would apply lowers again and is checked
@@ -298,12 +304,14 @@ const STRING_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
   ts.SyntaxKind.NoSubstitutionTemplateLiteral,
 ]);
 
-/** The kinds that assign to their operand. */
+/** The kinds that write a member: an assignment, an update, a `delete`, and
+ * the reflective calls that define or copy one (`Object.defineProperty`). */
 const WRITE_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
   ts.SyntaxKind.BinaryExpression,
   ts.SyntaxKind.PrefixUnaryExpression,
   ts.SyntaxKind.PostfixUnaryExpression,
   ts.SyntaxKind.DeleteExpression,
+  ts.SyntaxKind.CallExpression,
 ]);
 
 /** The operators of assignments. */
@@ -350,10 +358,18 @@ function spelledNames(node: ts.Node, surfaceOnly: boolean, out: Set<string>): vo
   });
 }
 
+/** The name `assignedNames` reports for a write whose member its source does
+ * not spell: a computed key can name any member the program spells, so no
+ * record that spells a name is safe from it. */
+const ANY_MEMBER = "*";
+
 /** The names `node`'s text writes to outside it: the bindings, properties
- * and elements that its assignments, `++`, `--` and `delete` target, but
- * not bindings declared inside `node`. A property write names the property;
- * an element write names what the element's object spells. */
+ * and elements that its assignments, `++`, `--` and `delete` target, and the
+ * members its reflective definitions name (`Object.defineProperty` and
+ * friends), but not bindings declared inside `node`. A property write names
+ * the property; an element write names what the element's object spells and
+ * the member its key names, or ANY_MEMBER when the key expression does not
+ * spell one. */
 function assignedNames(node: ts.Node, hooks: UnitReuseHooks): string[] {
   const out = new Set<string>();
   const spellsOutside = (expression: ts.Node): void => {
@@ -367,13 +383,66 @@ function assignedNames(node: ts.Node, hooks: UnitReuseHooks): string[] {
       NAME_KINDS,
     );
   };
+  /** The member a key expression names: a literal names one, and any other
+   * expression can name any member. */
+  const keyed = (key: ts.Expression | undefined): void => {
+    if (key === undefined) return;
+    const literal = ts.isParenthesizedExpression(key) ? key.expression : key;
+    if (ts.isStringLiteralLike(literal) || ts.isNumericLiteral(literal)) out.add(literal.text);
+    else out.add(ANY_MEMBER);
+  };
+  /** The members a source of properties spells: an object literal's keys, or
+   * any member for a value the walk cannot read. */
+  const propertiesOf = (source: ts.Expression | undefined): void => {
+    if (source === undefined) return;
+    if (!ts.isObjectLiteralExpression(source)) {
+      out.add(ANY_MEMBER);
+      return;
+    }
+    for (const property of source.properties.nodes) {
+      const name = property.name;
+      if (ts.isSpreadAssignment(property) || name === undefined) out.add(ANY_MEMBER);
+      else if (ts.isComputedPropertyName(name)) keyed(name.expression);
+      else if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
+        out.add(name.text);
+      else out.add(ANY_MEMBER);
+    }
+  };
+  /** The members a reflective definition writes: `Object.defineProperty` and
+   * friends name them in an argument, which no assignment walk sees. The
+   * whole-program facts that decide whether a call keeps its native lowering
+   * read those definitions (a fetch handle's own members, a built-in
+   * member's native readers), so a declaration that gains or loses one must
+   * stop the records that spell the member. */
+  const defined = (call: ts.CallExpression): void => {
+    const callee = call.expression;
+    if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) return;
+    const holder = callee.expression.text;
+    if ((holder !== "Object" && holder !== "Reflect") || hooks.isLocal(callee.expression, node))
+      return;
+    const args = call.arguments.nodes;
+    switch (callee.name.text) {
+      case "defineProperty":
+      case "set":
+        keyed(args[1]);
+        break;
+      case "defineProperties":
+        propertiesOf(args[1]);
+        break;
+      case "assign":
+        for (const source of args.slice(1)) propertiesOf(source);
+        break;
+    }
+  };
   const written = (target: ts.Node): void => {
     if (ts.isParenthesizedExpression(target)) written(target.expression);
     else if (ts.isIdentifier(target)) {
       if (!hooks.isLocal(target, node)) out.add(target.text);
     } else if (ts.isPropertyAccessExpression(target)) out.add(target.name.text);
-    else if (ts.isElementAccessExpression(target)) spellsOutside(target.expression);
-    else if (ts.isObjectLiteralExpression(target)) {
+    else if (ts.isElementAccessExpression(target)) {
+      spellsOutside(target.expression);
+      keyed(target.argumentExpression);
+    } else if (ts.isObjectLiteralExpression(target)) {
       for (const property of target.properties.nodes) {
         if (ts.isShorthandPropertyAssignment(property)) written(property.name);
         else if (ts.isPropertyAssignment(property)) written(property.initializer);
@@ -397,6 +466,7 @@ function assignedNames(node: ts.Node, hooks: UnitReuseHooks): string[] {
         )
           written(child.operand);
       } else if (ts.isDeleteExpression(child)) written(child.expression);
+      else if (ts.isCallExpression(child)) defined(child);
     },
     WRITE_KINDS,
   );
@@ -641,9 +711,14 @@ function fileTable(
   const aliases: Alias[] = [];
   const keys = new Set<string>();
   let global = "";
+  // The keys only grow, so the ordinal search for a key resumes where its
+  // last one ended: many declarations sharing a key probe each ordinal once.
+  const nextOrdinal = new Map<string, number>();
   const unique = (key: string): string => {
-    let out = key;
-    for (let ordinal = 1; keys.has(out); ordinal++) out = `${key}#${ordinal}`;
+    let ordinal = nextOrdinal.get(key) ?? 0;
+    let out = ordinal === 0 ? key : `${key}#${ordinal}`;
+    while (keys.has(out)) out = `${key}#${++ordinal}`;
+    nextOrdinal.set(key, ordinal + 1);
     keys.add(out);
     return out;
   };
@@ -801,6 +876,10 @@ export class UnitReuse {
     aliases: readonly Alias[],
   ) {
     this.previous = previous !== null && previous.program === program ? previous.tables : null;
+    // A build that finds the program entry records its units, so the next
+    // build can apply them. The first build into a cache writes only the
+    // declaration tables: it lowers as a build without reuse does and leaves
+    // recording to the build after it.
     this.records = previous !== null;
     this.changed =
       this.previous === null ? new Set() : changedNames(this.previous, tables, nodes, aliases);
@@ -889,6 +968,12 @@ export class UnitReuse {
         const ownerName = nameNodeOf(owner);
         if (ownerName !== undefined && ts.isIdentifier(ownerName)) names.add(ownerName.text);
       }
+      // A fetch handle's own-property census (handle-properties.ts) decides
+      // how its members lower, and a write under a key the source does not
+      // spell can name any of them: a record that reads one must not keep
+      // its native call once such a write appears or goes.
+      if (this.changed.has(ANY_MEMBER))
+        for (const spelled of names) if (RESPONSE_OWN_MEMBERS.has(spelled)) return null;
       for (const spelled of names) if (this.changed.has(spelled)) return null;
     }
     return storedRecord(stored);

@@ -2,13 +2,16 @@
 // forms that still refuse, each by name (tsc-clean, outside the subset).
 
 // The constructor of a generic class's instance as a value: two
-// instantiations are one class in JavaScript and two class objects here.
-// Its name compiles.
+// instantiations are one class in JavaScript, so the read answers the class
+// and its name compiles. Constructing through it does not: the class's
+// instantiations share no single constructor to call.
 class Box<T> {
   value: T | undefined = undefined;
 }
 const constructors: unknown[] = [new Box<number>().constructor];
 console.log(constructors.length, new Box<number>().constructor.name);
+const boxed = new Box<number>();
+new (boxed.constructor as typeof Box)();
 
 // Binding the constructor as a class value when a subclass takes other
 // constructor arguments: the bound value could not construct through the

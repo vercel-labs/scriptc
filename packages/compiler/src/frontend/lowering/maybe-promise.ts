@@ -1,5 +1,5 @@
 import { varRef } from "../../ir/build.js";
-import { BOOL, isUnitType, typeEquals, VOID } from "../../ir/ir.js";
+import { BOOL, isUnitType, sortArms, typeEquals, UNDEFINED_T, VOID } from "../../ir/ir.js";
 import type { IrExpr, IrStmt, IrType, IrUnionDef, SrcLoc } from "../../ir/ir.js";
 import type * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
@@ -48,6 +48,25 @@ export function promiseArmedUnionOf(lowerer: Lowerer, t: IrType): MaybePromiseUn
   const promise = def.arms[promiseTag]!;
   if (promise.kind !== "promise") return null;
   return { def, promiseTag, promise };
+}
+
+/** The type `await` answers for a promise-armed union: the promise arm's
+ * settled type beside every other arm, flattened like a union arm and
+ * interned as the source union's own variants. */
+export function maybePromiseSettledType(lowerer: Lowerer, mp: MaybePromiseUnion): IrType {
+  const arms: IrType[] = [];
+  const push = (arm: IrType): void => {
+    if (arm.kind === "union") {
+      for (const inner of lowerer.unions.get(arm.unionId)?.arms ?? [arm]) push(inner);
+      return;
+    }
+    if (!arms.some((candidate) => typeEquals(candidate, arm))) arms.push(arm);
+  };
+  for (const arm of mp.def.arms) {
+    push(arm.kind === "promise" ? (arm.inner.kind === "void" ? UNDEFINED_T : arm.inner) : arm);
+  }
+  if (arms.length === 1) return arms[0]!;
+  return { kind: "union", unionId: lowerer.unions.transform(mp.def, sortArms(arms)) };
 }
 
 function unionTagTest(mp: MaybePromiseUnion, value: IrExpr, tag: number, loc: SrcLoc): IrExpr {
@@ -137,6 +156,19 @@ export function lowerMaybePromiseAwait(
       `awaiting '${lowerer.fmt(value.type)}' (the awaited result type has no compiled representation)`,
     );
   }
+  return maybePromiseAwaitValue(lowerer, expr, value, mp, resultT, loc);
+}
+
+/** `lowerMaybePromiseAwait` for a caller that knows the settled type itself
+ * (a callback result, an array element): `node` only reports a refusal. */
+export function maybePromiseAwaitValue(
+  lowerer: Lowerer,
+  node: ts.Node,
+  value: IrExpr,
+  mp: MaybePromiseUnion,
+  resultT: IrType,
+  loc: SrcLoc,
+): IrExpr {
   const local = lowerer.declareHiddenLocal("%maybePromise", value.type);
   const ref = varRef(local.id, value.type, loc);
   const inner = mp.promise.inner;
@@ -174,7 +206,7 @@ export function lowerMaybePromiseAwait(
   if (settled === null || rest === null) {
     lowerer.unsupported(
       "SC1090",
-      expr,
+      node,
       `awaiting '${lowerer.fmt(value.type)}' (its arms do not all convert to the awaited result '${lowerer.fmt(resultT)}')`,
     );
   }

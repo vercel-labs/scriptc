@@ -72,8 +72,13 @@ console.log(countByte(a, 10), countOther(new Float32Array([1, NaN]), 1), d[0], k
 `);
   for (const name of ["countByte", "countOther", "lower", "kinds", "copyPast"])
     expect(body(name), name).not.toMatch(UNION);
-  // The comparison is the plain element compare.
-  expect(body("countByte")).toMatch(/fcmp oeq double|icmp eq i32/);
+  // The comparison is the plain element compare: a double compare, or an
+  // exact integer compare once both operands carry integer ranges (an
+  // in-bounds u8 read and an int32 parameter compare as widened i64s).
+  expect(body("countByte")).toMatch(/fcmp oeq double|icmp eq i(?:32|64)/);
+  // The bounds proof covers `a[i]` under `i < a.length`, so the read takes
+  // no NaN arm for an out-of-bounds index.
+  expect(body("countByte")).not.toMatch(/bytes\.read\.invalid/);
 });
 
 test("reads that may be undefined on both sides keep undefined === undefined", async () => {

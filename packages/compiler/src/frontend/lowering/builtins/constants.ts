@@ -1,6 +1,6 @@
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer, own } from "../lowerer.js";
-import { canonicalBuiltinModule, isJsSourceFile, locOf, requireSpecOf } from "../../program.js";
+import { canonicalBuiltinModule, locOf, requireSpecOf } from "../../program.js";
 import { builtinConstLit } from "../surfaces.js";
 import { HTTP2_CONSTANTS } from "../http2-constants.js";
 import { CRYPTO_CONSTANTS } from "../crypto-tables.js";
@@ -292,19 +292,42 @@ export function fsConstantsObject(loc: SrcLoc): IrExpr {
 }
 
 /** `fs.constants.O_RDONLY` (any member the access-mode literals do not
- * cover): a read of the runtime object, so a constant the target lacks
- * reads as undefined in JavaScript and fails the number check in
- * TypeScript, whose declarations promise every name. */
+ * cover): a read of the runtime object, which the target's libc macros
+ * fill, so a name the platform lacks reads as undefined. The declarations
+ * type every member as a number, which no platform keeps for all of them
+ * (O_SYMLINK is Darwin's, O_NOFOLLOW and O_NONBLOCK are missing on
+ * Windows), so the read keeps its dynamic origin and maybeNarrow arms it
+ * with the absent type (narrowing.ts), as an os.constants member is armed:
+ * `typeof` and `??` answer at run time, and a number use converts, and
+ * reports the absent value there. */
 export function fsConstantMemberRead(expr: ts.PropertyAccessExpression): IrExpr {
   const loc = locOf(expr);
-  const read: IrExpr = {
+  return {
     kind: "dynKeyGet",
     value: fsConstantsObject(loc),
     key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
     type: DYN,
     loc,
   };
-  return isJsSourceFile(ts.getSourceFileOfNode(expr))
-    ? read
-    : { kind: "dynCheck", value: read, type: F64, loc };
+}
+
+/** True for a read of a member of `fs.constants` through the module or a
+ * named `constants` import — the reads whose member set comes from the
+ * target's libc, so the declared `number` is not a promise the platform
+ * keeps. The access-mode bits the lowering bakes read the same way. */
+export function isPlatformDependentFsConstantsRead(lowerer: Lowerer, node: ts.Node): boolean {
+  if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return false;
+  if (ts.isPrivateIdentifier(node.name)) return false;
+  const receiver = node.expression;
+  if (ts.isIdentifier(receiver)) {
+    const bi = builtinImportOf(lowerer, receiver);
+    return bi !== null && isFsConstantsMember(bi);
+  }
+  if (!ts.isPropertyAccessExpression(receiver)) return false;
+  const bi = lowerer.builtinMemberOf(receiver);
+  return bi !== null && isFsConstantsMember(bi);
+}
+
+function isFsConstantsMember(bi: { module: string; member: string }): boolean {
+  return (bi.module === "fs" || bi.module === "fs/promises") && bi.member === "constants";
 }

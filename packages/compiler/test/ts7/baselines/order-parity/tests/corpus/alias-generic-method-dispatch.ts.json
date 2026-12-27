@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/alias-generic-method-dispatch.ts"
+ ],
+ "diags": []
+}

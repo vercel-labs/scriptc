@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/collection-plain-items/collection.ts",
+  "<repo>/tests/corpus/collection-plain-items/main.ts"
+ ],
+ "diags": []
+}

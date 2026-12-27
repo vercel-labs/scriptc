@@ -4,14 +4,16 @@
     "runner": "macos-15",
     "helper": "llvm-darwin-arm64",
     "runtime": "runtime-darwin-arm64",
-    "cli": "cli-darwin-arm64"
+    "cli": "cli-darwin-arm64",
+    "lld_dist": "arm64"
   },
   {
     "platform": "darwin-x64",
     "runner": "macos-15-intel",
     "helper": "llvm-darwin-x64",
     "runtime": "runtime-darwin-x64",
-    "cli": "cli-darwin-x64"
+    "cli": "cli-darwin-x64",
+    "lld_dist": "x64"
   },
   {
     "platform": "linux-x64",
@@ -39,6 +41,13 @@
     "helper": "llvm-win32-x64-msvc",
     "runtime": "runtime-win32-x64-msvc",
     "cli": "cli-win32-x64-msvc",
+    "use_zig": true
+  },
+  {
+    "platform": "windows-arm64",
+    "runner": "windows-2022",
+    "helper": "llvm-win32-x64-msvc",
+    "runtime": "runtime-win32-arm64-msvc",
     "use_zig": true
   },
   {

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-to-primitive-unary-plus-bigint.ts"
+ ],
+ "diags": []
+}

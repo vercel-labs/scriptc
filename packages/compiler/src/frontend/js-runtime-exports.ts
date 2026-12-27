@@ -38,6 +38,17 @@ export interface RuntimeExport {
   conflict?: boolean;
 }
 
+/** One walk's answers, keyed by module and export name, so a re-export graph
+ * that reconverges through several star paths answers each module/name pair
+ * once instead of once per path. `cycles` counts active-path truncations: an
+ * answer that skipped a module already on the path read a partial graph, so
+ * the frames it contributed to are not memoized. A frame that never truncated
+ * answered the same query an empty path would, which is what its key names. */
+interface ExportWalk {
+  readonly memo: Map<string, { export: RuntimeExport | null }>;
+  cycles: number;
+}
+
 /** The runtime export a JavaScript module provides under `name`, or null when
  * Node's linker would find no such export. */
 export function jsRuntimeExportOf(
@@ -45,7 +56,7 @@ export function jsRuntimeExportOf(
   module: ts.SourceFile,
   name: string,
 ): RuntimeExport | null {
-  return findExport(ctx, module, name, new Set());
+  return findExport(ctx, module, name, new Set(), { memo: new Map(), cycles: 0 });
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
@@ -103,11 +114,12 @@ function localExportOf(
   module: ts.SourceFile,
   element: ts.ExportSpecifier,
   seen: ReadonlySet<string>,
+  walk: ExportWalk,
 ): RuntimeExport | null {
   // `export { local as exported }`: the LOCAL name is the property name.
   const localName = (element.propertyName ?? element.name).text;
   const binding = importBindingOf(ctx, module, localName);
-  if (binding !== null) return findExport(ctx, binding.dep, binding.imported, seen);
+  if (binding !== null) return findExport(ctx, binding.dep, binding.imported, seen, walk);
   const local = ctx.checker.getSymbolAtLocation(element.propertyName ?? element.name);
   return local === undefined ? null : { symbol: local };
 }
@@ -119,6 +131,7 @@ function ownExportOf(
   module: ts.SourceFile,
   name: string,
   seen: ReadonlySet<string>,
+  walk: ExportWalk,
 ): RuntimeExport | null {
   for (const stmt of module.statements.nodes) {
     if (ts.isImportDeclaration(stmt)) continue;
@@ -144,9 +157,9 @@ function ownExportOf(
           if (dep === null || dep.isDeclarationFile || ctx.isCjsModule(dep))
             return { symbol: null };
           const imported = (element.propertyName ?? element.name).text;
-          return findExport(ctx, dep, imported, seen);
+          return findExport(ctx, dep, imported, seen, walk);
         }
-        return localExportOf(ctx, module, element, seen);
+        return localExportOf(ctx, module, element, seen, walk);
       }
       continue;
     }
@@ -182,6 +195,7 @@ function findExport(
   module: ts.SourceFile,
   name: string,
   seen: ReadonlySet<string>,
+  walk: ExportWalk,
 ): RuntimeExport | null {
   if (module.isDeclarationFile) return { symbol: null };
   // A CommonJS module's export table comes from Node's lexer, which this
@@ -189,10 +203,32 @@ function findExport(
   // rule) rather than hiding a binding Node serves.
   if (ctx.isCjsModule(module)) return { symbol: null };
   const key = `${module.fileName}\0${name}`;
-  if (seen.has(key)) return null;
-  const next = new Set(seen);
-  next.add(key);
-  const own = ownExportOf(ctx, module, name, next);
+  if (seen.has(key)) {
+    // The path closed on itself. This answer is partial, so the frames it
+    // contributes to are the ones the memo must not keep.
+    walk.cycles += 1;
+    return null;
+  }
+  const memoized = walk.memo.get(key);
+  if (memoized !== undefined) return memoized.export;
+  const cyclesBefore = walk.cycles;
+  const resolved = exportOfModule(ctx, module, name, new Set(seen).add(key), walk);
+  // A frame no truncation reached answered the same query an empty path
+  // answers, so a later path reads it instead of walking its stars again.
+  if (walk.cycles === cyclesBefore) walk.memo.set(key, { export: resolved });
+  return resolved;
+}
+
+/** The export `module` provides under `name`, given the path that reaches it:
+ * its own statements, then the stars for a name none of them names. */
+function exportOfModule(
+  ctx: RuntimeExportContext,
+  module: ts.SourceFile,
+  name: string,
+  seen: ReadonlySet<string>,
+  walk: ExportWalk,
+): RuntimeExport | null {
+  const own = ownExportOf(ctx, module, name, seen, walk);
   if (own !== null) return own;
   if (name === "default") return null;
   let found: RuntimeExport | null = null;
@@ -210,7 +246,7 @@ function findExport(
       if (found === null) found = { symbol: null };
       continue;
     }
-    const candidate = findExport(ctx, dep, name, next);
+    const candidate = findExport(ctx, dep, name, seen, walk);
     if (candidate === null) continue;
     // Two stars contribute the name: Node keeps it only when both paths end
     // at the SAME declaration; a name this walk cannot name (a re-export

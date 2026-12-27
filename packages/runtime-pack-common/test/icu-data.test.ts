@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,15 +6,9 @@ import {
   filterIcuData,
   icuDataItemDropped,
   icuDataItems,
-  icuDataMatchesPin,
   publishBytes,
   readVerifiedArchive,
 } from "../scripts/icu-data.mjs";
-import {
-  DARWIN_ICU_DATA_DROPPED,
-  DARWIN_PACK_DATA_SHA256,
-  DARWIN_PACK_DATA_SIZE,
-} from "../scripts/icu-inputs.mjs";
 
 /** A common data file in ICU's layout: a 32-byte header with the 0xda27
  * magic, the table of contents, the names, and each item at a 16-byte
@@ -60,43 +53,6 @@ test("the dropped categories match trees and root-level converters only", () => 
   const dropped = items.map(([name]) => icuDataItemDropped(name));
   expect(dropped).toEqual([false, true, false, false, true, true, false, false]);
   expect(icuDataItemDropped("icudt78l/brkitr/x.cnv")).toBe(false);
-});
-
-test("the darwin cut keeps every locale bundle and region's other items move", () => {
-  const names = [
-    "icudt78l/de.res",
-    "icudt78l/curr/de.res",
-    "icudt78l/brkitr/word.brk",
-    "icudt78l/coll/de.res",
-    "icudt78l/zone/de.res",
-    "icudt78l/brkitr/x.cnv",
-    "icudt78l/ibm-1047_P100-1995.cnv",
-    "icudt78l/unames.icu",
-  ];
-  const kept = names.filter((name) => !icuDataItemDropped(name, DARWIN_ICU_DATA_DROPPED));
-  // Every locale bundle survives; the trees Apple's libicucore serves do not.
-  expect(kept).toEqual(["icudt78l/de.res", "icudt78l/curr/de.res"]);
-  for (const name of names.slice(0, 2))
-    expect(icuDataItemDropped(name, DARWIN_ICU_DATA_DROPPED)).toBe(false);
-});
-
-test("the darwin pack's data is pinned to the R artifact", () => {
-  // The build filters the pinned icudt78l.dat and refuses any other result, so
-  // the darwin pack ships exactly this file: 6.94 MiB, all locales, the trees
-  // in DARWIN_ICU_DATA_DROPPED left out.
-  expect(DARWIN_PACK_DATA_SIZE).toBe(7_279_152);
-  expect(DARWIN_PACK_DATA_SHA256).toBe(
-    "b31fab10af32fe0e70864665e7b4adc178af4a8f17bbe9baf74b1af926532570",
-  );
-  const bytes = Buffer.from("darwin pack data");
-  const hash = createHash("sha256").update(bytes).digest("hex");
-  expect(icuDataMatchesPin(bytes, bytes.length, hash)).toBe(true);
-  // A pin for other bytes, a short file and a long one are all refused.
-  expect(icuDataMatchesPin(bytes, bytes.length, "0".repeat(64))).toBe(false);
-  expect(icuDataMatchesPin(bytes, bytes.length + 1, hash)).toBe(false);
-  expect(icuDataMatchesPin(Buffer.concat([bytes, Buffer.from("x")]), bytes.length, hash)).toBe(
-    false,
-  );
 });
 
 test("a filtered file keeps the accepted items' names, order and bytes", () => {

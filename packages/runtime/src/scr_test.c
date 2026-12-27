@@ -558,25 +558,13 @@ static void scr_test_ensure_started(ScrTestCtx *t) {
 static SCR_TL ScrStr *scr_test_entry; /* the compiled entry file's path, owned */
 
 enum { SCR_TR_START = 0, SCR_TR_END = 1, SCR_TR_ERROR = 2 };
-static SCR_TL double scr_test_tr_handles[3] = {-1, -1, -1};
+static SCR_TL ScrDcHandleCache scr_test_tr_cache[3];
+static const char *const scr_test_tr_names[] = {"tracing:node.test:start",
+                                               "tracing:node.test:end",
+                                               "tracing:node.test:error"};
 
 static double scr_test_tr_channel(int which) {
-  if (scr_optional_dc == NULL) return NAN;
-  if (scr_test_tr_handles[which] >= 0) return scr_test_tr_handles[which];
-  static const char *const names[] = {"tracing:node.test:start", "tracing:node.test:end",
-                                      "tracing:node.test:error"};
-  const char *name = names[which];
-  ScrStr *text = scr_str_new(name, strlen(name));
-  ScrDyn *key = scr_dyn_new_str(text);
-  scr_str_release(text);
-  double handle = scr_optional_dc->channel(key);
-  scr_dyn_release(key);
-  if (scr_exc_pending()) {
-    scr_exc_clear();
-    handle = NAN;
-  }
-  scr_test_tr_handles[which] = handle;
-  return handle;
+  return scr_dc_channel_handle(&scr_test_tr_cache[which], scr_test_tr_names[which]);
 }
 
 static void scr_test_tr_put(ScrDyn *o, const char *key, size_t key_len, ScrDyn *value /*moves*/) {
@@ -641,11 +629,9 @@ static ScrDyn *scr_test_tr_error_ctx(ScrTestCtx *t, ScrDyn *ctx /*borrowed*/) {
 }
 
 static void scr_test_tr_publish(int which, ScrTestCtx *t, bool with_error) {
-  double handle = scr_test_tr_channel(which);
-  if (isnan(handle)) return;
   /* Node publishes only with a subscriber attached; skip building the
    * message otherwise (every test start and end takes this path). */
-  if (scr_optional_dc == NULL || !scr_optional_dc->chan_has_subscribers(handle)) return;
+  if (!scr_dc_channel_active(&scr_test_tr_cache[which], scr_test_tr_names[which])) return;
   ScrDyn *msg;
   if (with_error && t->err) {
     /* Node's error event is `{ ...channelContext, error }`: a fresh object
@@ -658,8 +644,7 @@ static void scr_test_tr_publish(int which, ScrTestCtx *t, bool with_error) {
   } else {
     msg = scr_test_tr_roster(t);
   }
-  scr_optional_dc->publish(handle, msg);
-  scr_dyn_release(msg);
+  scr_dc_channel_publish(&scr_test_tr_cache[which], scr_test_tr_names[which], msg);
 }
 
 /* The error event, once per failed run (Node publishes the thrown value
@@ -3737,7 +3722,7 @@ double scr_test_mt_set_interval(ScrClosure *cb /*moves*/, double ms) {
  * queue, whichever API created it: a mocked interval is cleared by
  * clearTimeout's bound clear too (both APIs share the one #clearTimer). A
  * handle no mock entry holds is left alone. */
-static void scr_test_mt_clear_mock(double handle) {
+static void scr_test_mt_clear_own(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
   if (e != NULL && e->owner != NULL && e->pos != 0) scr_mt_clear(e->owner, handle);
 }
@@ -3747,11 +3732,13 @@ static void scr_test_mt_clear_mock(double handle) {
  * leaves a mock Timeout alone — a real timer armed before enable() stays
  * armed through a mocked clearTimeout. */
 void scr_test_mt_clear_timeout(double handle) {
-  if (scr_mt_owner[SCR_MT_TIMEOUT] != NULL) scr_test_mt_clear_mock(handle);
+  ScrMockTimers *m = scr_mt_owner[SCR_MT_TIMEOUT];
+  if (m != NULL) scr_mt_clear(m, handle);
   else scr_clear_interval(handle);
 }
 void scr_test_mt_clear_interval(double handle) {
-  if (scr_mt_owner[SCR_MT_INTERVAL] != NULL) scr_test_mt_clear_mock(handle);
+  ScrMockTimers *m = scr_mt_owner[SCR_MT_INTERVAL];
+  if (m != NULL) scr_mt_clear(m, handle);
   else scr_clear_interval(handle);
 }
 /* Timeout.close() and [Symbol.dispose]() carry their own clear: a mock
@@ -3759,7 +3746,7 @@ void scr_test_mt_clear_interval(double handle) {
  * timer, whether or not timers are mocked now. */
 void scr_test_mt_close(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
-  if (e != NULL && e->owner != NULL) scr_test_mt_clear_mock(handle);
+  if (e != NULL && e->owner != NULL) scr_test_mt_clear_own(handle);
   else scr_clear_interval(handle);
 }
 /* A mock Timeout's ref() and unref() return it unchanged, refresh() does
@@ -3810,7 +3797,7 @@ void scr_test_mt_clear_immediate(double handle) {
  * removed from its queue; a loop immediate is the loop's to clear. */
 void scr_test_mt_immediate_close(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
-  if (e != NULL && e->owner != NULL) scr_test_mt_clear_mock(handle);
+  if (e != NULL && e->owner != NULL) scr_test_mt_clear_own(handle);
   else scr_clear_immediate(handle);
 }
 void scr_test_mt_immediate_unref(double handle) {

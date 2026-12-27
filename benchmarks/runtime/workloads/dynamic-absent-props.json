@@ -1,0 +1,7 @@
+{
+  "entry": "workloads/dynamic-absent-props.mjs",
+  "args": [
+    "2000000"
+  ],
+  "scaleArg": 0
+}

@@ -1,0 +1,1 @@
+{"order":["<repo>/tests/corpus/unused-module-pure-chain/used.ts","<repo>/tests/corpus/unused-module-pure-chain/leaf.ts","<repo>/tests/corpus/unused-module-pure-chain/middle.ts","<repo>/tests/corpus/unused-module-pure-chain/barrel.ts","<repo>/tests/corpus/unused-module-pure-chain/main.ts"],"diags":[]}

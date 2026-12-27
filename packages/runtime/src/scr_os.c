@@ -7,6 +7,7 @@
 #endif
 #include "scr_runtime.h"
 #include "scr_system_errors.h"
+#include "scr_os_cpu_models.h"
 
 #include <errno.h>
 #include <math.h>
@@ -531,10 +532,10 @@ static size_t scr_os_cpus_read(ScrOsCpu **out) {
   struct cpu *cpus = calloc(MAX_CPUS, sizeof *cpus);
   unsigned char *bitmap = calloc(MAX_CPUS / 8, 1);
   if (!cpus || !bitmap) scr_os_oom();
-  char models[8][64];
+  char models[SCR_OS_CPU_MODEL_SLOTS][SCR_OS_CPU_MODEL_SIZE];
   char buf[1024];
   memset(models, 0, sizeof models);
-  snprintf(models[0], sizeof models[0], "unknown");
+  snprintf(models[0], SCR_OS_CPU_MODEL_SIZE, "unknown");
   unsigned maxcpu = 0, cpu;
   size_t n = 0;
   FILE *fp = fopen("/proc/stat", "re");
@@ -557,9 +558,9 @@ static size_t scr_os_cpus_read(ScrOsCpu **out) {
     if (cpu >= maxcpu) maxcpu = cpu + 1;
   }
   fclose(fp);
-  /* Model names: libuv's scan, including its matching rule (a model slot
-   * matches when the name starts with its text; the first empty slot
-   * matches anything, and the slot after the match is used). */
+  /* Model names: libuv's scan, including its rules that a model slot matches
+   * when the name starts with its text, the first empty slot matches
+   * anything, and the name lands in the slot after the match. */
   fp = fopen("/proc/cpuinfo", "re");
   if (fp != NULL) {
     for (;;) {
@@ -583,14 +584,8 @@ static size_t scr_os_cpus_read(ScrOsCpu **out) {
           p = hit == NULL ? "unknown" : hit + len + 1;
           len = (int)strcspn(p, "\n");
         }
-        int found = 0;
-        char (*model)[64];
-        for (model = models; !found && model < models + 8; model++)
-          found = !strncmp(p, *model, strlen(*model));
-        if (found) {
-          if (**model == '\0') snprintf(*model, sizeof *model, "%.*s", len, p);
-          if (cpu < maxcpu) cpus[cpu].model = (unsigned)(model - models);
-        }
+        unsigned model = scr_os_cpu_model_slot(models, p, len);
+        if (model < SCR_OS_CPU_MODEL_SLOTS && cpu < maxcpu) cpus[cpu].model = model;
       }
       while (fgets(buf, sizeof buf, fp))
         if (*buf == '\n') break;
@@ -611,7 +606,7 @@ static size_t scr_os_cpus_read(ScrOsCpu **out) {
   for (cpu = 0; cpu < maxcpu; cpu++) {
     if (!(bitmap[cpu >> 3] & (1 << (cpu & 7)))) continue;
     const struct cpu *c = &cpus[cpu];
-    const char *name = c->model < 8 ? models[c->model] : models[0];
+    const char *name = c->model < SCR_OS_CPU_MODEL_SLOTS ? models[c->model] : models[0];
     (*out)[i].model = scr_os_latin1(name, strlen(name));
     (*out)[i].fields[0] = (double)(c->freq / 1000);
     /* sysconf(_SC_CLK_TCK) is fixed at 100: the multiplier is always 10. */
@@ -656,7 +651,7 @@ static size_t scr_os_cpus_read(ScrOsCpu **out) {
     (*out)[i].fields[4] = (double)((uint64_t)info[i].cpu_ticks[2] * multiplier);
     (*out)[i].fields[5] = 0;
   }
-  vm_deallocate(mach_task_self(), (vm_address_t)info, msg_type);
+  vm_deallocate(mach_task_self(), (vm_address_t)info, (vm_size_t)msg_type * sizeof(integer_t));
   return count;
 }
 #elif defined(_WIN32)

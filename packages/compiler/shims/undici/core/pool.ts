@@ -8,6 +8,8 @@ import { InvalidArgumentError } from "./errors.ts";
 import { parseOrigin } from "./util.ts";
 import type {
   ClientOptions,
+  Connector,
+  ConnectorBuildOptions,
   DispatchHandlers,
   DispatchOptions,
   PoolOptions,
@@ -211,18 +213,27 @@ export class Pool extends PoolBase {
       throw new InvalidArgumentError("invalid connections");
     }
     const connect = opts.connect ?? null;
-    const connector =
-      typeof connect === "function"
-        ? connect
-        : buildConnector(
-            connect !== null
-              ? {
-                  ...connect,
-                  timeout:
-                    connect.timeout !== undefined ? connect.timeout : (opts.connectTimeout ?? 10e3),
-                }
-              : { timeout: opts.connectTimeout ?? 10e3 },
-          );
+    let connector: Connector;
+    if (typeof connect === "function") {
+      connector = connect;
+    } else {
+      const record: ConnectorBuildOptions = connect ?? {};
+      const connectorOptions: ConnectorBuildOptions = {
+        socketPath: opts.socketPath,
+        maxCachedSessions: opts.maxCachedSessions,
+        ...(typeof opts.autoSelectFamily === "boolean"
+          ? {
+              autoSelectFamily: opts.autoSelectFamily,
+              autoSelectFamilyAttemptTimeout: opts.autoSelectFamilyAttemptTimeout,
+            }
+          : undefined),
+        timeout: opts.connectTimeout ?? 10e3,
+        ...record,
+      };
+      if (connectorOptions.timeout === undefined)
+        connectorOptions.timeout = opts.connectTimeout ?? 10e3;
+      connector = buildConnector(connectorOptions);
+    }
     const interceptors = opts.interceptors;
     if (profile.major < 7 && interceptors !== undefined && interceptors.Pool !== undefined) {
       this.__interceptors = interceptors.Pool;
@@ -241,6 +252,12 @@ export class Pool extends PoolBase {
       maxRequestsPerClient: opts.maxRequestsPerClient,
       maxResponseSize: opts.maxResponseSize,
       localAddress: opts.localAddress,
+      // The client accepts allowH2 and answers HTTP/1.1 as undici's fallback
+      // does, so the option must reach it rather than be dropped; the one h2
+      // requirement it refuses (h2Options.useH2c) is read there too, so the
+      // record has to arrive with it.
+      allowH2: opts.allowH2,
+      h2Options: opts.h2Options,
       interceptors: interceptors !== undefined ? { Client: interceptors.Client } : undefined,
       connect: connector,
     };

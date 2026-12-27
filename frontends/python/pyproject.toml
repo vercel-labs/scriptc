@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scriptc-py"
+version = "0.5.2"
+description = "Typed Python frontend for scriptc: compile a typed subset to scriptc IR."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+dependencies = ["mypy==2.4.1"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "mypy==2.4.1"]
+
+[project.scripts]
+scriptc-py = "scriptc_py.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

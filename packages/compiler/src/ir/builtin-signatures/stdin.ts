@@ -1,4 +1,4 @@
-import { BOOL, BYTES_U8, DYN, F64, VOID } from "../ir.js";
+import { BOOL, BYTES_U8, DYN, F64, STRING, VOID } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The stdin builtin call slots. */
@@ -11,6 +11,11 @@ export const stdinSignatures = defineLibFnSignatures({
    * keeps the loop alive — Node's flowing-stdin keep-alive. Never
    * throw. */
   "stdin.onData": { argTypes: [null, BOOL], result: VOID },
+  /** A 'data' listener whose chunk parameter is a checked-dynamic value:
+   * after process.stdin.setEncoding Node passes the decoded string, and a
+   * Buffer before it (the runtime boxes whichever it delivers). args:
+   * [cb, once bool]. Keeps the loop alive exactly like stdin.onData. */
+  "stdin.onDataDyn": { argTypes: [null, BOOL], result: VOID },
   "stdin.onEnd": { argTypes: [{ kind: "func", params: [], ret: VOID }, BOOL], result: VOID },
   "stdin.onError": { argTypes: [null, BOOL], result: VOID },
   /** process.stdin.on/once('keypress', cb) (scr_readline_tty.c): cb is the
@@ -38,6 +43,11 @@ export const stdinSignatures = defineLibFnSignatures({
   "stdin.isPaused": { argTypes: [], result: BOOL },
   /** process.stdin.readableLength — bytes buffered for read(). */
   "stdin.readableLength": { argTypes: [], result: F64 },
+  /** process.stdin.setEncoding(encoding): the canonical BufferEncoding name
+   * (the compiler folds the literal spelling). Later 'data' listeners
+   * receive decoded strings, split multibyte sequences included
+   * (scr_stdin_set_encoding). */
+  "stdin.setEncoding": { argTypes: [STRING], result: VOID },
   /** process.stdin.read([size]): args [all bool, size]. Readable#read's
    * size coercion (parseInt, NaN reads everything held, non-positive
    * reads nothing) and its ERR_OUT_OF_RANGE above 1 GiB; the result is

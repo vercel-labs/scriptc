@@ -824,7 +824,8 @@ function sourceConversion(
 }
 
 /** ToString of the record `composed`: its own toString when it holds a
- * callable one, else Object.prototype's "[object Object]". */
+ * callable one, else Object.prototype's "[object Object]". A conversion, not
+ * a call: a non-callable own toString is skipped, not rejected. */
 function recordToString(
   lowerer: Lowerer,
   helper: LinkedHelper,
@@ -842,6 +843,8 @@ function recordToString(
     STRING,
     "toString",
     loc,
+    undefined,
+    true,
   );
 }
 

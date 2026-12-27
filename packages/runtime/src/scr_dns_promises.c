@@ -125,20 +125,11 @@ static int scr_dnsp_default_order(void) {
   return order < 0 ? 0 : order;
 }
 
-/* 4 or 6 for an IP literal (net.isIP), 0 otherwise. */
+/* 4 or 6 for an IP literal, 0 otherwise, by net.isIP's own tests: a scoped
+ * IPv6 literal is still a literal, and an empty or malformed zone leaves the
+ * string a name for getaddrinfo, as in Node. */
 static double scr_dnsp_literal_family(const ScrStr *h) {
-  unsigned char buf[16];
-  char tmp[64];
-  if (h->len == 0 || h->len >= sizeof tmp) return 0;
-  memcpy(tmp, h->data, h->len);
-  tmp[h->len] = '\0';
-  if (inet_pton(AF_INET, tmp, buf) == 1) return 4;
-  if (strchr(tmp, ':') != NULL) {
-    char *pct = strchr(tmp, '%');
-    if (pct) *pct = '\0';
-    if (inet_pton(AF_INET6, tmp, buf) == 1) return 6;
-  }
-  return 0;
+  return scr_net_ip_text_family(h->data, h->len);
 }
 
 /* validateStringWithoutNullBytes(hostname, 'hostname'): the callback
@@ -157,8 +148,24 @@ static bool scr_dnsp_host_without_nul(const ScrStr *host) {
   return false;
 }
 
+/* One option's presence test, Node's `options.<name> != null`: the read that
+ * answers it runs a getter too. False with the exception pending. */
+static bool scr_dnsp_option_present(const ScrDyn *opts, const char *key, size_t key_len,
+                                    bool *present) {
+  ScrDyn *v = scr_dyn_option_read(opts, key, key_len);
+  if (v == NULL) return false;
+  *present = scr_dnsp_given(v);
+  scr_dyn_release(v);
+  return true;
+}
+
 /* lookup's options, validated as lib/internal/dns/promises.js validates
- * them. False with the argument error pending. */
+ * them. That code reads each option three times -- the `!= null` presence
+ * test, the validator's argument, then the value it uses -- and every read
+ * runs a getter again, so each option is read three times here, each read
+ * owning (and releasing) its own value. A getter's throw stays pending in the
+ * read it happened in, and the error a validator raises quotes the value its
+ * own read answered. False with the argument error pending. */
 static bool scr_dnsp_options(const ScrDyn *opts, double *family, bool *all, int *order, int *hints) {
   if (opts->kind == SCR_DYN_NUM) {
     double f = opts->v.num;
@@ -176,39 +183,83 @@ static bool scr_dnsp_options(const ScrDyn *opts, double *family, bool *all, int 
   }
   if (opts->kind != SCR_DYN_OBJ && opts->kind != SCR_DYN_ARR) return true;
   if (!scr_dns_hints_flags(opts, hints)) return false;
-  const ScrDyn *v = scr_dyn_obj_get(opts, "family", 6);
-  if (scr_dnsp_given(v)) {
-    if (v->kind != SCR_DYN_NUM || (v->v.num != 0 && v->v.num != 4 && v->v.num != 6)) {
-      scr_dyn_arg_value_fail("options.family", "must be one of: 0, 4, 6", v);
+  /* Node reads every option with a JavaScript property Get: an own getter,
+   * an inherited member and an expando property on an array all apply. */
+  bool present = false;
+  if (!scr_dnsp_option_present(opts, "family", 6, &present)) return false;
+  if (present) {
+    ScrDyn *check = scr_dyn_option_read(opts, "family", 6);
+    if (check == NULL) return false;
+    if (check->kind != SCR_DYN_NUM || (check->v.num != 0 && check->v.num != 4 && check->v.num != 6)) {
+      scr_dyn_arg_value_fail("options.family", "must be one of: 0, 4, 6", check);
+      scr_dyn_release(check);
       return false;
     }
-    *family = v->v.num + 0.0;
-  }
-  v = scr_dyn_obj_get(opts, "all", 3);
-  if (scr_dnsp_given(v)) {
-    if (v->kind != SCR_DYN_BOOL) {
-      scr_dyn_prop_type_fail("options.all", "of type boolean", v);
+    scr_dyn_release(check);
+    ScrDyn *use = scr_dyn_option_read(opts, "family", 6);
+    if (use == NULL) return false;
+    /* Node's `options.family + 0`: the addition's own default-hint
+     * ToPrimitive and its BigInt mixing error, pending if it throws. */
+    ScrDyn *zero = scr_dyn_new_num(0);
+    ScrDyn *sum = scr_dyn_add(use, zero);
+    scr_dyn_release(zero);
+    scr_dyn_release(use);
+    if (sum == NULL || scr_exc_pending()) {
+      scr_dyn_release(sum);
       return false;
     }
-    *all = v->v.b;
+    /* Only a numeric sum names a family: a literal host never reads it, the
+     * empty host compares it with `=== 6`, and a string sum is no family the
+     * resolver accepts, so it stays 0 rather than coerced to a number. */
+    *family = sum->kind == SCR_DYN_NUM ? sum->v.num : 0;
+    scr_dyn_release(sum);
   }
-  v = scr_dyn_obj_get(opts, "verbatim", 8);
-  if (scr_dnsp_given(v)) {
-    if (v->kind != SCR_DYN_BOOL) {
-      scr_dyn_prop_type_fail("options.verbatim", "of type boolean", v);
+  if (!scr_dnsp_option_present(opts, "all", 3, &present)) return false;
+  if (present) {
+    ScrDyn *check = scr_dyn_option_read(opts, "all", 3);
+    if (check == NULL) return false;
+    if (check->kind != SCR_DYN_BOOL) {
+      scr_dyn_prop_type_fail("options.all", "of type boolean", check);
+      scr_dyn_release(check);
       return false;
     }
-    *order = v->v.b ? 0 : 1;
+    scr_dyn_release(check);
+    ScrDyn *use = scr_dyn_option_read(opts, "all", 3);
+    if (use == NULL) return false;
+    *all = scr_dyn_truthy(use);
+    scr_dyn_release(use);
   }
-  v = scr_dyn_obj_get(opts, "order", 5);
-  if (scr_dnsp_given(v)) {
-    int o = scr_dnsp_order_of(v);
-    if (o < 0) {
+  if (!scr_dnsp_option_present(opts, "verbatim", 8, &present)) return false;
+  if (present) {
+    ScrDyn *check = scr_dyn_option_read(opts, "verbatim", 8);
+    if (check == NULL) return false;
+    if (check->kind != SCR_DYN_BOOL) {
+      scr_dyn_prop_type_fail("options.verbatim", "of type boolean", check);
+      scr_dyn_release(check);
+      return false;
+    }
+    scr_dyn_release(check);
+    ScrDyn *use = scr_dyn_option_read(opts, "verbatim", 8);
+    if (use == NULL) return false;
+    *order = scr_dyn_truthy(use) ? 0 : 1;
+    scr_dyn_release(use);
+  }
+  if (!scr_dnsp_option_present(opts, "order", 5, &present)) return false;
+  if (present) {
+    ScrDyn *check = scr_dyn_option_read(opts, "order", 5);
+    if (check == NULL) return false;
+    if (scr_dnsp_order_of(check) < 0) {
       scr_dyn_arg_value_fail("options.order", "must be one of: 'verbatim', 'ipv4first', 'ipv6first'",
-                             v);
+                             check);
+      scr_dyn_release(check);
       return false;
     }
-    *order = o;
+    scr_dyn_release(check);
+    ScrDyn *use = scr_dyn_option_read(opts, "order", 5);
+    if (use == NULL) return false;
+    int o = scr_dnsp_order_of(use);
+    *order = o < 0 ? 0 : o; /* any other value orders verbatim */
+    scr_dyn_release(use);
   }
   return true;
 }

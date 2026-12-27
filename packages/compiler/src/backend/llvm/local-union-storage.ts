@@ -101,7 +101,17 @@ export function isScalarOptionalSource(expr: IrExpr, sources: UnionSources): boo
   );
 }
 
+/** An arm that throws before answering instead of yielding a value: the
+ * checked conversion's TypeError for an element stored outside its array's
+ * element type (array.foreignThrow). It has no tag or payload to store, and
+ * its block ends in the unwind, so it never disqualifies the stack box. */
+function neverYields(expr: IrExpr): boolean {
+  return expr.kind === "libCall" && expr.fn === "array.foreignThrow";
+}
+
 function supportedSource(expr: IrExpr, type: IrType, sources: UnionSources): boolean {
+  // A never-yielding arm needs no value of the union's type.
+  if (neverYields(expr)) return true;
   if (!sameUnion(expr, type)) return false;
   if (sources.arrayRead(expr)) return true;
   if (expr.kind === "ternary")
@@ -215,10 +225,20 @@ export function storeLocalUnion(
       B.startBlock(label);
       host.frames.push([]);
       storeLocalUnion(host, storage, value);
-      host.releaseTemps(host.frames.pop()!);
+      const frame = host.frames.pop()!;
+      // An arm that throws before answering ends its block in the unwind:
+      // there is no value to store and no edge to the join.
+      if (B.isTerminated()) continue;
+      host.releaseTemps(frame);
       B.br(join);
     }
     B.startBlock(join);
+    return;
+  }
+  if (neverYields(expr)) {
+    // The checked conversion's TypeError: evaluate it for its effects and
+    // its block ends in the unwind. Nothing to store.
+    host.emitExpr(expr);
     return;
   }
   let source: string;
@@ -340,11 +360,14 @@ export function emitScalarOptional(
     bindPresent();
     host.frames.push([]);
     storeLocalUnion(host, storage, expr.body);
-    host.releaseTemps(host.frames.pop()!);
+    const bodyFrame = host.frames.pop()!;
     host.chainSlots.delete(expr.id);
+    if (B.isTerminated()) return { name: storage.box, type: expr.type };
+    host.releaseTemps(bodyFrame);
     B.br(join);
   } else {
     storeLocalUnion(host, storage, expr.left);
+    if (B.isTerminated()) return { name: storage.box, type: expr.type };
     const fallback = B.newLabel("optional.default");
     if (expr.kind === "logical") {
       // `&&` and `||` yield the deciding operand itself, so the left
@@ -363,8 +386,11 @@ export function emitScalarOptional(
     B.startBlock(fallback);
     host.frames.push([]);
     storeLocalUnion(host, storage, expr.right);
-    host.releaseTemps(host.frames.pop()!);
-    B.br(join);
+    const rightFrame = host.frames.pop()!;
+    if (!B.isTerminated()) {
+      host.releaseTemps(rightFrame);
+      B.br(join);
+    }
   }
   B.startBlock(join);
   return { name: storage.box, type: expr.type };

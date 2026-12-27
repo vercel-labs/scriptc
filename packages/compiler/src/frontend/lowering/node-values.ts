@@ -97,6 +97,55 @@ const objectPrototypeMembers: ReadonlySet<string> = new Set(
   NODE_OBJECT_PROTOTYPE_MEMBERS.split(" "),
 );
 
+/** The Node global objects whose compiled reads consult the runtime object,
+ * so a member the census does not list is not absent at run time.
+ *
+ *   - "crypto" is the WebCrypto object (`crypto`, `globalThis.crypto`, the
+ *     `webcrypto` export of `node:crypto`) and "crypto.subtle" its
+ *     SubtleCrypto. Native code holds both as the real objects, and a
+ *     compiled program extends them the way Node's object is extended:
+ *     `crypto.customProp = 1`, `crypto.subtle.customProp = 1`,
+ *     `Object.assign(crypto, …)` and `Object.defineProperty(crypto, …)` all
+ *     lower and run.
+ *   - "Array" is the array constructor, whose statics the census lists.
+ *     `Array.customProp = 1` lowers and runs too, and `Array[key]` reads the
+ *     constructor value itself, so the constructor object carries members
+ *     the census does not describe.
+ *
+ * Every other object the census describes answers its reads from the
+ * census: a member it does not list reads undefined. That is a statement
+ * about the compiled read, not about Node's object. Node accepts a fresh
+ * property on every one of these objects, and a compiled program keeps the
+ * per-object write model it has always had:
+ *
+ *   - A member write through the global's own spelling is refused where the
+ *     statement runs: `process.customProp = 1`, `performance.customProp = 1`,
+ *     `Symbol.customProp = 1` and `Date.customProp = 1` emit a named runtime
+ *     refusal, and the console and Navigator handles refuse their own writes
+ *     at run time.
+ *   - A function value that aliases one of the constructors (`const S =
+ *     Symbol; S.customProp = 1`) is an ordinary dynamic function value: the
+ *     write lowers to the runtime's function property table, and a read
+ *     through that value answers the stored member. That is the dynamic
+ *     value model, separate from the census-backed read of the global's
+ *     static spellings, which still answers what Node's constructor has. A
+ *     computed read of `Symbol` or `Array` reads the constructor value
+ *     itself, so a member the program stored on it is visible to a key the
+ *     property spelling does not carry. */
+const RUNTIME_MEMBER_READ_NODE_GLOBAL_OBJECTS: ReadonlySet<string> = new Set([
+  "crypto",
+  "crypto.subtle",
+  "Array",
+]);
+
+/** Whether the compiled read of the Node global object `object` consults the
+ * runtime object (see RUNTIME_MEMBER_READ_NODE_GLOBAL_OBJECTS), which
+ * forbids answering a member the census does not list from the census
+ * alone. */
+export function nodeGlobalObjectReadsRuntimeMembers(object: string): boolean {
+  return RUNTIME_MEMBER_READ_NODE_GLOBAL_OBJECTS.has(object);
+}
+
 /** Every member of the global object `object` except the ones it inherits
  * from Object.prototype, in the census's order, or undefined when the
  * census does not describe `object`. */

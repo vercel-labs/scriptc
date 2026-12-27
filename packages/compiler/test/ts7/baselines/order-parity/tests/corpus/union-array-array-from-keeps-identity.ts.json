@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/union-array-array-from-keeps-identity.ts"
+ ],
+ "diags": []
+}

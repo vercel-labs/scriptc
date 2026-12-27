@@ -46,8 +46,11 @@ class Counter {
   count = 0;
   run(root: Node): number {
     // A binding's function keeps its own signature: the walker's slot
-    // adapts it. (A literal written at the call takes the slot's.)
-    const visit = (node: Node): void => {
+    // adapts it. (A literal written at the call takes the slot's.) The
+    // binding is mutable on purpose: the lowering records a const closure
+    // as receiver-free, and this test is about the adapter's dynamic test of
+    // a value whose receiver freedom the build cannot see.
+    let visit = (node: Node): void => {
       if (node.kind === 3) this.count++;
     };
     walk(root, visit);

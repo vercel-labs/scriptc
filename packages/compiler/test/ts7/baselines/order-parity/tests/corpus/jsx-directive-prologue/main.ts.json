@@ -1,0 +1,10 @@
+{
+ "order": [
+  "<repo>/tests/corpus/jsx-directive-prologue/render.ts",
+  "<repo>/tests/corpus/jsx-directive-prologue/runtime/jsx-runtime.ts",
+  "<repo>/tests/corpus/jsx-directive-prologue/page.tsx",
+  "<repo>/tests/corpus/jsx-directive-prologue/strict.tsx",
+  "<repo>/tests/corpus/jsx-directive-prologue/main.ts"
+ ],
+ "diags": []
+}

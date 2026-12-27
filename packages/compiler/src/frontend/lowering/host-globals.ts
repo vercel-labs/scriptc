@@ -2,6 +2,7 @@ import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { arrayOf, type IrExpr, STRING, type SrcLoc, VOID } from "../../ir/ir.js";
 import type { Lowerer } from "./lowerer.js";
+import { hostGlobalValue } from "./host-global-values.js";
 import { stdlibGlobalNameOf } from "./surfaces.js";
 
 /* Node 24 globals the native runtime does not implement. Reading one is NOT
@@ -97,6 +98,23 @@ export function hostGlobalNewTarget(node: ts.Expression): boolean {
     }
     return ts.isNewExpression(parent) && parent.expression === current;
   }
+}
+
+/** Whether the Node 24 global `name` has the constructor value a read
+ * answers (NODE_GLOBALS_WITHOUT_NATIVE): native code provides no other, so
+ * the read is the value rather than a fence. */
+export function hostGlobalHasValue(name: string): boolean {
+  return NODE_GLOBALS_WITHOUT_NATIVE.has(name);
+}
+
+/** The value a read of the listed global `name` answers at `node`: the
+ * constructor itself, with the call and `new` fences a direct use of the
+ * global reports. A read that only stores or compares the value reports
+ * none. */
+export function hostGlobalReadValue(lowerer: Lowerer, name: string, node: ts.Expression): IrExpr {
+  const nativeNew = name === "WebSocket" && hostGlobalNewTarget(node);
+  if (hostGlobalCallTarget(node) && !nativeNew) lowerer.hostGlobalFence(name, node);
+  return hostGlobalValue(lowerer, name, node);
 }
 
 /** Whether `id` reads one of those globals. Own bindings — imports, locals

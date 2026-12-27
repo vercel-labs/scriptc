@@ -180,10 +180,14 @@ async function tryFastPath(): Promise<number | null> {
     backend: "llvm",
     ...(optimization === "dev" || optimization === "speed" ? { optimization } : {}),
     ...(values.strip ? { strip: true as const } : {}),
+    // Strict mode's diagnostics (SC6107) are part of the build: the route is
+    // the same key the full compiler computes, so it carries strict too.
+    ...(strict ? { strict: true as const } : {}),
     ...(values.static ? { staticLink: true as const } : {}),
     ...(values["detached-exit"] ? { detachedExit: true as const } : {}),
     ...(values["large-pages"] ? { largePages: true as const } : {}),
     ...(values["cpu-dispatch"] === true ? { cpuDispatch: true as const } : {}),
+    ...(values["wasm-simd"] === false ? { wasmSimd: false as const } : {}),
     ...(checker === undefined ? {} : { checker }),
     npmStatic,
     // Only builds with the computed-access shape reach this route, and the
@@ -205,10 +209,7 @@ async function tryFastPath(): Promise<number | null> {
     ],
     nativeEnvironment: () =>
       helperObjectRoute
-        ? startup.executableLinkerEnvironmentFingerprint(
-            process.env,
-            helperRuntimePackTarget.defaultLinker,
-          )
+        ? startup.executableLinkerEnvironmentFingerprint(process.env, helperRuntimePackTarget)
         : startup.executableNativeEnvironmentFingerprint(),
     nodeVersion: process.version,
     // An entry of a program that calls into Node.js serves only the same pack.

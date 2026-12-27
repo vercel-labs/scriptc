@@ -105,6 +105,10 @@ export function withoutUnreachedFunctions(mod: IrModule, removable: ReadonlySet<
     everyStmtList(fn.body, {
       expr: (expr) => {
         if (expr.kind === "call") reach(expr.callee);
+        // An identity array conversion calls its fallback helper only where
+        // the backend cannot share the array; the helper must stay in the
+        // module for that case.
+        else if (expr.kind === "arrayRetype") reach(expr.fallback);
         else if (expr.kind === "strLit") reach(expr.value);
         else {
           const referenced = exprFunctionReference(expr);

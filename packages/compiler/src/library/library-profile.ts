@@ -10,7 +10,9 @@
  *
  * Ratified shape (the ratified library-mode design §5.1 + the ABI ratification session):
  *   {
- *     "profile_format": 1 | 2,              // 2 adds the cstring class
+ *     "profile_format": 1 | 2 | 3,          // 2 adds the cstring class;
+ *                                           // 3 adds the optional host_loop
+ *                                           // pump (see below)
  *     "name": "<embedder identity string>",
  *     "entry": "src/lib.ts",                  // ONE module, profile-relative
  *     "emission": "llvm",                // pins the emission; no fallback
@@ -251,7 +253,7 @@
 import { isNativeOptimization, type NativeOptimization } from "../backend/optimization.js";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { libProfileDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import { libHostLoopDiag, libProfileDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import {
   resolveLibraryFences,
   type LibraryFenceDecl,
@@ -395,8 +397,29 @@ export interface LibrarySidecarConfig {
   integerSlots: { slot: string; cls: "i64" | "u64" }[];
 }
 
+/** The opt-in host-loop pump a profile_format 3 library declares (the
+ * host-driven-tasks design): the embedder owns the thread and drives the
+ * runtime through these profile-named C symbols. Presence turns the library
+ * from the statically async_free artifact into one that links the runtime
+ * loop; absence keeps the exact formats-1/2 artifact. */
+export interface LibraryHostLoopConfig {
+  /** Lifecycle + pump entries (required). */
+  initSymbol: string;
+  stepSymbol: string;
+  nextDeadlineSymbol: string;
+  pollFdsSymbol: string;
+  /** Windows wait-handle readiness (optional; null = not exported). */
+  waitHandlesSymbol: string | null;
+  shutdownSymbol: string;
+  /** Host-operation settlement entries; non-null only when the profile
+   * declares `host_operations` (P3). */
+  opResolveSymbol: string | null;
+  opRejectSymbol: string | null;
+  opCancelSymbol: string | null;
+}
+
 export interface LibraryProfile {
-  profileFormat: 1 | 2;
+  profileFormat: 1 | 2 | 3;
   name: string;
   /** The profile file that produced this configuration. Semantic
    * designation errors anchor here, where the offending name is written. */
@@ -443,6 +466,13 @@ export interface LibraryProfile {
    * IS the runtime slot assignment). Empty when the profile declares
    * none — the callback-free artifact is unchanged. */
   callbacks: LibraryCallbackEntry[];
+  /** The opt-in host-loop pump (profile_format 3): null keeps the
+   * async_free artifact of formats 1/2 byte for byte. */
+  hostLoop: LibraryHostLoopConfig | null;
+  /** The profile-declared host operations (profile_format 3). Their
+   * declaration order is the runtime slot order; `hostOperation` calls must
+   * name one of these literals. Empty when the profile declares none. */
+  hostOperations: string[];
   exports: LibraryExportEntry[];
   /** The ask-2 contract-sidecar section; null = the profile declares no
    * sidecar and the invocation emits none. */
@@ -476,6 +506,18 @@ const C_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 class ProfileError extends Error {
   constructor(readonly detail: string) {
+    super(detail);
+  }
+}
+
+/** A profile problem that carries its own diagnostic code (the host-loop
+ * surface's SC4027: format/API misuse, distinct from SC4001's malformed
+ * JSON shape). */
+class ProfileCodeError extends Error {
+  constructor(
+    readonly code: "SC4027",
+    readonly detail: string,
+  ) {
     super(detail);
   }
 }
@@ -567,9 +609,9 @@ export function loadLibraryProfile(
     }
     const p = raw as Record<string, unknown>;
     const format = req<number>(p["profile_format"], "profile_format", "number");
-    if (format !== 1 && format !== 2)
+    if (format !== 1 && format !== 2 && format !== 3)
       throw new ProfileError(
-        `unsupported profile_format ${format} (this scriptc reads formats 1 and 2)`,
+        `unsupported profile_format ${format} (this scriptc reads formats 1, 2, and 3)`,
       );
     // The cstring class (a NUL-terminated `const char *`) is format 2.
     const cstringClass = (cls: string, path: string): void => {
@@ -593,6 +635,8 @@ export function loadLibraryProfile(
           "file_prefix_map",
           "npm_static",
           "abi",
+          "host_loop",
+          "host_operations",
           "exports",
           "callbacks",
           "sidecar",
@@ -803,11 +847,6 @@ export function loadLibraryProfile(
         "'callbacks' declares channels but 'abi.callback_register_symbol' is missing — the host registers channel implementations through that symbol",
       );
     }
-    if (callbacks.length === 0 && callbackRegisterSymbol !== null) {
-      throw new ProfileError(
-        "'abi.callback_register_symbol' is declared but 'callbacks' declares no channels — remove the symbol or declare the channels it registers",
-      );
-    }
     {
       const seen = new Set<string>();
       for (const cb of callbacks) {
@@ -821,6 +860,140 @@ export function loadLibraryProfile(
             `'${e.export}' is both an export-map export and a callback channel name — a channel is a signature-only ambient declaration, an export is an entry function; one binding cannot be both`,
           );
         }
+      }
+    }
+
+    // The opt-in host-loop pump (profile_format 3). Formats 1/2 keep their
+    // exact meaning: the key is a refusal there (SC4027), never ignored,
+    // because an older scriptc silently dropping the pump would emit an
+    // async_free archive the embedder's driver cannot drive.
+    let hostLoop: LibraryHostLoopConfig | null = null;
+    const hlRaw = p["host_loop"];
+    if (hlRaw !== undefined && hlRaw !== null) {
+      if (format < 3) {
+        throw new ProfileCodeError(
+          "SC4027",
+          "'host_loop' requires profile_format 3 — formats 1 and 2 describe the statically async_free library, which has no pump to drive",
+        );
+      }
+      if (typeof hlRaw !== "object" || Array.isArray(hlRaw))
+        throw new ProfileError("'host_loop' must be an object");
+      rejectUnknownKeys(hlRaw, "host_loop", [
+        "init_symbol",
+        "step_symbol",
+        "next_deadline_symbol",
+        "poll_fds_symbol",
+        "wait_handles_symbol",
+        "shutdown_symbol",
+        "op_resolve_symbol",
+        "op_reject_symbol",
+        "op_cancel_symbol",
+      ]);
+      const h = hlRaw as Record<string, unknown>;
+      const required = (key: string): string =>
+        symbolField(h[key], `host_loop.${key}`, prefix, false)!;
+      const optional = (key: string): string | null =>
+        symbolField(h[key], `host_loop.${key}`, prefix, true);
+      hostLoop = {
+        initSymbol: required("init_symbol"),
+        stepSymbol: required("step_symbol"),
+        nextDeadlineSymbol: required("next_deadline_symbol"),
+        pollFdsSymbol: required("poll_fds_symbol"),
+        waitHandlesSymbol: optional("wait_handles_symbol"),
+        shutdownSymbol: required("shutdown_symbol"),
+        // P1 ships the pump only; the settlement entries arrive with
+        // host_operations (P3), where their presence pairs with the
+        // declared operations.
+        opResolveSymbol: optional("op_resolve_symbol"),
+        opRejectSymbol: optional("op_reject_symbol"),
+        opCancelSymbol: optional("op_cancel_symbol"),
+      };
+      const opSymbols = [
+        hostLoop.opResolveSymbol,
+        hostLoop.opRejectSymbol,
+        hostLoop.opCancelSymbol,
+      ];
+      if (opSymbols.some((s) => s !== null) && opSymbols.some((s) => s === null)) {
+        throw new ProfileError(
+          "'host_loop.op_resolve_symbol', 'op_reject_symbol', and 'op_cancel_symbol' are declared together or not at all",
+        );
+      }
+    }
+
+    // Host operations (P3): the settlement symbols are required exactly
+    // when the profile declares operations, and the callback registration
+    // symbol carries their dispatch.
+    const hostOperations: string[] = [];
+    const opsRaw = p["host_operations"];
+    if (opsRaw !== undefined && opsRaw !== null) {
+      if (format < 3)
+        throw new ProfileCodeError("SC4027", "'host_operations' requires profile_format 3");
+      if (!Array.isArray(opsRaw)) throw new ProfileError("'host_operations' must be an array");
+      opsRaw.forEach((entry, i) => {
+        const path = `host_operations[${i}]`;
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry))
+          throw new ProfileError(`'${path}' must be an object`);
+        rejectUnknownKeys(entry, path, ["name"]);
+        const name = req<string>(
+          (entry as Record<string, unknown>)["name"],
+          `${path}.name`,
+          "string",
+        );
+        if (name === "")
+          throw new ProfileError(`'${path}.name' must be a non-empty operation name`);
+        if (name.includes("\u0000"))
+          throw new ProfileError(`'${path}.name' contains a NUL, which an operation name cannot`);
+        /* The name reaches generated LLVM (a comment and a private constant),
+         * so keep it to dot-separated identifiers: quotes, newlines, '@' and
+         * other punctuation must never reach the emitter at all. */
+        if (!name.split(".").every((segment) => C_IDENT.test(segment))) {
+          throw new ProfileError(
+            `'${path}.name' is not a valid operation name: '${name}' (dot-separated identifiers: letters, digits and underscore in each segment, not starting with a digit; no quotes, whitespace, NUL or '@')`,
+          );
+        }
+        if (hostOperations.includes(name))
+          throw new ProfileError(`host operation '${name}' is declared twice`);
+        if (callbacks.some((cb) => cb.name === name)) {
+          throw new ProfileError(
+            `host operation '${name}' is also a callback channel name — registration installs only the callback, so the operation would have no dispatch`,
+          );
+        }
+        hostOperations.push(name);
+      });
+      if (hostOperations.length > 0 && hostLoop === null) {
+        throw new ProfileCodeError(
+          "SC4027",
+          "'host_operations' requires a 'host_loop' pump in the same profile",
+        );
+      }
+    }
+    if (callbacks.length === 0 && hostOperations.length === 0 && callbackRegisterSymbol !== null) {
+      throw new ProfileError(
+        "'abi.callback_register_symbol' is declared but neither 'callbacks' nor 'host_operations' registers anything — remove the symbol or declare what it registers",
+      );
+    }
+    if (hostLoop !== null) {
+      const opSymbols = [
+        hostLoop.opResolveSymbol,
+        hostLoop.opRejectSymbol,
+        hostLoop.opCancelSymbol,
+      ];
+      if (hostOperations.length > 0) {
+        if (opSymbols.some((s) => s === null)) {
+          throw new ProfileError(
+            "'host_operations' requires 'host_loop.op_resolve_symbol', 'op_reject_symbol', and 'op_cancel_symbol'",
+          );
+        }
+        if (callbackRegisterSymbol === null) {
+          throw new ProfileError(
+            "'host_operations' requires 'abi.callback_register_symbol' — the host registers operation dispatch through it",
+          );
+        }
+      } else if (opSymbols.some((s) => s !== null)) {
+        throw new ProfileCodeError(
+          "SC4027",
+          "host-loop operation settlement symbols are declared but 'host_operations' is empty",
+        );
       }
     }
 
@@ -957,6 +1130,17 @@ export function loadLibraryProfile(
     claim(collectSymbol, "abi.collect_symbol");
     claim(resultResetSymbol, "abi.result_reset_symbol");
     claim(callbackRegisterSymbol, "abi.callback_register_symbol");
+    if (hostLoop !== null) {
+      claim(hostLoop.initSymbol, "host_loop.init_symbol");
+      claim(hostLoop.stepSymbol, "host_loop.step_symbol");
+      claim(hostLoop.nextDeadlineSymbol, "host_loop.next_deadline_symbol");
+      claim(hostLoop.pollFdsSymbol, "host_loop.poll_fds_symbol");
+      claim(hostLoop.waitHandlesSymbol, "host_loop.wait_handles_symbol");
+      claim(hostLoop.shutdownSymbol, "host_loop.shutdown_symbol");
+      claim(hostLoop.opResolveSymbol, "host_loop.op_resolve_symbol");
+      claim(hostLoop.opRejectSymbol, "host_loop.op_reject_symbol");
+      claim(hostLoop.opCancelSymbol, "host_loop.op_cancel_symbol");
+    }
     if (sidecar !== null) {
       claim(sidecar.buildIdSymbol, "sidecar.build_id_symbol");
       claim(sidecar.abiVersionSymbol, "sidecar.abi_version_symbol");
@@ -1074,7 +1258,7 @@ export function loadLibraryProfile(
     return {
       ok: true,
       profile: {
-        profileFormat: format as 1 | 2,
+        profileFormat: format as 1 | 2 | 3,
         name,
         profilePath,
         entry,
@@ -1091,6 +1275,8 @@ export function loadLibraryProfile(
         instancePerThread,
         callbackRegisterSymbol,
         callbacks,
+        hostLoop,
+        hostOperations,
         exports: entries,
         sidecar,
         profileBytes: bytes,
@@ -1100,6 +1286,11 @@ export function loadLibraryProfile(
       },
     };
   } catch (e) {
+    if (e instanceof ProfileCodeError)
+      return {
+        ok: false,
+        diagnostics: [libHostLoopDiag(e.detail, { file: profilePath, start: 0, end: 0 })],
+      };
     if (e instanceof ProfileError) return fail(e.detail);
     throw e;
   }

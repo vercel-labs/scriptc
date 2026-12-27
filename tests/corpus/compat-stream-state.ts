@@ -96,6 +96,48 @@ const noop = (_chunk: Buffer, _encoding: BufferEncoding, callback: Done): void =
   console.log("destroyed closed");
 }
 
+// Hooks assigned after construction: Node reads _construct on the
+// construction tick, so an assignment before that tick replaces the
+// scheduled hook, and one after it, or on a stream without a hook, has no
+// effect.
+{
+  const replaced = new Writable({
+    construct(callback: Done) {
+      console.log("scheduled construct");
+      callback();
+    },
+    write: noop,
+  });
+  replaced._construct = function (callback: Done): void {
+    console.log("replacement construct");
+    callback();
+  };
+  replaced.write("a");
+  const replacedDone = new Promise<void>((resolve) => replaced.once("finish", () => resolve()));
+  replaced.end();
+  await replacedDone;
+  replaced._construct = function (callback: Done): void {
+    console.log("late construct");
+    callback();
+  };
+  console.log("late assigned");
+
+  const unhooked = new Readable({
+    read() {
+      this.push("y");
+      this.push(null);
+    },
+  });
+  unhooked._construct = function (callback: Done): void {
+    console.log("never");
+    callback();
+  };
+  const unhookedChunks: string[] = [];
+  unhooked.on("data", (chunk: Buffer) => unhookedChunks.push(String(chunk)));
+  await new Promise<void>((resolve) => unhooked.once("end", () => resolve()));
+  console.log("unhooked data", unhookedChunks.join(""));
+}
+
 // Readable: readable, closed, high-water mark and object mode.
 {
   const readable = new Readable({ highWaterMark: 7, read() {} });

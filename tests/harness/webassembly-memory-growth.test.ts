@@ -1,15 +1,12 @@
 /* WebAssembly memory growth while JavaScript holds views of the buffer —
  * scriptc-only.
  *
- * Node detaches the previous ArrayBuffer when a memory grows (its views
- * read as empty). scriptc does not detach it yet: the previous buffer and
- * its views keep their length and keep aliasing the memory's storage,
- * which therefore never moves, also in the explicitly bounds-checked
- * configuration (sanitized builds, Windows) that has no guard pages. These
- * pins check that writes through an old view and through the guest reach
- * the same storage after growth, from JavaScript and from the guest.
- * Under SCRIPTC_SAN=1 an access through a view of moved storage is an
- * AddressSanitizer report.
+ * A non-shared memory detaches the previous ArrayBuffer when it grows:
+ * byteLength and the old views read as empty, constructing a view over the
+ * old buffer throws, and memory.buffer is a new buffer. These pins check
+ * that from JavaScript and from the guest, including a memory that starts
+ * with no pages (whose first buffer is already zero-length and must still
+ * detach).
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -59,7 +56,7 @@ async function run(name: string, source: string): Promise<string> {
 }
 
 describe(`WebAssembly memory growth with live views${sanitize ? " (sanitized)" : ""}`, () => {
-  test("Memory.prototype.grow keeps earlier views on the memory's storage", async () => {
+  test("Memory.prototype.grow detaches earlier views of the memory", async () => {
     const out = await run(
       "js-growth",
       `const bytes = Buffer.from("${growthModule}", "base64");
@@ -67,16 +64,24 @@ const { memory } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).expor
 const view = new Uint8Array(memory.buffer);
 view[0] = 7;
 for (let i = 0; i < 40; i++) memory.grow(1);
-view[1] = 9;
+console.log(view.length, view.buffer.byteLength);
 const now = new Uint8Array(memory.buffer);
 now[2] = 11;
-console.log(view.length, now.length, now[0], now[1], view[2]);
+console.log(now.length, now[0], now[2]);
+try {
+  view.set([9], 1);
+  console.log("set ok");
+} catch (e) {
+  console.log(\`\${e.name}: \${e.message}\`);
+}
 `,
     );
-    expect(out).toBe("65536 2686976 7 9 11\n");
+    expect(out).toBe(
+      "0 0\n2686976 7 11\nTypeError: Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer\n",
+    );
   }, 180_000);
 
-  test("memory.grow in the guest keeps earlier views on the memory's storage", async () => {
+  test("memory.grow in the guest detaches earlier views of the memory", async () => {
     const out = await run(
       "guest-growth",
       `const bytes = Buffer.from("${growthModule}", "base64");
@@ -85,12 +90,48 @@ const view = new Uint8Array(exports.memory.buffer);
 view[0] = 7;
 let pages = 0;
 for (let i = 0; i < 40; i++) pages = exports.grow(1);
-view[1] = 9;
-exports.poke(2, 11);
 const now = new Uint8Array(exports.memory.buffer);
-console.log(pages, view.length, now.length, exports.peek(0), exports.peek(1), view[2], now[2]);
+now[1] = 9;
+exports.poke(2, 11);
+console.log(pages, view.length, now.length, exports.peek(0), exports.peek(1), exports.peek(2));
+try {
+  view.set([1], 1);
+  console.log("set ok");
+} catch (e) {
+  console.log(\`\${e.name}: \${e.message}\`);
+}
 `,
     );
-    expect(out).toBe("40 65536 2686976 7 9 11 11\n");
+    expect(out).toBe(
+      "40 0 2686976 7 9 11\nTypeError: Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer\n",
+    );
+  }, 180_000);
+
+  test("growth detaches a memory that started with no pages", async () => {
+    // (module (memory (export "memory") 0 1) (func (export "grow")
+    //   (param i32) (result i32) (memory.grow (local.get 0))))
+    const zeroPageModule =
+      "AGFzbQEAAAABCwJgAX8Bf2ACf38AAwQDAAEABQQBAQBABx8EBm1lbW9yeQIABGdyb3cAAARwb2tlAAEEcGVlawACChoDBgAgAEAACwkAIAAgAToAAAsHACAALQAACw==";
+    const out = await run(
+      "zero-page-growth",
+      `const bytes = Buffer.from("${zeroPageModule}", "base64");
+const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+const old = exports.memory.buffer;
+const view = new Uint8Array(old);
+console.log(old.byteLength, view.length);
+exports.grow(1);
+console.log(old.byteLength, old.detached);
+try {
+  new Uint8Array(old);
+  console.log("construct ok");
+} catch (e) {
+  console.log(\`\${e.name}: \${e.message}\`);
+}
+console.log(exports.memory.buffer.byteLength);
+`,
+    );
+    expect(out).toBe(
+      "0 0\n0 true\nTypeError: Cannot perform Construct on a detached ArrayBuffer\n65536\n",
+    );
   }, 180_000);
 });

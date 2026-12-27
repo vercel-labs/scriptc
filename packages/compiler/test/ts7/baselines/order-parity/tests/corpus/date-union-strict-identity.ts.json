@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/date-union-strict-identity.ts"
+ ],
+ "diags": []
+}

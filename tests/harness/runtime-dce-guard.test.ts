@@ -142,7 +142,9 @@ const FIXTURES: readonly Fixture[] = [
   {
     id: "abort-controller",
     entry: "tests/corpus/runtime-dce-abort-controller.mjs",
-    forbidden: [],
+    // Computed reads on globalThis must not pull URLPattern (and its URL
+    // parser) into programs that never reference URLPattern.
+    forbidden: [/^scr_urlpattern\.o$/],
     // AbortController outside http (including construction from the global
     // object's computed key) still selects the abort unit.
     required: [/^scr_abort\.o$/],

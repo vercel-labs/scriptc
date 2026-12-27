@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/atomics-wait-async-init-hook-notify.ts"
+ ],
+ "diags": []
+}

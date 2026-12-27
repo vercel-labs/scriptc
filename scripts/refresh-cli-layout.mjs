@@ -76,7 +76,7 @@ if (values.instrumented === undefined) {
   const built = spawnSync(
     process.execPath,
     [
-      "--max-old-space-size=8192",
+      "--max-old-space-size=12288",
       "--import",
       "tsx",
       join(root, "scripts/build-native-cli.mts"),

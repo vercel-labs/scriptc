@@ -89,7 +89,7 @@ test("exact executable repeats skip lowering while edits and damaged outputs sta
     expect((await build(["--optimization", "dev"])).stderr).not.toContain("scriptc lowering");
     expect(await readFile(tuPath, "utf8")).toContain("define i32 @main");
 
-    // Speed shares release's -O2 class but links different code: it can
+    // Speed optimizes at -O3 and links the speed runtime flavor: it can
     // consume neither the release nor the dev entry, and neither can
     // consume its entry afterwards.
     expect((await build(["--optimization", "speed"])).stderr).toContain("scriptc lowering");

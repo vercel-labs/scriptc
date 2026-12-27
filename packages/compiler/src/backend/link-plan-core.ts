@@ -1,6 +1,7 @@
 /** Ordered link inputs shared by synchronous native and asynchronous Node hosts. */
 import type { NativeOptimization } from "./optimization.js";
 import {
+  executableNapiLinkerArgs,
   executableOptimizationLinkerArgs,
   executableStaticLinkerArgs,
   executableStripLinkerArgs,
@@ -31,6 +32,8 @@ export function executableLinkInputs(options: {
   strip?: boolean;
   /** Link the C library and the other system libraries statically (`--static`). */
   staticLink?: boolean;
+  /** Export the Node-API ABI for an addon the program loads. */
+  napi?: boolean;
   windowsSubsystem?: WindowsSubsystem;
   /** Instrumented for profile-guided optimization. */
   profileGenerate?: boolean;
@@ -75,6 +78,7 @@ export function executableLinkInputs(options: {
       ),
       ...executableStripLinkerArgs(options.target.platform, options.strip ?? false),
       ...executableStaticLinkerArgs(options.target, options.staticLink ?? false),
+      ...executableNapiLinkerArgs(options.target.platform, options.napi ?? false),
       ...windowsSubsystemLinkerArgs(options.target.platform, options.windowsSubsystem),
       ...profileGenerateLinkerArgs(options.profileGenerate ?? false),
       ...profileLayoutLinkerArgs(options.target, options.profileLayout ?? false),

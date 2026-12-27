@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/record-inherited-tolocalestring-noncallable.ts"
+ ],
+ "diags": []
+}

@@ -2,12 +2,22 @@ import { expect, test } from "vitest";
 import {
   analyzeIntegerRangeFacts,
   analyzeIntegerRanges,
+  analyzeLoopSubtreeRanges,
   bitwiseIdentityOperand,
   bitwiseRange,
   type BitwiseOp,
   type BitwiseOperand,
 } from "./integer-ranges.js";
-import { BOOL, F64, STRING, type IrExpr, type IrFunction, type IrStmt } from "./ir.js";
+import {
+  BOOL,
+  F64,
+  STRING,
+  type IrExpr,
+  type IrFunction,
+  type IrLocal,
+  type IrStmt,
+  type IrType,
+} from "./ir.js";
 
 const loc = { file: "test.ts", start: 0, end: 0 };
 const num = (value: number): IrExpr => ({ loc, kind: "numLit", value, type: F64 });
@@ -1042,6 +1052,51 @@ test("an array length bounds while and for counters even when the body resizes t
   expect(analyzeIntegerRanges(g).get(cursor)).toEqual({ min: 0, max: 4294967295 });
 });
 
+test("a string length bounds for-loop cursors the loop increments", () => {
+  // for (let i = 0; i < s.length; i++) { observe(count); count++; } observe(count)
+  const text: IrExpr = { loc, kind: "varRef", localId: "s", type: STRING };
+  const length: IrExpr = {
+    loc,
+    kind: "strIntrinsic",
+    method: "length",
+    receiver: text,
+    args: [],
+    type: F64,
+  };
+  const cursor = ref("count");
+  const loop: IrStmt = {
+    loc,
+    kind: "for",
+    init: { loc, kind: "varDecl", localId: "i", init: num(0) },
+    cond: condition("<", ref("i"), length),
+    update: { loc, kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)) },
+    body: [
+      observe(cursor),
+      { loc, kind: "assign", localId: "count", value: bin("+", ref("count"), num(1)) },
+    ],
+  };
+  const g = fn([{ loc, kind: "assign", localId: "count", value: num(0) }, loop]);
+  g.locals.push(
+    { id: "i", name: "i", type: F64, mutable: true },
+    { id: "count", name: "count", type: F64, mutable: true },
+    { id: "s", name: "s", type: STRING, mutable: false },
+  );
+  expect(analyzeIntegerRanges(g).get(cursor)).toEqual({ min: 0, max: 2147483647 });
+  // Rebinding the string in the body changes the length the condition reads,
+  // so the counter stays unbounded.
+  const rebinding: IrStmt = {
+    ...loop,
+    body: [...loop.body, { loc, kind: "assign", localId: "s", value: text } as IrStmt],
+  };
+  const h = fn([{ loc, kind: "assign", localId: "count", value: num(0) }, rebinding]);
+  h.locals.push(
+    { id: "i", name: "i", type: F64, mutable: true },
+    { id: "count", name: "count", type: F64, mutable: true },
+    { id: "s", name: "s", type: STRING, mutable: true },
+  );
+  expect(analyzeIntegerRanges(h).get(cursor)).toBeNull();
+});
+
 test("a counter plus or minus a literal compared with a bound narrows the counter", () => {
   // for (let i = 0; i + 1 < items.length; i++) { pair(items, i, i + 1); }
   const ARR = { kind: "array", elem: F64 } as const;
@@ -1389,6 +1444,86 @@ test("a for loop bounds cursors it resets and copies, and their writes keep the 
   }
 });
 
+test("an in-bounds integer element read carries the element's range", () => {
+  const bytes: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "bytes",
+    type: { kind: "bytes", elem: "u8c" },
+  };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: bytes,
+    args: [ref("x")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const f = fn([
+    {
+      loc,
+      kind: "for",
+      init: { loc, kind: "varDecl", localId: "x", init: num(0) },
+      cond: {
+        loc,
+        kind: "bin",
+        op: "<",
+        left: ref("x"),
+        right: {
+          loc,
+          kind: "bytesIntrinsic",
+          method: "length",
+          receiver: bytes,
+          args: [],
+          type: F64,
+        },
+        type: BOOL,
+      },
+      update: assign(bin("+", ref("x"), num(1))),
+      body: [{ loc, kind: "varDecl", localId: "v", init: read }],
+    },
+  ]);
+  f.locals.push(
+    { id: "v", name: "v", type: F64, mutable: false },
+    { id: "bytes", name: "bytes", type: { kind: "bytes", elem: "u8c" }, mutable: false },
+  );
+  // Without a bounds proof the NaN-coded read carries no range.
+  expect(analyzeIntegerRangeFacts(f).ranges.get(read) ?? null).toBeNull();
+  expect(analyzeIntegerRangeFacts(f, {}, undefined, new Set([read])).ranges.get(read)).toEqual({
+    min: 0,
+    max: 255,
+  });
+});
+
+test("a float element read keeps no integer range", () => {
+  const floats: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "floats",
+    type: { kind: "bytes", elem: "f64" },
+  };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: floats,
+    args: [ref("x")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const f = fn([{ loc, kind: "exprStmt", expr: read }]);
+  f.locals.push({
+    id: "floats",
+    name: "floats",
+    type: { kind: "bytes", elem: "f64" },
+    mutable: false,
+  });
+  expect(
+    analyzeIntegerRangeFacts(f, {}, undefined, new Set([read])).ranges.get(read) ?? null,
+  ).toBeNull();
+});
+
 test("a cursor of a loop over a typed array keeps its writes within the largest length", () => {
   // for (x = 0; x < bytes.length; x++) changes = changes + 1;
   const bytes: IrExpr = {
@@ -1424,4 +1559,130 @@ test("a cursor of a loop over a typed array keeps its writes within the largest 
   // The sum of the header range passes the largest typed array length; the
   // write takes the loop range instead.
   expect(analyzeIntegerRanges(f).get(counted)).toEqual({ min: 1, max: 2 ** 48 });
+});
+
+/** `for (let i = 0; i < 64; i++) { const v = src[i]; const d = (v % 15) + 1;
+ *    const previous = d--; const q = 1000 % d; }`: a loop-private divisor
+ * whose only other write is the postfix update its own neighbor declares. */
+function postfixDivisorLoop() {
+  const bytes: IrType = { kind: "bytes", elem: "u8" };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: { loc, kind: "varRef", localId: "src", type: bytes },
+    args: [ref("i")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const value = ref("v");
+  const initializer = bin("+", bin("%", value, num(15)), num(1));
+  const update: IrExpr = { loc, kind: "incDec", op: "-", prefix: false, localId: "d", type: F64 };
+  const divisor = ref("d");
+  const loop: IrStmt = {
+    loc,
+    kind: "for",
+    init: { loc, kind: "varDecl", localId: "i", init: num(0) },
+    cond: { loc, kind: "bin", op: "<", left: ref("i"), right: num(64), type: BOOL },
+    update: { loc, kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)) },
+    body: [
+      { loc, kind: "varDecl", localId: "v", init: read },
+      { loc, kind: "varDecl", localId: "d", init: initializer },
+      { loc, kind: "varDecl", localId: "previous", init: update },
+      { loc, kind: "varDecl", localId: "q", init: bin("%", num(1000), divisor) },
+    ],
+  };
+  const locals = new Map<string, IrLocal>();
+  locals.set("src", { id: "src", name: "src", type: bytes, mutable: false });
+  locals.set("i", { id: "i", name: "i", type: F64, mutable: true });
+  for (const id of ["v", "d", "previous", "q"])
+    locals.set(id, { id, name: id, type: F64, mutable: false });
+  return { loop, read, value, initializer, divisor, locals };
+}
+
+test("a loop-local is substituted by its initializer only when nothing else writes it", () => {
+  const { loop, read, value, initializer, divisor, locals } = postfixDivisorLoop();
+  const ranges = analyzeLoopSubtreeRanges(loop, new Map(), new Set([read]), locals);
+  // The in-bounds read proves the value read from it, and everything built
+  // from that: the pass exists for `at = ((v % 16) * 4 + i) | 0`.
+  expect(ranges.get(value)).toEqual({ min: 0, max: 255 });
+  expect(ranges.get(initializer)).toEqual({ min: 1, max: 15 });
+  // `d` is decremented in the statement below its declaration, so a read of
+  // it carries no range: its initializer's [1,15] is not the value it holds
+  // there, and a range that excluded zero would drop the divisor's check.
+  expect(ranges.get(divisor)).toBeUndefined();
+});
+
+/** `for (let i = 0; i < 64; i++) { var v = src[i]; var index = v + 300;
+ *    var v = 0; var second = v + 300; }`: the same local declared twice in the
+ * body the loop always runs. */
+function repeatedDeclarationLoop() {
+  const bytes: IrType = { kind: "bytes", elem: "u8" };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: { loc, kind: "varRef", localId: "src", type: bytes },
+    args: [ref("i")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const firstIndex = bin("+", ref("v"), num(300));
+  const secondIndex = bin("+", ref("v"), num(300));
+  const loop: IrStmt = {
+    loc,
+    kind: "for",
+    init: { loc, kind: "varDecl", localId: "i", init: num(0) },
+    cond: { loc, kind: "bin", op: "<", left: ref("i"), right: num(64), type: BOOL },
+    update: { loc, kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)) },
+    body: [
+      { loc, kind: "varDecl", localId: "v", init: read },
+      { loc, kind: "varDecl", localId: "index", init: firstIndex },
+      { loc, kind: "varDecl", localId: "v", init: num(0) },
+      { loc, kind: "varDecl", localId: "second", init: secondIndex },
+    ],
+  };
+  const locals = new Map<string, IrLocal>();
+  locals.set("src", { id: "src", name: "src", type: bytes, mutable: false });
+  locals.set("i", { id: "i", name: "i", type: F64, mutable: true });
+  for (const id of ["v", "index", "second"])
+    locals.set(id, { id, name: id, type: F64, mutable: true });
+  return { loop, read, firstIndex, secondIndex, locals };
+}
+
+test("a local the loop declares twice keeps its access checks", () => {
+  const { loop, read, firstIndex, secondIndex, locals } = repeatedDeclarationLoop();
+  const ranges = analyzeLoopSubtreeRanges(loop, new Map(), new Set([read]), locals);
+  // `v` holds whatever its declaration left, and the loop body declares it
+  // twice. Substituting the second initializer would prove `second` at [300,
+  // 300] from a value the read above never produced; substituting the first
+  // would do the same for `index` after the second declaration ran. Neither
+  // initializer alone describes the local, so neither read carries a range
+  // and both accesses keep their bounds checks.
+  expect(ranges.get(firstIndex)).toBeUndefined();
+  expect(ranges.get(secondIndex)).toBeUndefined();
+});
+
+test("a seeded loop range narrows to a fact the function already proved", () => {
+  // while (x < 8) x = (x + 1) | 0;
+  const increment = bin("+", ref(), num(1));
+  const loop: IrStmt = {
+    loc,
+    kind: "while",
+    cond: condition("<", ref(), num(8)),
+    body: [assign(bin("|", increment, num(0)))],
+  };
+  const entry = new Map([["x", INT32]]);
+  const locals = new Map([["x", { id: "x", name: "x", type: F64, mutable: true }]]);
+  // A counter read at its full int32 range puts the sum past int32.
+  expect(analyzeLoopSubtreeRanges(loop, entry, new Set(), locals).get(increment)).toEqual({
+    min: -2147483647,
+    max: 2147483648,
+  });
+  // The loop body's own fact for the sum holds too, so the seed keeps the
+  // narrower range instead of widening the counter past its 32-bit proof.
+  const proven = new Map([[increment, { min: -2147483647, max: 2147483647 }]]);
+  expect(
+    analyzeLoopSubtreeRanges(loop, entry, new Set(), locals, { proven }).get(increment),
+  ).toEqual({ min: -2147483647, max: 2147483647 });
 });

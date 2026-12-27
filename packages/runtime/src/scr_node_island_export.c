@@ -1415,7 +1415,12 @@ int scr_ni_host_export_get(uint32_t id, const ScrNodeValue *key, ScrNodeValue *o
    * (an absent-but-computed name) would be missed. */
   const bool proxy = target->kind == SCR_DYN_PROXY;
   int present = 0;
-  if (!proxy && pk->kind == SCR_DYN_STR) present = scr_dyn_in(target, pk->v.str);
+  /* A member only an island prototype can hold is read below with
+   * Reflect.get there (its [[Get]]): asking scr_dyn_in first would run the
+   * prototype's `has` (a Proxy's trap) on a read Node answers with `get`
+   * alone. */
+  if (!proxy && pk->kind == SCR_DYN_STR)
+    present = scr_dyn_key_from_island_prototype(target, pk->v.str) ? 1 : scr_dyn_in(target, pk->v.str);
   if (!proxy && !present && !scr_exc_pending()) {
     /* A prototype getter of a class instance (its table) runs on the
      * instance, as Node runs a prototype accessor on the receiver. */
@@ -1503,7 +1508,17 @@ int scr_ni_host_export_set(uint32_t id, const ScrNodeValue *key, const ScrNodeVa
   }
   ScrDyn *v = scr_ni_value_in(value);
   bool ok = true;
-  if (k->kind == SCR_DYN_SYMBOL) {
+  if (k->kind == SCR_DYN_STR ? scr_dyn_key_from_island_prototype(target, k->v.str)
+                             : scr_dyn_symbol_from_island_prototype(target, k)) {
+    /* A key only the object's island prototype can hold. The bridge has no
+     * definer interceptor, so V8 sends Object.defineProperty on the export
+     * here as well as an assignment, and the two cannot be told apart: the
+     * write defines the object's own data property (a memoizing getter on
+     * the prototype defines its value on `this`). Node's code already
+     * decided the write; native assignments take [[Set]] through the
+     * island (scr_dyn_island_set_key). */
+    ok = scr_dyn_reflect_define(target, k, v);
+  } else if (k->kind == SCR_DYN_SYMBOL) {
     /* A Proxy's symbol write runs its set trap, as any other write does. */
     if (target->kind == SCR_DYN_PROXY) ok = scr_dyn_reflect_set(target, k, v, target);
     else scr_dyn_symbol_key_set(target, k, v);
@@ -1567,6 +1582,17 @@ int scr_ni_host_export_has(uint32_t id, const ScrNodeValue *key) {
     present = member != NULL;
     scr_dyn_release(member);
   } else if (pk != NULL && pk->kind == SCR_DYN_STR) {
+    /* V8's query asks for an own property. A key no native link of an
+     * object with an island prototype owns is not the object's own, and
+     * is decided before scr_dyn_in, whose walk would go on to the island
+     * prototype and run its `has` (a Proxy prototype's trap, user code)
+     * for a question about the object itself. V8 finds the member on the
+     * chain (scr_dyn_key_from_island_prototype). */
+    if (scr_dyn_key_from_island_prototype(target, pk->v.str)) {
+      scr_dyn_release(pk);
+      scr_dyn_release(k);
+      return 0;
+    }
     present = scr_dyn_in(target, pk->v.str);
   }
   if (scr_exc_pending()) scr_exc_clear();

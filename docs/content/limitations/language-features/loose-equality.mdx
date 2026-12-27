@@ -1,3 +1,3 @@
-- **Loose equality:** Object-to-primitive `==` and `!=` comparisons are unsupported because `valueOf` and `toString` can execute user code.
-  Convert the object explicitly before comparing.
+- **Loose equality:** Object-to-primitive `==` and `!=` comparisons convert the object through its `[Symbol.toPrimitive]`, `valueOf` or `toString` method, in Node's order, and throw when that conversion yields no primitive.
   Comparisons between represented primitives and primitive unions support number, string, boolean, and BigInt coercions, including `x == null` and `x != null`.
+  A function operand, and a union whose arms mix objects with primitives, are still refused there; convert those explicitly before comparing.

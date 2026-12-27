@@ -46,5 +46,39 @@ server.listen(0, "127.0.0.1", () => {
   client.on("close", () => {
     console.log("after close", client.getProtocol());
     server.close();
+    void pinnedCiphers();
   });
 });
+
+// getCipher() read one TLS 1.2 suite at a time: OpenSSL's name, the IANA
+// name, and the version OpenSSL reports for that suite -- the protocol it was
+// defined in, not the one negotiated. Each dial offers a single suite, so both
+// ends settle on it.
+const rsaCert = readFileSync("tests/fixtures/server/certs/localhost-rsa.pem");
+const rsaKey = readFileSync("tests/fixtures/server/certs/localhost-rsa-key.pem");
+const PINNED = [
+  "AES128-SHA",
+  "ECDHE-RSA-AES128-SHA",
+  "ECDHE-RSA-AES128-GCM-SHA256",
+  "ECDHE-RSA-CHACHA20-POLY1305",
+];
+
+async function pinnedCiphers(): Promise<void> {
+  const only = tls.createServer({ key: rsaKey, cert: rsaCert }, (socket) => socket.end("ok"));
+  await new Promise<void>((resolve) => only.listen(0, "127.0.0.1", resolve));
+  const port = (only.address() as { port: number }).port;
+  for (const ciphers of PINNED) {
+    const cipher = await new Promise<tls.CipherNameAndProtocol>((resolve, reject) => {
+      const socket = tls.connect(
+        { port, host: "127.0.0.1", servername: "localhost", ca, ciphers, maxVersion: "TLSv1.2" },
+        () => {
+          resolve(socket.getCipher());
+          socket.end();
+        },
+      );
+      socket.on("error", reject);
+    });
+    console.log(`pinned ${cipher.name} ${cipher.standardName} ${cipher.version}`);
+  }
+  await new Promise<void>((resolve) => only.close(() => resolve()));
+}

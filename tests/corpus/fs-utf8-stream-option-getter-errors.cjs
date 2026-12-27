@@ -33,6 +33,16 @@ try {
   console.log("append", thrown === error, thrown.code, "later", laterRan);
 }
 
+// Destructuring runs before validation, so a getter that throws after an
+// invalid numeric answer still supplies the error, and it runs once.
+let modeReads = 0;
+try {
+  new fs.Utf8Stream({ fd, minLength: 1.5, get mode() { modeReads++; throw error; } });
+  console.log("mixed no-throw");
+} catch (thrown) {
+  console.log("mixed", thrown === error, thrown.code, "modeReads", modeReads);
+}
+
 const reads = [];
 const recorded = {};
 for (const key of ["fd", "dest", "minLength", "maxLength", "periodicFlush", "sync", "append", "mkdir", "fsync", "contentMode", "mode"]) {

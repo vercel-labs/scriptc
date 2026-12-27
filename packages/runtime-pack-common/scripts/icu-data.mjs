@@ -39,9 +39,6 @@ import {
   ICU_DATA_ZIP_SHA256,
   ICU_DATA_ZIP_SIZE,
   ICU_DATA_DROPPED,
-  DARWIN_ICU_DATA_DROPPED,
-  DARWIN_PACK_DATA_SHA256,
-  DARWIN_PACK_DATA_SIZE,
   ICU_PACK_DATA_SHA256,
   ICU_PACK_DATA_SIZE,
   ICU_SOURCE_SHA256,
@@ -359,9 +356,11 @@ export function icuDataMatchesPin(bytes, size, expectedSha256) {
   return bytes.length === size && sha256(bytes) === expectedSha256;
 }
 
-/** The runtime pack's data file: the pinned icudt78l.dat without the
- * ICU_DATA_DROPPED items, written into `cacheDir` once and verified against
- * its own pin on every call. Returns its path. */
+/** The runtime pack's data file, the same for every pack that answers Intl
+ * (a macOS system-ICU pack installs it over the host library's own data):
+ * the pinned icudt78l.dat without the ICU_DATA_DROPPED items, written into
+ * `cacheDir` once and verified against its own pin on every call. Returns
+ * its path. */
 export async function ensurePackIcuData(cacheDir) {
   const dataPath = join(cacheDir, `${ICU_DATA_VERSION}-pack`, ICU_DATA_FILE);
   if (await validFile(dataPath, ICU_PACK_DATA_SHA256, ICU_PACK_DATA_SIZE)) return dataPath;
@@ -372,26 +371,6 @@ export async function ensurePackIcuData(cacheDir) {
       `filtered ICU data is ${bytes.length} bytes with sha256 ${sha256(bytes)}, ` +
         `expected ${ICU_PACK_DATA_SIZE} bytes with sha256 ${ICU_PACK_DATA_SHA256} ` +
         "(update ICU_PACK_DATA_SHA256 and ICU_PACK_DATA_SIZE in icu-inputs.mjs with ICU_DATA_DROPPED)",
-    );
-  await publishBytes(dataPath, bytes);
-  return dataPath;
-}
-
-/** Darwin's data file for a system-ICU pack: the pinned icudt78l.dat filtered
- * by DARWIN_ICU_DATA_DROPPED (every locale kept, the resource trees Apple's
- * library serves left out), written into `cacheDir` once and verified against
- * DARWIN_PACK_DATA_SHA256/SIZE on every call: the pack's data file is the R
- * artifact byte for byte or the build fails here. */
-export async function ensureDarwinPackIcuData(cacheDir) {
-  const dataPath = join(cacheDir, `${ICU_DATA_VERSION}-pack-darwin`, ICU_DATA_FILE);
-  if (await validFile(dataPath, DARWIN_PACK_DATA_SHA256, DARWIN_PACK_DATA_SIZE)) return dataPath;
-  const full = await readFile(await ensureIcuData(cacheDir));
-  const bytes = filterIcuData(full, (name) => !icuDataItemDropped(name, DARWIN_ICU_DATA_DROPPED));
-  if (!icuDataMatchesPin(bytes, DARWIN_PACK_DATA_SIZE, DARWIN_PACK_DATA_SHA256))
-    throw new Error(
-      `darwin filtered ICU data is ${bytes.length} bytes with sha256 ${sha256(bytes)}, ` +
-        `expected ${DARWIN_PACK_DATA_SIZE} bytes with sha256 ${DARWIN_PACK_DATA_SHA256} ` +
-        "(update DARWIN_PACK_DATA_SHA256 and DARWIN_PACK_DATA_SIZE in icu-inputs.mjs with DARWIN_ICU_DATA_DROPPED)",
     );
   await publishBytes(dataPath, bytes);
   return dataPath;

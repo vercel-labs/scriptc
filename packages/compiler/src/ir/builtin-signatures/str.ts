@@ -18,6 +18,8 @@ export const strSignatures = defineLibFnSignatures({
   // chain of global one-character replacements.
   "str.replaceChars": { argTypes: [STRING, STRING, STRING], result: STRING },
   "str.codePoints": { argTypes: [STRING], result: arrayOf(STRING) },
+  "str.codePointCount": { argTypes: [STRING], result: F64 },
+  "str.reverseCodePoints": { argTypes: [STRING], result: STRING },
   /** The static URI component codecs (scr_string.c), ECMA-262 Encode/
    * Decode with the component sets over the runtime's UTF-8 strings.
    * str.encodeUriComponent percent-encodes every byte outside the

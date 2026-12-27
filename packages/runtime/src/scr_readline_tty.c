@@ -1329,7 +1329,7 @@ static void tty_tab_complete(ScrRl *rl, bool last_tab) {
 /* ── kSetRawMode and Ctrl+Z ────────────────────────────────────────── */
 
 static void tty_set_raw(ScrRl *rl, bool mode) {
-  if (rl->tty->raw_stdin) scr_process_stdin_set_raw_mode(mode);
+  if (rl->tty->raw_stdin) scr_process_stdin_set_raw_mode_bool(mode);
 }
 
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -2467,4 +2467,18 @@ void scr_rl_terminal(double id, double mode, bool on, ScrDyn *completer, bool pr
   hub_attach_interface(rl, rl->io, rl->in);
   tty_set_raw(rl, true);
   tty_watch_resize(rl, true);
+}
+
+/* The keypress arm of the stream unit's readline bridge; see the installer
+ * in scr_readline.c for why the reference is weak. */
+#if defined(__APPLE__)
+__attribute__((weak)) void (*scr_stream_rl_keypress_hook)(const ScrRlIo *, void *, double, double) =
+    NULL;
+#else
+extern void (*scr_stream_rl_keypress_hook)(const ScrRlIo *, void *, double, double)
+    __attribute__((weak));
+#endif
+
+__attribute__((constructor)) static void scr_readline_tty_install_stream_hook(void) {
+  if (&scr_stream_rl_keypress_hook) scr_stream_rl_keypress_hook = scr_rl_keypress_events;
 }

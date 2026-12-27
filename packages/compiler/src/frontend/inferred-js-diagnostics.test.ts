@@ -18,6 +18,20 @@ function diagnostics(library: string, main: string, extension = "js") {
   }
 }
 
+/** Preflight diagnostics over a multi-file program. */
+function projectDiagnostics(files: Record<string, string>) {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-inferred-js-"));
+  writeFileSync(join(directory, "package.json"), '{"type":"module"}');
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(directory, name), text);
+  const load = loadProgram(join(directory, "main.ts"));
+  try {
+    return checkPreflight(load);
+  } finally {
+    load.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 test("TypeScript callers can pass arguments to inferred JavaScript functions that read arguments", () => {
   expect(
     diagnostics(
@@ -774,4 +788,31 @@ test("a let read above its declaration keeps the temporal-dead-zone refusal", ()
     'import { read } from "./library.js"; console.log(read());',
   );
   expect(kept.some((diagnostic) => diagnostic.code === "SC1090")).toBe(true);
+});
+
+test("a new expression may pass extra arguments to a JavaScript constructor that reads arguments", () => {
+  expect(
+    projectDiagnostics({
+      "library.js": "export class Box { constructor() { this.n = arguments.length; } }",
+      "main.ts": 'import { Box } from "./library.js"; new Box(1, 2);',
+    }),
+  ).toEqual([]);
+});
+
+test("a new expression keeps the arity error when the JavaScript constructor ignores arguments", () => {
+  expect(
+    projectDiagnostics({
+      "library.js": "export class Box { constructor() { this.n = 0; } }",
+      "main.ts": 'import { Box } from "./library.js"; new Box(1, 2);',
+    }).some((diagnostic) => diagnostic.message.includes("Expected 0 arguments")),
+  ).toBe(true);
+});
+
+test("a TypeScript constructor keeps its declared arity even when it reads arguments", () => {
+  expect(
+    projectDiagnostics({
+      "library.ts": "export class Box { constructor() { this.n = arguments.length; } }",
+      "main.ts": 'import { Box } from "./library.js"; new Box(1, 2);',
+    }).some((diagnostic) => diagnostic.message.includes("Expected 0 arguments")),
+  ).toBe(true);
 });

@@ -1,26 +1,27 @@
-/* ICU entry points for the Intl unit, per platform.
+/* ICU entry points for the Intl unit.
 
- Linux and every other pack that builds ICU link the pack's own copy (built
- from the pinned release with symbol renaming ON, so every entry point is
- `unum_open_78`): the headers below, as before.
+ A pack that builds ICU links the pack's own copy (built from the pinned
+ release with symbol renaming ON, so every entry point is `unum_open_78`):
+ the headers below, as before. That includes the macOS packs.
 
- macOS ships no ICU objects. The system /usr/lib/libicucore.A.dylib is the
- same C API with renaming OFF, so the pack resolves the entry points it calls
- once per process (dlopen + dlsym, scr_intl_icu_system.c) and calls through
- the pointers. Types, constants and prototypes still come from the pinned
- ICU headers, so a call site reads exactly as on Linux. The function-like
- macros below are what send each call through its pointer; the list is the
- `nm -u` set of the compiled unit, so it is exactly what that unit uses.
+ A pack that defines SCR_INTL_ICU_SYSTEM_LIBRARY links no ICU objects and
+ calls the host's library instead: on macOS /usr/lib/libicucore.A.dylib is
+ that library, built with renaming OFF, so the pack resolves the entry
+ points it calls once per process (dlopen + dlsym, scr_intl_icu_system.c) and
+ calls through the pointers. Types, constants and prototypes still come from
+ the pinned ICU headers, so a call site reads exactly as in a linked pack.
+ The function-like macros below are what send each call through its pointer;
+ the list is the `nm -u` set of the compiled unit.
 
  Windows keeps its read: Intl there is a named refusal (its system icu.dll
  is ICU 72), so this header is unchanged there. */
 #ifndef SCR_INTL_ICU_H
 #define SCR_INTL_ICU_H
 
-#if defined(__APPLE__)
-/* libicucore is built with symbol renaming off, so its C API keeps the plain
- * names (`unum_open`, not `unum_open_78`) and the headers must declare plain
- * names to match. uconfig.h takes this before it sets a default. */
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
+/* The host library is built with symbol renaming off, so its C API keeps the
+ * plain names (`unum_open`, not `unum_open_78`) and the headers must declare
+ * plain names to match. uconfig.h takes this before it sets a default. */
 #ifndef U_DISABLE_RENAMING
 #define U_DISABLE_RENAMING 1
 #endif
@@ -47,7 +48,7 @@
 #include <unicode/unumsys.h>
 #include <unicode/ustring.h>
 
-#if defined(__APPLE__)
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
 
 #include <stdbool.h>
 
@@ -63,6 +64,7 @@ extern __typeof__(&ubrk_next) scr_icu_ubrk_next;
 extern __typeof__(&ubrk_open) scr_icu_ubrk_open;
 extern __typeof__(&ucal_clone) scr_icu_ucal_clone;
 extern __typeof__(&ucal_close) scr_icu_ucal_close;
+extern __typeof__(&ucal_getDefaultTimeZone) scr_icu_ucal_getDefaultTimeZone;
 extern __typeof__(&ucal_openTimeZones) scr_icu_ucal_openTimeZones;
 extern __typeof__(&ucal_setGregorianChange) scr_icu_ucal_setGregorianChange;
 extern __typeof__(&ucfpos_close) scr_icu_ucfpos_close;
@@ -106,8 +108,12 @@ extern __typeof__(&ufieldpositer_open) scr_icu_ufieldpositer_open;
 extern __typeof__(&ufmtval_getString) scr_icu_ufmtval_getString;
 extern __typeof__(&ufmtval_nextPosition) scr_icu_ufmtval_nextPosition;
 extern __typeof__(&ulistfmt_close) scr_icu_ulistfmt_close;
+extern __typeof__(&ulistfmt_closeResult) scr_icu_ulistfmt_closeResult;
 extern __typeof__(&ulistfmt_format) scr_icu_ulistfmt_format;
+extern __typeof__(&ulistfmt_formatStringsToResult) scr_icu_ulistfmt_formatStringsToResult;
 extern __typeof__(&ulistfmt_openForType) scr_icu_ulistfmt_openForType;
+extern __typeof__(&ulistfmt_openResult) scr_icu_ulistfmt_openResult;
+extern __typeof__(&ulistfmt_resultAsValue) scr_icu_ulistfmt_resultAsValue;
 extern __typeof__(&uloc_addLikelySubtags) scr_icu_uloc_addLikelySubtags;
 extern __typeof__(&uloc_forLanguageTag) scr_icu_uloc_forLanguageTag;
 extern __typeof__(&uloc_getCountry) scr_icu_uloc_getCountry;
@@ -157,6 +163,7 @@ extern __typeof__(&udtitvfmt_formatCalendarToResult) scr_icu_udtitvfmt_formatCal
 #define ubrk_open(...) (scr_icu_ubrk_open(__VA_ARGS__))
 #define ucal_clone(...) (scr_icu_ucal_clone(__VA_ARGS__))
 #define ucal_close(...) (scr_icu_ucal_close(__VA_ARGS__))
+#define ucal_getDefaultTimeZone(...) (scr_icu_ucal_getDefaultTimeZone(__VA_ARGS__))
 #define ucal_openTimeZones(...) (scr_icu_ucal_openTimeZones(__VA_ARGS__))
 #define ucal_setGregorianChange(...) (scr_icu_ucal_setGregorianChange(__VA_ARGS__))
 #define ucfpos_close(...) (scr_icu_ucfpos_close(__VA_ARGS__))
@@ -200,8 +207,12 @@ extern __typeof__(&udtitvfmt_formatCalendarToResult) scr_icu_udtitvfmt_formatCal
 #define ufmtval_getString(...) (scr_icu_ufmtval_getString(__VA_ARGS__))
 #define ufmtval_nextPosition(...) (scr_icu_ufmtval_nextPosition(__VA_ARGS__))
 #define ulistfmt_close(...) (scr_icu_ulistfmt_close(__VA_ARGS__))
+#define ulistfmt_closeResult(...) (scr_icu_ulistfmt_closeResult(__VA_ARGS__))
 #define ulistfmt_format(...) (scr_icu_ulistfmt_format(__VA_ARGS__))
+#define ulistfmt_formatStringsToResult(...) (scr_icu_ulistfmt_formatStringsToResult(__VA_ARGS__))
 #define ulistfmt_openForType(...) (scr_icu_ulistfmt_openForType(__VA_ARGS__))
+#define ulistfmt_openResult(...) (scr_icu_ulistfmt_openResult(__VA_ARGS__))
+#define ulistfmt_resultAsValue(...) (scr_icu_ulistfmt_resultAsValue(__VA_ARGS__))
 #define uloc_addLikelySubtags(...) (scr_icu_uloc_addLikelySubtags(__VA_ARGS__))
 #define uloc_forLanguageTag(...) (scr_icu_uloc_forLanguageTag(__VA_ARGS__))
 #define uloc_getCountry(...) (scr_icu_uloc_getCountry(__VA_ARGS__))
@@ -252,6 +263,6 @@ bool scr_intl_icu_data(const char *path);
 
 /** Why the last scr_intl_icu_* call failed. */
 const char *scr_intl_icu_detail(void);
-#endif /* __APPLE__ */
+#endif /* SCR_INTL_ICU_SYSTEM_LIBRARY */
 
 #endif /* SCR_INTL_ICU_H */

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dyn-string-or-member-literal-args.mjs"
+ ],
+ "diags": []
+}

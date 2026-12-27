@@ -20,3 +20,7 @@ const named: DiffieHellmanGroup = createDiffieHellmanGroup("modp5");
 console.log(named.getPrime().length, named.getGenerator("hex"), bob.getPrivateKey("hex"));
 const generated: string = named.generateKeys("hex");
 console.log(generated.length <= 384, named.getPublicKey("hex") === generated);
+const disguised: DiffieHellmanGroup = createDiffieHellman(Buffer.from([23]), 5);
+// @ts-expect-error DiffieHellmanGroup omits the key setters, but the value is a DiffieHellman here
+disguised.setPublicKey(Buffer.from([1]));
+console.log(disguised.getPublicKey("hex"));

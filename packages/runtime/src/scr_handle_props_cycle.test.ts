@@ -8,7 +8,7 @@ import { expect, test } from "vitest";
 const exec = promisify(execFile);
 
 test.skipIf(process.platform === "win32")(
-  "handle property tables are traced with their handle, and the guard is linear",
+  "handle property tables are traced with their handle, the guard is linear, and a refused definition is Reflect's false",
   async () => {
     const scratch = await mkdtemp(join(tmpdir(), "scriptc-handle-props-"));
     const src = import.meta.dirname;
@@ -69,7 +69,9 @@ test.skipIf(process.platform === "win32")(
         "-pthread",
       ]);
       const result = await exec(binary, []);
-      expect(result.stdout).toBe("handle property ownership and guard width ok\n");
+      expect(result.stdout).toBe(
+        "handle property ownership, guard width and define rejections ok\n",
+      );
       expect(result.stderr).toBe("");
     } finally {
       await rm(scratch, { recursive: true, force: true });

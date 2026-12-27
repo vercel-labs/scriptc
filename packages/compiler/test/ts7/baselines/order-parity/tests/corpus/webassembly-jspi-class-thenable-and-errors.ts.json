@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/webassembly-jspi-class-thenable-and-errors.ts"
+ ],
+ "diags": []
+}

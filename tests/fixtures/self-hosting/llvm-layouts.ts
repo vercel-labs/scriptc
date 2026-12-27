@@ -80,6 +80,9 @@ try {
     nextCycKind: () => FIRST_EMITTED_CYC_KIND + cycKinds++,
     tracedShapes: traced.shapes,
     tracedUnions: traced.unions,
+    // Mirrors the emitter: traceAdapter records a kind the first time it is
+    // named.
+    traceStubs: new Set<string>(),
     recordsById: new Map((mod.records ?? []).map((record) => [record.id, record])),
     // emitLlvmModule enables the inline allocator for 64-bit host targets.
     inlineAlloc: request.bits === 64,

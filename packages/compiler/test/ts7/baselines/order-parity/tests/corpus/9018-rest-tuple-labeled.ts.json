@@ -1,4 +1,6 @@
 {
-  "order": ["<repo>/tests/corpus/9018-rest-tuple-labeled.ts"],
-  "diags": []
+ "order": [
+  "<repo>/tests/corpus/9018-rest-tuple-labeled.ts"
+ ],
+ "diags": []
 }

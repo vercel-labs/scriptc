@@ -8,4 +8,9 @@ export const inspNeverThrow: readonly IrLibFn[] = [
   // scr_insp_prop_child stores one flag; scr_insp_property builds a string.
   "insp.propChild",
   "insp.property",
+  "insp.promisePending",
+  "insp.promiseIsPending",
+  "insp.promiseIsRejected",
+  "insp.promiseBlocks",
+  "insp.promiseBlocked",
 ];

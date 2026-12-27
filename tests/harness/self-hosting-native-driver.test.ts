@@ -97,7 +97,7 @@ test(
           exec(
             process.execPath,
             [
-              "--max-old-space-size=8192",
+              "--max-old-space-size=12288",
               "--import",
               "tsx",
               join(root, "scripts/build-native-cli.mts"),
@@ -818,7 +818,7 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
             exec(
               process.execPath,
               [
-                "--max-old-space-size=8192",
+                "--max-old-space-size=12288",
                 "--import",
                 "tsx",
                 "--input-type=module",

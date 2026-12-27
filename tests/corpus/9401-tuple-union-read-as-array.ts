@@ -58,6 +58,10 @@ function timetable(): void {
       (stops as readonly string[]).map((s) => s.length * 2).join(''),
       (stops as readonly string[]).filter((s) => s.length > 4).join(','),
       (stops as readonly string[]).flatMap((s) => [s, s.toUpperCase()]).length,
+      (stops as readonly string[]).at(-1),
+      (stops as readonly string[]).at(1),
+      (stops as readonly string[]).concat(['yard']).length,
+      (stops as readonly string[]).concat(['yard'])[size],
       JSON.stringify(stops as readonly string[]),
       Array.isArray(stops as readonly string[]),
     );

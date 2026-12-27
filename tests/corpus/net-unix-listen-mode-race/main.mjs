@@ -102,9 +102,16 @@ if (!isMainThread) {
           resolve();
         }
       });
-      server.listen({ path, readableAll: true, writableAll: true }, () => {
-        server.close(finish);
-      });
+      try {
+        server.listen({ path, readableAll: true, writableAll: true }, () => {
+          server.close(finish);
+        });
+      } catch {
+        /* A mode change the attacker's replacement directory made fail is
+           thrown from listen() as 'uv_pipe_chmod', as Node does; the row pins
+           the victim's mode, which is unchanged either way. */
+        finish();
+      }
     });
   process.env.SCRIPTC_NET_STAGE_DELAY_MS = "20";
   for (let i = 0; i < 40; i++) await listenOnce(i);

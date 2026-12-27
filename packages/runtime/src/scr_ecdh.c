@@ -51,21 +51,54 @@ typedef struct ScEcdh {
   bool has_private;
   bool has_public;
   bool pair_checked; /* q = d·G was verified since the last change */
+  ScrDyn *props;
 } ScEcdh;
+
+/* Drops a freed handle's own-property slot; NULL in a link without the table. */
+extern void scr_dyn_handle_props_released(const void *handle) __attribute__((weak));
+
+static void se_notify_released(const void *handle) {
+  if (scr_dyn_handle_props_released) scr_dyn_handle_props_released(handle);
+}
 
 static void *se_retain(void *h) {
   ((ScEcdh *)h)->rc++;
   return h;
 }
 
-static void se_release(void *h) {
+static void se_trace(void *h, ScrTraceVisit visit, void *ctx) {
   ScEcdh *e = h;
-  if (--e->rc) return;
+  if (e->props) visit(e->props, ctx);
+}
+
+/* ScrDynHandleOps.adopt_props: the table (+1) is the instance's now. */
+static void se_adopt_props(void *h, ScrDyn *props) { ((ScEcdh *)h)->props = props; }
+
+static void se_gcfree(void *h) {
+  ScEcdh *e = h;
+  se_notify_released(e);
   mbedtls_ecp_group_free(&e->grp);
   mbedtls_mpi_free(&e->d);
   mbedtls_ecp_point_free(&e->q);
   mbedtls_platform_zeroize(e, sizeof *e);
-  free(e);
+  scr_cyc_free(e);
+}
+
+static void se_destroy(void *h) {
+  ScEcdh *e = h;
+  ScrDyn *props = e->props;
+  e->props = NULL;
+  if (props) scr_dyn_release(props);
+  se_gcfree(e);
+}
+
+static ScrCycType se_cyc_type = {&se_trace, &se_gcfree, SCR_CYC_KIND_NONE, 0};
+
+static void se_release(void *h) {
+  ScEcdh *e = h;
+  if (--e->rc) return;
+  scr_cyc_dead(e);
+  scr_rc_destroy(e, se_destroy);
 }
 
 static int se_random(void *state, unsigned char *out, size_t len) {
@@ -345,8 +378,7 @@ static ScrDyn *se_new(const ScrDyn *curve) {
     scr_dyn_arg_type_fail("curve", "of type string", curve);
     return NULL;
   }
-  ScEcdh *e = calloc(1, sizeof *e);
-  if (!e) scr_trap("scriptc: out of memory\n");
+  ScEcdh *e = scr_cyc_alloc(sizeof *e, &se_cyc_type);
   e->rc = 1;
   mbedtls_ecp_group_init(&e->grp);
   mbedtls_mpi_init(&e->d);
@@ -631,21 +663,24 @@ done:
 
 static ScrDyn *se_get(void *h, const char *key, size_t key_len) {
   (void)h; (void)key; (void)key_len;
-  static const char message[] =
-    "ECDH property reads have no lowering; call generateKeys(), computeSecret(), getPublicKey(), "
-    "getPrivateKey(), setPrivateKey() or setPublicKey()";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
   return NULL;
 }
 
 static bool se_set(void *h, const char *key, size_t key_len, const ScrDyn *value) {
   (void)h; (void)key; (void)key_len; (void)value;
-  static const char message[] = "Writing ECDH properties has no lowering";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return true;
+  return false;
 }
 
-static ScrDynHandleOps se_ops = {"ECDH", se_retain, se_release, se_invoke, se_get, se_set, NULL, NULL, NULL};
+static const ScrDynHandleName se_no_attributes[] = {{NULL, 0}};
+static const ScrDynHandleMethod se_methods[] = {
+    {"generateKeys", 2, false}, {"computeSecret", 3, false}, {"getPublicKey", 2, false},
+    {"getPrivateKey", 1, false}, {"setPublicKey", 2, false}, {"setPrivateKey", 2, false},
+    {NULL, 0, false}};
+static ScrDynHandleOps se_ops = {"ECDH", se_retain, se_release, se_invoke, se_get, se_set, NULL, NULL, NULL,
+                                 .methods = se_methods,
+                                 .attributes = se_no_attributes,
+                                 .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                 .adopt_props = &se_adopt_props};
 
 /* ── the typed ECDH methods ─────────────────────────────────────────── */
 

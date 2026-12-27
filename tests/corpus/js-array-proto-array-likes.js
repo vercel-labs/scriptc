@@ -91,6 +91,37 @@ const joined = Array.prototype.concat.call(unread.proxy, [1]);
 report('concat-length', joined.length);
 report('concat-reads', unread.log.join(','));
 
+// push, unshift and splice refuse a total past 2^53-1 before they write an
+// element or touch the receiver: V8 names both counts for push and says
+// "Invalid array length" for the other two. A Symbol callback is named by
+// its type, as V8's "<value> is not a function" does, instead of answering a
+// message for a value it cannot convert to a string.
+const overflow = (label, run) => {
+  const receiver = { length: Number.MAX_SAFE_INTEGER };
+  try {
+    report(label, 'no-throw ' + run(receiver));
+  } catch (error) {
+    report(label, error.constructor.name + ': ' + error.message);
+  }
+  report(label + '-length', receiver.length);
+  report(label + '-own', JSON.stringify(receiver));
+};
+overflow('push-overflow', (receiver) => Array.prototype.push.call(receiver, 'x'));
+overflow('push-overflow-two', (receiver) => Array.prototype.push.call(receiver, 'x', 'y'));
+overflow('unshift-overflow', (receiver) => Array.prototype.unshift.call(receiver, 'x'));
+overflow('splice-overflow', (receiver) => Array.prototype.splice.call(receiver, 0, 0, 'x'));
+// The last index of an array-like is still writable.
+const lastIndex = { length: Number.MAX_SAFE_INTEGER - 1 };
+report('push-last-index', Array.prototype.push.call(lastIndex, 'x'));
+report('push-last-index-own', JSON.stringify(lastIndex));
+const overflowingTwo = { length: Number.MAX_SAFE_INTEGER - 1 };
+try {
+  Array.prototype.push.call(overflowingTwo, 'x', 'y');
+} catch (error) {
+  report('push-last-index-two', error.message + ' ' + overflowingTwo.length);
+}
+attempt('flatMap-symbol', () => Array.prototype.flatMap.call({ length: 0 }, Symbol('x')));
+
 // flatMap calls the callback with thisArg as `this`.
 const tagged = { length: 2, 0: 'a', 1: 'b' };
 report('flatMap-this', Array.prototype.flatMap.call(tagged, function (value) {

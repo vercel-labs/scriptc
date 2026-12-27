@@ -16,5 +16,6 @@
     { "chapter": "buffer", "parent": "Buffers and TypedArrays", "signatures": ["Buffer methods are callable with `Uint8Array` instances"], "status": "not-applicable" },
     { "chapter": "buffer", "parent": "`Buffer.from()`, `Buffer.alloc()`, and `Buffer.allocUnsafe()`", "signatures": ["What makes `Buffer.allocUnsafe()` and `Buffer.allocUnsafeSlow()` \"unsafe\"?"], "status": "not-applicable" },
     { "chapter": "buffer", "parent": "`node:buffer` module APIs", "signatures": ["`buffer.resolveObjectURL(id)`"], "status": "supported", "evidence": ["tests/corpus/buffer-resolve-object-url.ts"] },
-    { "chapter": "buffer", "signatures": ["Class: `SlowBuffer`"], "status": "supported", "evidence": ["tests/corpus/buffer-slowbuffer.cjs"] }
+    { "chapter": "buffer", "signatures": ["Class: `SlowBuffer`"], "status": "supported", "evidence": ["tests/corpus/buffer-slowbuffer.cjs"] },
+    { "chapter": "buffer", "signatures": ["`Blob` objects and `MessageChannel`"], "status": "partial", "evidence": ["tests/corpus/worker-message-blob.ts"]}
 ]

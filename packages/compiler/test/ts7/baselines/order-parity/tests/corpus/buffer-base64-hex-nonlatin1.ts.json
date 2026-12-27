@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/buffer-base64-hex-nonlatin1.ts"
+ ],
+ "diags": []
+}

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/object-tag-non-string-getter.ts"
+ ],
+ "diags": []
+}

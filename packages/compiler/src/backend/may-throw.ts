@@ -290,6 +290,11 @@ export function computeMayThrow(
           if (rec.name === "module.await") f.throws = true;
           // A cycle binding read before its declaration ran (TDZ).
           if (rec.name === "module.tdzCheck") f.throws = true;
+          // console.trace formats an Error stack, and a program's own
+          // Error.prepareStackTrace refuses that format with the named
+          // Error (SC2020): the call leaves an exception pending, which the
+          // emitter tests for right after it.
+          if (rec.name === "console.trace") f.throws = true;
           // publish() throws on an unpublishable dyn value.
           if (rec.name === "threads.publish") f.throws = true;
           // An InternTable array key longer than a table accepts.
@@ -918,6 +923,7 @@ const BOUNDED_KINDS: ReadonlySet<string> = new Set([
   "selfRef",
   "unionWrap",
   "unionRetype",
+  "arrayRetype",
   "unionNarrow",
   "unionDisc",
   "unionIsTag",

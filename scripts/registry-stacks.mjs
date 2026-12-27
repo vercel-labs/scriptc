@@ -42,3 +42,13 @@ export function stackHead(prs, pr, repository = "") {
   }
   return { key: branchKey(pr, "head", repository), pr };
 }
+
+/** The branch this run is testing. A pull-request checkout is detached at the
+ * merged ref, so `rev-parse --abbrev-ref HEAD` answers HEAD there; GitHub
+ * names the source branch in GITHUB_HEAD_REF. Without that name the local
+ * claims cannot join their own pull request's stack, and every code the PR
+ * claims appears to collide with itself. */
+export function localBranchName(environment, headFromGit) {
+  const named = environment?.GITHUB_HEAD_REF;
+  return typeof named === "string" && named.trim() !== "" ? named.trim() : headFromGit;
+}

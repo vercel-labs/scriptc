@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/short-dynamic-string-ascii-index.js"
+ ],
+ "diags": []
+}

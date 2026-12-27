@@ -19,6 +19,7 @@ import { type LibArchiveOptions } from "./contracts.js";
 import { clearCcCaches, ensureRuntimeObjects, stageRuntimeObjects } from "./runtime-objects.js";
 import { runtimeSrcDir, LIB_RUNTIME_SOURCES, runtimeFingerprint } from "./runtime-inputs.js";
 import { SANITIZER_FLAG } from "../sanitizer-checks.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import {
   resolveCc,
   targetPlatform,
@@ -82,6 +83,19 @@ import { CacheInputsChangedError } from "./session.js";
  * kernel imports. Zlib rides the vendored per-flavor objects, as in the
  * executable lane. */
 
+/** Whether the archive carries scr_async_dyn.c, the checked-dynamic promise
+ * unit: the executable lane's linksDynPromiseUnit, narrowed to the surfaces a
+ * host-loop library admits. Promise reactions over dynamic values and the
+ * dynamic combinators select dynAsync; scr_dyn_invoke.c's host-loop promise
+ * arm calls scr_dyn_promise_then even when the program never touches a
+ * dynamic promise, so selecting the invoke unit (Object.defineProperty,
+ * Object.create, prototype reads, ...) pulls this one too; and a promise
+ * inspection's scr_inspect.c build reads a rejected promise's reason through
+ * this unit. A program that selects no unit keeps the same archive. */
+function linksDynPromiseUnit(opts: LibArchiveOptions): boolean {
+  return opts.dynAsync === true || opts.dynInvoke === true || opts.inspPromise === true;
+}
+
 export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> {
   clearCcCaches();
   const rtDir = runtimeSrcDir();
@@ -93,6 +107,17 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
   const regex = opts.regex ?? false;
   const sources = [
     ...LIB_RUNTIME_SOURCES,
+    // The host-loop pump links the scheduler's units the async_free archive
+    // deliberately excludes: scr_async.c (fibers, timers, microtasks) and
+    // scr_host_loop.c (the host-driven state machine). Default libraries
+    // keep their exact source list.
+    ...(opts.hostLoop === true ? ["scr_async.c", "scr_host_loop.c"] : []),
+    // Checked-dynamic promise work (promise reactions over dynamic values,
+    // dynamic combinators, promise inspection): the unit the executable lane
+    // links too, narrowed to the surfaces a host-loop library admits.
+    ...(opts.hostLoop === true && linksDynPromiseUnit(opts) ? ["scr_async_dyn.c"] : []),
+    // Off-thread fs/promises: the raw-syscall job layer (P2).
+    ...(opts.hostLoop === true && opts.fspAsync === true ? ["scr_fsp_async.c"] : []),
     // win32 targets compile the libc-shim TU into the archive (stpcpy,
     // arc4random_buf — scr_number.c/scr_lib.c/scr_bytes_io.c call them and
     // mingw's CRT has neither), exactly like compileC's unconditional win32
@@ -127,7 +152,25 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.zlib ? ["scr_zlib.c"] : []),
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
+    ...(opts.ints === true ? ["scr_ints.c"] : []),
+    // Native util parsing and comparison: the program names the parser's and
+    // the deep comparison's entry points, and the comparison object also
+    // needs the symbol unit the program selected. An archive that leaves
+    // them out links undefined from the embedder.
+    ...(opts.parseArgs ? ["scr_util.c"] : []),
+    ...(opts.parseArgs && opts.symbol ? ["scr_util_compare.c"] : []),
+    // Object(primitive) in a JavaScript source builds the wrapper through
+    // scr_js_wrapper.c, which the archive must carry for the embedder's link.
+    // The library initializer installs the proxy descriptor and set entry
+    // points (scr_dyn_proxy_ops.h) for a program that can create a proxy, as
+    // the executable entry does; leaving the unit out fails the embedder's
+    // link on scr_dyn_proxy_install.
+    ...(opts.proxy === true ? ["scr_dyn_proxy_ops.c"] : []),
+    ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
+    ...(opts.tracebacks === true ? ["scr_traceback.c"] : []),
+    ...(opts.floatDigits === true ? ["scr_float_digits.c"] : []),
+    ...(opts.processFeatures === true ? ["scr_process_features.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one reads its prototype through
@@ -141,12 +184,20 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...driver.targetArgs,
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionEliminationFlags(targetPlatform(driver)).compile,
     "-fno-math-errno",
     "-fno-strict-aliasing", // the emitted object model type-puns — see compileC's buildArgs
     "-Wno-deprecated-declarations",
     "-DSCR_LIB",
+    ...(opts.hostLoop === true ? ["-DSCR_HOST_LOOP"] : []),
+    // The checked-dynamic promise machinery's Map/Set key adapters: the
+    // pack's host-loop flavors keep the SCR_DYN_PROMISE_KEYS variants, so a
+    // source-built archive names the same build or equal boxed adapters of
+    // one promise miss each other in Map/Set lookups. The pack selects that
+    // variant on the dynAsync fact, so this define follows the same fact and
+    // not the unit predicate, which a promise inspection also links.
+    ...(opts.hostLoop === true && opts.dynAsync === true ? ["-DSCR_DYN_PROMISE_KEYS"] : []),
     ...(opts.threadInstances ? ["-DSCR_THREAD_INSTANCES"] : []),
     ...(opts.textDecoderLegacy ? ["-DSCR_TEXT_DECODER_LEGACY"] : []),
     // The program's unit reads the JavaScript object model build

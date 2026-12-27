@@ -1,4 +1,4 @@
-import type { IrExpr, IrFunction, IrStmt } from "./ir.js";
+import type { IrBytesElem, IrExpr, IrFunction, IrLocal, IrStmt } from "./ir.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 import { byteNumberAccess, byteNumberRange } from "./byte-numbers.js";
 import {
@@ -47,6 +47,14 @@ function merge(into: Facts, left: Facts, right: Facts): void {
     if (other) into.set(id, union(value, other));
   }
 }
+/** Whether a product of a value in `left` and one in `right` can be -0: a
+ * zero of one range times a negative of the other. */
+export function productCanBeNegativeZero(left: IntegerRange, right: IntegerRange): boolean {
+  return (
+    (left.min <= 0 && left.max >= 0 && right.min < 0) ||
+    (right.min <= 0 && right.max >= 0 && left.min < 0)
+  );
+}
 export function integerArithmeticRange(
   op: string,
   left: IntegerRange,
@@ -61,11 +69,7 @@ export function integerArithmeticRange(
     min = left.min - right.max;
     max = left.max - right.min;
   } else if (op === "*") {
-    if (
-      (left.min <= 0 && left.max >= 0 && right.min < 0) ||
-      (right.min <= 0 && right.max >= 0 && left.min < 0)
-    )
-      return null;
+    if (productCanBeNegativeZero(left, right)) return null;
     const products = [
       left.min * right.min,
       left.min * right.max,
@@ -78,6 +82,19 @@ export function integerArithmeticRange(
     return { min: 0, max: Math.min(left.max, right.max - 1) };
   } else return null;
   return Number.isSafeInteger(min) && Number.isSafeInteger(max) ? { min, max } : null;
+}
+
+/** The integer range every element of a typed array of this element type
+ * holds. Float and half-precision elements carry values that are not
+ * integers, so they have none. */
+export function bytesElementIntegerRange(elem: IrBytesElem): IntegerRange | null {
+  if (elem === "u8" || elem === "u8c") return { min: 0, max: 255 };
+  if (elem === "i8") return { min: -128, max: 127 };
+  if (elem === "u16") return { min: 0, max: 65535 };
+  if (elem === "i16") return { min: -32768, max: 32767 };
+  if (elem === "u32") return UNSIGNED;
+  if (elem === "i32") return SIGNED;
+  return null;
 }
 
 export const INT32_RANGE: IntegerRange = SIGNED;
@@ -311,11 +328,15 @@ export function analyzeIntegerRanges(fn: IrFunction, slots: IntegerSlotFacts = {
   return analyzeIntegerRangeFacts(fn, slots).ranges;
 }
 
-/** analyzeIntegerRanges with the loop ranges of the function's for loops. */
+/** analyzeIntegerRanges with the loop ranges of the function's for loops.
+ * `inBounds` names the typed-array accesses a bounds proof covers
+ * (findBytesBounds, or a loop version's guard): an integer element read there
+ * cannot answer NaN, so its value has the element's range. */
 export function analyzeIntegerRangeFacts(
   fn: IrFunction,
   slots: IntegerSlotFacts = {},
   entries?: LoopEntryAssumptions,
+  inBounds?: ReadonlySet<IrExpr | IrStmt>,
 ): IntegerRangeFacts {
   const ranges = new Map<IrExpr, IntegerRange | null>();
   const loopRanges = new Map<IrStmt, Map<string, IntegerRange>>();
@@ -833,14 +854,12 @@ export function analyzeIntegerRangeFacts(
         if (numeric && !numeric.write) range = byteNumberRange(numeric);
         else if (e.method === "length" || e.method === "byteLength" || e.method === "byteOffset")
           range = BYTES_LENGTH_RANGE;
-        else if (e.method === "get" && e.invalidNaN !== true && e.receiver.type.kind === "bytes") {
-          const elem = e.receiver.type.elem;
-          if (elem === "u8" || elem === "u8c") range = { min: 0, max: 255 };
-          else if (elem === "i8") range = { min: -128, max: 127 };
-          else if (elem === "u16") range = { min: 0, max: 65535 };
-          else if (elem === "i16") range = { min: -32768, max: 32767 };
-          else if (elem === "u32") range = UNSIGNED;
-          else if (elem === "i32") range = SIGNED;
+        else if (
+          e.method === "get" &&
+          (e.invalidNaN !== true || inBounds?.has(e)) &&
+          e.receiver.type.kind === "bytes"
+        ) {
+          range = bytesElementIntegerRange(e.receiver.type.elem);
         }
         break;
       }
@@ -1191,4 +1210,222 @@ export function analyzeIntegerRangeFacts(
   if (slots.params) for (const [id, range] of slots.params) set(entry, id, range);
   body(fn.body, entry);
   return { ranges, loopRanges };
+}
+/** Ranges of the integer expressions inside one loop, on the assumption that
+ * the accesses named by `inBounds` cannot answer NaN (their element range is
+ * the value's). A local the loop declares once with an initializer the body
+ * always runs is substituted by that initializer, and nothing may write it
+ * anywhere else in the loop; `entry` carries the loop-entry range of every
+ * other binding, the counter above all.
+ *
+ * Loop versioning uses it to re-prove a loop whose accesses its first guard
+ * already bounded: an index such as `at = (v % 100) * 4 + i` gets its range
+ * from the in-bounds read that produced `v`, and a second pass can then
+ * bound the `at` accesses with one check before the loop.
+ *
+ * The pass is compositional and bounded: it visits at most `budget`
+ * expressions, and every node it cannot model carries no range. Ranges it
+ * returns are only valid while every access in `inBounds` is in bounds.
+ *
+ * `proven` holds the ranges the function's own analysis already proved for
+ * these nodes, and every range this pass derives is intersected with them.
+ * Both hold where the loop runs, so their intersection does, and folding the
+ * result into a version's facts can then only narrow a node, never widen it
+ * past what the loop body itself proves. Without it a counter read at its
+ * full int32 range widens the increment `pos + 1` to 2^31 here, past int32,
+ * and the fast copy loses the 32-bit arithmetic the loop's own wrapping
+ * proof keeps. */
+export function analyzeLoopSubtreeRanges(
+  loop: IrStmt,
+  entry: ReadonlyMap<string, IntegerRange>,
+  inBounds: ReadonlySet<IrExpr | IrStmt>,
+  locals: ReadonlyMap<string, IrLocal>,
+  options: {
+    budget?: number;
+    proven?: ReadonlyMap<IrExpr, IntegerRange | null>;
+  } = {},
+): IntegerRanges {
+  const { budget = 400, proven } = options;
+  // Locals with exactly one write, a varDecl initializer the loop body always
+  // runs. `excluded` holds every local some other write reaches.
+  const single = new Map<string, IrExpr>();
+  const excluded = new Set<string>();
+  const drop = (id: string): void => {
+    single.delete(id);
+    excluded.add(id);
+  };
+  // A declaration the body always reaches can stand for the local's value: a
+  // statement of the loop body itself, or of a plain block in that chain.
+  // One under a branch or a nested loop runs on some passes only, and its
+  // local is read only where it did.
+  const declared = new Set<IrStmt & { kind: "varDecl" }>();
+  const mark = (s: IrStmt): void => {
+    if (s.kind === "varDecl") declared.add(s);
+    else if (s.kind === "block") for (const child of s.body) mark(child);
+  };
+  for (const statement of loop.kind === "for" || loop.kind === "while" ? loop.body : [])
+    mark(statement);
+  const noteExpr = (e: IrExpr): void => {
+    if (e.kind === "assignExpr" || e.kind === "incDec") drop(e.localId);
+  };
+  // Every other write under the loop changes the local's value, however deep
+  // it sits: the initializer or an operand of a statement, an `if` branch, a
+  // nested block or loop, even the loop header. Substituting the initializer
+  // for a value the loop has since replaced would give a range that is too
+  // narrow, and a range too narrow proves an access in bounds that is not.
+  const noteStmt = (s: IrStmt): void => {
+    if (s.kind === "varDecl" && declared.has(s)) return;
+    if (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") drop(s.localId);
+    else if (s.kind === "tryCatch" && s.catchLocalId) drop(s.catchLocalId);
+  };
+  const collectExpr = (e: IrExpr): boolean => {
+    noteExpr(e);
+    // A write can sit at any depth: in a nested block, a conditional, a loop, or an expression.
+    // The collection walks all of them before a local is treated as written once.
+    return everyExprChild(e, collectExpr, collectStmt);
+  };
+  const collectStmt = (s: IrStmt): boolean => {
+    noteStmt(s);
+    return everyStmtChild(s, collectExpr, collectStmt);
+  };
+  everyStmtChild(loop, collectExpr, collectStmt);
+  // A declaration stands for the local's value only while it is the local's
+  // only write. A second one in the body the loop always runs writes it
+  // again, and whichever ran last decides: the earlier initializer's range is
+  // too narrow for the reads after the later declaration, and the later one's
+  // is too narrow for the reads between them. The range of either alone would
+  // prove an access in bounds that is not.
+  const substituted = new Set<string>();
+  for (const declaration of declared) {
+    const id = declaration.localId;
+    const local = locals.get(id);
+    // A boxed or TDZ binding has no value the initializer alone describes.
+    if (
+      declaration.init &&
+      local &&
+      !local.boxed &&
+      !local.tdz &&
+      !excluded.has(id) &&
+      !substituted.has(id)
+    ) {
+      single.set(id, declaration.init);
+      substituted.add(id);
+    } else drop(id);
+  }
+
+  const memo = new Map<IrExpr, IntegerRange | null>();
+  const resolving = new Set<string>();
+  let left = budget;
+  const rangeOf = (e: IrExpr): IntegerRange | null => {
+    if (memo.has(e)) return memo.get(e)!;
+    if (left <= 0) return null;
+    left--;
+    let result: IntegerRange | null = null;
+    switch (e.kind) {
+      case "numLit":
+        result =
+          Number.isSafeInteger(e.value) && !Object.is(e.value, -0)
+            ? { min: e.value, max: e.value }
+            : null;
+        break;
+      case "varRef": {
+        const init = single.get(e.localId);
+        if (init && !resolving.has(e.localId)) {
+          resolving.add(e.localId);
+          result = rangeOf(init);
+          resolving.delete(e.localId);
+        } else if (!init) result = entry.get(e.localId) ?? null;
+        break;
+      }
+      case "bin": {
+        const leftRange = rangeOf(e.left),
+          rightRange = rangeOf(e.right);
+        if (leftRange && rightRange)
+          result = isBitwiseOp(e.op)
+            ? bitwiseRange(e.op, operandView(e.left, leftRange), operandView(e.right, rightRange))
+            : integerArithmeticRange(e.op, leftRange, rightRange);
+        break;
+      }
+      case "bytesIntrinsic":
+        if (e.method === "get" && e.receiver.type.kind === "bytes" && inBounds.has(e))
+          result = bytesElementIntegerRange(e.receiver.type.elem);
+        break;
+      default:
+        break;
+    }
+    if (result && proven) {
+      const known = proven.get(e);
+      if (known) {
+        const narrowed = {
+          min: Math.max(known.min, result.min),
+          max: Math.min(known.max, result.max),
+        };
+        result = narrowed.min <= narrowed.max ? narrowed : null;
+      }
+    }
+    memo.set(e, result);
+    return result;
+  };
+  const ranges = new Map<IrExpr, IntegerRange | null>();
+  const descend = (e: IrExpr): void => {
+    rangeOf(e);
+    // The index of every typed-array access is the node loop versioning
+    // looks up, so it is always evaluated.
+    if (e.kind === "bytesIntrinsic" && e.method === "get") for (const arg of e.args) rangeOf(arg);
+    everyExprChild(
+      e,
+      (child) => (descend(child), true),
+      () => true,
+    );
+  };
+  const visit = (e: IrExpr | IrStmt): void => {
+    if ("type" in e) descend(e);
+    else
+      everyStmtChild(
+        e,
+        (child) => (descend(child), true),
+        (child) => (visit(child), true),
+      );
+  };
+  visit(loop);
+  for (const [node, range] of memo) if (range !== null) ranges.set(node, range);
+  return ranges;
+}
+/** The range the loop's own reads agree on for each binding they read, and nothing for a binding
+ *  one of those reads has no range for.
+ *
+ * A fact attached to an expression inside the loop holds on every pass, so the ranges the loop's
+ * reads share bound each of them in the fast copy. A fact from outside does not: a write between
+ * it and the loop, or inside the loop, makes the value anything, and seeding from the older fact
+ * would drop the check that write made necessary. */
+export function loopReadRanges(loop: IrStmt, ranges: IntegerRanges): Map<string, IntegerRange> {
+  const agreed = new Map<string, IntegerRange | null>();
+  const read = (e: IrExpr): boolean => {
+    if (e.kind === "varRef") {
+      const range = ranges.get(e) ?? null;
+      if (!agreed.has(e.localId)) agreed.set(e.localId, range);
+      else {
+        const known = agreed.get(e.localId)!;
+        // Two reads of one binding can be fed by different paths: a value set
+        // under a condition on one path and left alone on the other. The range
+        // that covers every read is their join, never their intersection: an
+        // intersection would adopt the narrower path's range for the whole
+        // loop and prove an index in range that another path puts out of it.
+        // A read without a range leaves the binding unproven.
+        agreed.set(
+          e.localId,
+          known === null || range === null
+            ? null
+            : { min: Math.min(known.min, range.min), max: Math.max(known.max, range.max) },
+        );
+      }
+    }
+    return everyExprChild(e, read, stmt);
+  };
+  const stmt = (s: IrStmt): boolean => everyStmtChild(s, read, stmt);
+  everyStmtChild(loop, read, stmt);
+  const result = new Map<string, IntegerRange>();
+  for (const [id, range] of agreed)
+    if (range !== null && range.min <= range.max) result.set(id, range);
+  return result;
 }

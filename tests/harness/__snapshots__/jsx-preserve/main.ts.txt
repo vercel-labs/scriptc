@@ -1,8 +1,6 @@
-jsx-preserve/view.tsx:9:21 - error SC1090: JSX with "jsx": "preserve" is not supported: that setting keeps JSX in the output instead of lowering it to calls
+jsx-preserve/view.tsx:2:16 - error SC0001: Type '(string | number)[]' is not assignable to type 'string'. (in the call this JSX lowers to)
 
-   8 | }
-   9 | export const view = <p>kept as JSX</p>;
-     |                     ^~~~~~~~~~~~~~~~~~
-  10 | 
-
-  hint: set "jsx" to "react", "react-jsx" or "react-jsxdev" in the project tsconfig
+  1 | import { jsxs as _jsxs } from "./runtime/jsx-runtime"; export const view = (
+  2 |   _jsxs("p", { children: [
+    |                ^~~~~~~~
+  3 | "kept ", "as JSX", " ", 1 + 1] }

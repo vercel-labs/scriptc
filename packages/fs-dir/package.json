@@ -1,0 +1,29 @@
+{
+  "name": "@scriptc/fs-dir",
+  "version": "0.5.2",
+  "description": "Descriptor-relative filesystem calls: open a directory, open and list entries inside it without resolving a path again. Internal to scriptc: a compiled program lowers these calls to the runtime, and a Node.js process that imports the module gets an error rather than a second implementation.",
+  "license": "Apache-2.0",
+  "homepage": "https://scriptc.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vercel-labs/scriptc.git",
+    "directory": "packages/fs-dir"
+  },
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.13.1"
+  }
+}

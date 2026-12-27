@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/union-receiver-const-key-assignment.ts"],
+  "diags": []
+}

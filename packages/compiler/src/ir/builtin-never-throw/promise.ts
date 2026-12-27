@@ -5,6 +5,8 @@ export const promiseNeverThrow: readonly IrLibFn[] = [
   // scr_resolve_adopt queues a job; a promise resolved with itself is
   // rejected, not thrown.
   "promise.adopt",
+  "promise.shareIdentity",
+  "promise.identityEqual",
   // scr_promise_all_settled subscribes a countdown reaction to each entry
   // and queues one job for the entries already settled; the builder runs
   // later, inside the combinator's settlement, never in this call.
@@ -15,4 +17,8 @@ export const promiseNeverThrow: readonly IrLibFn[] = [
   // string, an error object or the checked-dynamic value itself); running
   // out of memory ends the process.
   "promise.entryReason",
+  "promise.payloadF64",
+  "promise.payloadBool",
+  "promise.payloadStr",
+  "promise.payloadRef",
 ];

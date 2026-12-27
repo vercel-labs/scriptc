@@ -52,6 +52,9 @@ const CASES = [
     "parse-nums", "starts-with", "locale-compare",
   ].map((c) => ["strings", c, S]),
   ["strings", "concat-prepend", SM],
+  // A dynamic-tier text building an object suffix per append: linear means
+  // the growth exponent stays near 1 and the ratio to Node stays put.
+  ["strings", "dyn-object-append", [8e3, 3.2e4, 1.28e5]],
   ...[
     "map-num", "map-str", "map-churn", "map-churn-first", "lru-touch", "set-churn",
     "set-iter-delete", "set-from-array", "obj-dict", "obj-dict-delete", "obj-num-keys",

@@ -1,11 +1,11 @@
-import { boolLit, strLit, varRef } from "../../../ir/build.js";
+import { boolLit, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { requestGeneralStreamSurface } from "../general-streams.js";
 import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { isChildSurfaceMember, isChildWriterSurfaceMember } from "../surfaces.js";
-import { bufEncoding } from "../containers/bytes.js";
+import { lowerEncodingArgument } from "../containers/bytes.js";
 import {
   BOOL,
   CHILDSTREAM_T,
@@ -442,11 +442,11 @@ export function lowerChildStreamMethodCall(
   const loc = locOf(call);
   if (name === "setEncoding" && call.arguments.nodes.length === 1) {
     const receiver = lowerer.lowerExprExpecting(access.expression, CHILDSTREAM_T);
-    const enc = bufEncoding(lowerer, "child stream setEncoding", call.arguments.nodes[0]!);
+    const enc = lowerEncodingArgument(lowerer, call.arguments.nodes[0]!);
     return {
       kind: "libCall",
       fn: "stream.childSetEncoding",
-      args: [receiver, strLit(enc, loc)],
+      args: [receiver, enc],
       type: CHILDSTREAM_T,
       loc,
     };

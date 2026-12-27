@@ -169,3 +169,53 @@ test.each([
   mod.functions = [fn("%main", [read])];
   expect(moduleWasiUnavailableSurface(mod)?.surface).toContain(surface);
 });
+
+test.each([
+  ["websocket.new", "network sockets"],
+  ["websocket.is", "network sockets"],
+  ["fsp.watch", "filesystem watching"],
+  ["watchEvents.wait", "filesystem watching"],
+  ["watchEvents.take", "filesystem watching"],
+  ["watchEvents.close", "filesystem watching"],
+] as const)("%s has no WASI lowering", (libFn, surface) => {
+  const libCall: IrExpr = { kind: "libCall", fn: libFn, args: [], type: VOID, loc };
+  const mod = module();
+  mod.functions = [fn("%main", [libCall])];
+  const unavailable = moduleWasiUnavailableSurface(mod);
+  expect(unavailable?.surface).toContain(surface);
+  expect(unavailable?.loc).toEqual(loc);
+});
+
+test("reflection tables keep websocket and watch helpers as runtime refusals", () => {
+  const mod = module();
+  mod.functions = [
+    fn("%main", [call("prototype")]),
+    fn(
+      "prototype",
+      [
+        {
+          kind: "closure",
+          fnName: "socket",
+          captures: [],
+          type: { kind: "func", params: [], ret: VOID },
+          loc,
+        },
+      ],
+      true,
+    ),
+    fn("socket", [{ kind: "libCall", fn: "websocket.new", args: [], type: DYN, loc }]),
+    fn("watch", [{ kind: "libCall", fn: "watchEvents.wait", args: [], type: DYN, loc }]),
+  ];
+  fenceSpeculativeWasiFunctions(mod);
+  expect(moduleWasiUnavailableSurface(mod)).toBeNull();
+  expect(mod.functions[2]?.body).toMatchObject([
+    { kind: "runtimeFence", code: "SC3002", message: expect.stringContaining("network sockets") },
+  ]);
+  expect(mod.functions[3]?.body).toMatchObject([
+    {
+      kind: "runtimeFence",
+      code: "SC3002",
+      message: expect.stringContaining("filesystem watching"),
+    },
+  ]);
+});

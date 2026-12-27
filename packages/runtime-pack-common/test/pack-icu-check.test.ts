@@ -76,10 +76,11 @@ test("library flavors and packs without an ICU choice are not checked", () => {
   expect(missingPackIcu({ config: {}, flavors: { release: flavor("scr_context.c") } })).toEqual([]);
 });
 
-test("both macOS runtime packs opt into the system ICU and the build checks it", () => {
+test("both macOS runtime packs build the pinned ICU and the build checks it", () => {
   for (const pack of ["runtime-darwin-arm64", "runtime-darwin-x64"]) {
     const build = readFileSync(join(repoRoot, "packages", pack, "scripts/build.mjs"), "utf8");
-    expect(build).toContain('icu: "system"');
+    expect(build).toContain("icu: true");
+    expect(build).not.toContain('icu: "system"');
   }
   // The shared builder refuses to install a pack that promises Intl without
   // shipping it, so a release build of such a pack fails there.

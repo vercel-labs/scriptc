@@ -52,9 +52,11 @@ typedef struct ScrEvent {
   ScrDyn *ports;        /* MessageEvent: owned array, or NULL */
   ScrDyn *source;       /* MessageEvent: the init dictionary's MessagePort, owned */
   ScrStr *reason;       /* CloseEvent: owned */
+  ScrStr *error_message; /* ErrorEvent: owned */
+  ScrDyn *error;         /* ErrorEvent's error value: owned, or NULL */
   int64_t code;         /* CloseEvent */
   double time_stamp;
-  bool custom, message, close, was_clean, bubbles, cancelable, composed, trusted;
+  bool custom, message, close, error_event, was_clean, bubbles, cancelable, composed, trusted;
   bool default_prevented, propagation_stopped, stop, dispatching, in_passive;
   bool tracked;
   struct ScrEvent *tracked_prev, *tracked_next;
@@ -87,6 +89,10 @@ ScrDyn *scr_et_handler_get(ScrEventTargetCore *core, const char *type);
 void scr_et_handler_set(ScrEventTargetCore *core, const char *type, const ScrDyn *value);
 /* A trusted (isTrusted) Event handle of the given type, +1. */
 ScrDyn *scr_event_new_trusted(const char *type);
+/* An ErrorEvent handle (untrusted, as a WebSocket dispatch is) of type
+ * "error", with `message` and `error` (borrowed; may be NULL for
+ * undefined), +1. */
+ScrDyn *scr_event_new_error(const char *message, size_t message_len, ScrDyn *error);
 /* The trusted events a native emitter dispatches: a MessageEvent carrying
  * `data` (borrowed) and a CloseEvent with its code, reason (borrowed) and
  * wasClean flag. +1. */

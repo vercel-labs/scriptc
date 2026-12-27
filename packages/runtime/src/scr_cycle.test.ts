@@ -17,12 +17,15 @@ test.skipIf(process.platform === "win32")(
       await exec("clang", [
         "-std=c11",
         "-O1",
+        "-ffunction-sections",
         "-Wall",
         "-Wextra",
         "-Wno-deprecated-declarations",
         "-pthread",
         "-DSCR_CYC_MAX_TYPES=4",
-        ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+        ...(process.platform === "linux"
+          ? ["-D_GNU_SOURCE", "-Wl,--gc-sections"]
+          : ["-Wl,-dead_strip"]),
         join(import.meta.dirname, "scr_cycle.test.c"),
         ...EXECUTABLE_RUNTIME_SOURCES.map((name) => join(import.meta.dirname, name)),
         ...(process.platform === "linux" ? ["-lm"] : []),

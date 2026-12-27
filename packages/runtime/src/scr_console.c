@@ -67,6 +67,15 @@ bool scr_exit_frees(void) {
 #endif
 }
 
+static SCR_TL bool scr_env_no_warnings_flag;
+
+void scr_env_no_warnings_init(void) {
+  const char *value = scr_getenv("NODE_NO_WARNINGS");
+  scr_env_no_warnings_flag = value != NULL && strcmp(value, "1") == 0;
+}
+
+bool scr_env_no_warnings(void) { return scr_env_no_warnings_flag; }
+
 #ifndef SCR_LIB
 #ifdef SCR_RC_AUDIT
 extern long scr_str_live_count(void);     /* scr_string.c */
@@ -172,13 +181,16 @@ static void scr_enable_utf8_console_output(void) {
 }
 #endif
 
-void scr_runtime_abi_v54(void) {}
+void scr_runtime_abi_v55(void) {}
 
 void scr_init(void) {
 #ifdef SCR_WORKERS
   /* Generated inline exception polls read the active cell directly. */
   scr_exc_swap_cell(NULL);
   if (scr_context_is_main()) {
+    scr_env_no_warnings_init();
+#else
+  scr_env_no_warnings_init();
 #endif
 #ifdef _WIN32
   /* The CRT opens std streams in TEXT mode, which writes \n as \r\n. Node
@@ -701,9 +713,15 @@ static bool scr_console_message_empty(size_t n, const ScrLogArg *args) {
  * is not. The capture happens before the write, as Node captures the
  * stack when console.trace runs: a patched write that changes
  * Error.stackTraceLimit cannot change this call's frames. Writes swallow
- * what a patched stream throws, as every console method does. Borrows the
+ * what a patched stream throws, as every console method does. Node prints an
+ * object whose `stack` its formatter produced, so a program's own
+ * Error.prepareStackTrace refuses the trace by name here too. Borrows the
  * arguments. */
 void scr_console_trace(size_t n, const ScrLogArg *args) {
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_error_prepare_stack_trace_refuse();
+    return;
+  }
   ScrStr *frames = scr_stack_capture();
   bool empty = scr_console_message_empty(n, args);
   ScrLogArg *line = malloc((n + 2) * sizeof *line);

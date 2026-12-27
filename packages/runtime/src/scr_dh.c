@@ -107,25 +107,58 @@ typedef struct ScDh {
   bool has_pub;
   bool has_priv;
   int verify_error; /* -1 until computed */
+  ScrDyn *props;
 } ScDh;
 
 static ScrDynHandleOps sd_ops;
 static ScrDynHandleOps sd_group_ops;
+
+/* Drops a freed handle's own-property slot; NULL in a link without the table. */
+extern void scr_dyn_handle_props_released(const void *handle) __attribute__((weak));
+
+static void sd_notify_released(const void *handle) {
+  if (scr_dyn_handle_props_released) scr_dyn_handle_props_released(handle);
+}
 
 static void *sd_retain(void *h) {
   ((ScDh *)h)->rc++;
   return h;
 }
 
-static void sd_release(void *h) {
+static void sd_trace(void *h, ScrTraceVisit visit, void *ctx) {
   ScDh *d = h;
-  if (--d->rc) return;
+  if (d->props) visit(d->props, ctx);
+}
+
+/* ScrDynHandleOps.adopt_props: the table (+1) is the instance's now. */
+static void sd_adopt_props(void *h, ScrDyn *props) { ((ScDh *)h)->props = props; }
+
+static void sd_gcfree(void *h) {
+  ScDh *d = h;
+  sd_notify_released(d);
   mbedtls_mpi_free(&d->p);
   mbedtls_mpi_free(&d->g);
   mbedtls_mpi_free(&d->pub);
   mbedtls_mpi_free(&d->priv);
   mbedtls_platform_zeroize(d, sizeof *d);
-  free(d);
+  scr_cyc_free(d);
+}
+
+static void sd_destroy(void *h) {
+  ScDh *d = h;
+  ScrDyn *props = d->props;
+  d->props = NULL;
+  if (props) scr_dyn_release(props);
+  sd_gcfree(d);
+}
+
+static ScrCycType sd_cyc_type = {&sd_trace, &sd_gcfree, SCR_CYC_KIND_NONE, 0};
+
+static void sd_release(void *h) {
+  ScDh *d = h;
+  if (--d->rc) return;
+  scr_cyc_dead(d);
+  scr_rc_destroy(d, sd_destroy);
 }
 
 static int sd_random(void *state, unsigned char *out, size_t len) {
@@ -860,8 +893,7 @@ static bool sd_generate_safe_prime(mbedtls_mpi *p, size_t bits, unsigned add, un
 /* ── construction ─────────────────────────────────────────────────────── */
 
 static ScDh *sd_alloc(void) {
-  ScDh *d = calloc(1, sizeof *d);
-  if (!d) scr_trap("scriptc: out of memory\n");
+  ScDh *d = scr_cyc_alloc(sizeof *d, &sd_cyc_type);
   d->rc = 1;
   mbedtls_mpi_init(&d->p);
   mbedtls_mpi_init(&d->g);
@@ -872,7 +904,9 @@ static ScDh *sd_alloc(void) {
 
 static ScrDyn *sd_box(ScDh *d) {
   ScrDynHandleTag tag = d->group ? SCR_DYNH_DIFFIE_HELLMAN_GROUP : SCR_DYNH_DIFFIE_HELLMAN;
-  scr_dyn_handle_install(tag, d->group ? &sd_group_ops : &sd_ops);
+  scr_dyn_handle_share_methods(SCR_DYNH_DIFFIE_HELLMAN_GROUP, SCR_DYNH_DIFFIE_HELLMAN);
+  scr_dyn_handle_install(SCR_DYNH_DIFFIE_HELLMAN, &sd_ops);
+  scr_dyn_handle_install(SCR_DYNH_DIFFIE_HELLMAN_GROUP, &sd_group_ops);
   ScrDyn *result = scr_dyn_new_handle(d, tag); /* retains */
   sd_release(d);
   return result;
@@ -1760,21 +1794,30 @@ static ScrDyn *sd_get(void *h, const char *key, size_t key_len) {
     if (d->verify_error < 0) d->verify_error = sd_check_params(&d->p, &d->g);
     return scr_dyn_new_num(d->verify_error);
   }
-  static const char message[] =
-    "DiffieHellman property reads other than verifyError have no lowering; call generateKeys(), "
-    "computeSecret(), getPrime(), getGenerator(), getPublicKey(), getPrivateKey(), setPublicKey() or "
-    "setPrivateKey()";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
   return NULL;
 }
 
 static bool sd_set(void *h, const char *key, size_t key_len, const ScrDyn *value) {
   (void)h; (void)key; (void)key_len; (void)value;
-  static const char message[] = "Writing DiffieHellman properties has no lowering";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return true;
+  return false;
 }
 
-static ScrDynHandleOps sd_ops = {"DiffieHellman", sd_retain, sd_release, sd_invoke, sd_get, sd_set, NULL, NULL, NULL};
+static const ScrDynHandleName sd_no_attributes[] = {{NULL, 0}};
+static const ScrDynHandleMethod sd_methods[] = {
+    {"generateKeys", 1, false}, {"computeSecret", 3, false}, {"getPrime", 1, false},
+    {"getGenerator", 1, false}, {"getPublicKey", 1, false}, {"getPrivateKey", 1, false},
+    {"setPublicKey", 2, false}, {"setPrivateKey", 2, false}, {NULL, 0, false}};
+static const ScrDynHandleMethod sd_group_methods[] = {
+    {"generateKeys", 1, false}, {"computeSecret", 3, false}, {"getPrime", 1, false},
+    {"getGenerator", 1, false}, {"getPublicKey", 1, false}, {"getPrivateKey", 1, false},
+    {NULL, 0, false}};
+static ScrDynHandleOps sd_ops = {"DiffieHellman", sd_retain, sd_release, sd_invoke, sd_get, sd_set, NULL, NULL, NULL,
+                                 .methods = sd_methods,
+                                 .attributes = sd_no_attributes,
+                                 .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                 .adopt_props = &sd_adopt_props};
 static ScrDynHandleOps sd_group_ops = {"DiffieHellmanGroup", sd_retain, sd_release, sd_invoke, sd_get, sd_set,
-                                       NULL, NULL, NULL};
+                                       NULL, NULL, NULL, .methods = sd_group_methods,
+                                       .attributes = sd_no_attributes,
+                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                       .adopt_props = &sd_adopt_props};

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/null-placeholder-cast-slots.ts"
+ ],
+ "diags": []
+}

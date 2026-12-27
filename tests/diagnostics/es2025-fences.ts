@@ -1,11 +1,7 @@
-// The es2025-lib surface WITHOUT a lowering fences by name: Atomics.waitAsync,
-// Iterator.from over objects with their own next method, and the unlowered
-// forms of the implemented statics (Promise.try with fewer arguments than
-// parameters, groupBy's literal-union keys, a set-like non-Set argument).
-
-// Atomics.waitAsync.
-const ia = new Int32Array(4);
-const waited = Atomics.waitAsync(ia, 0, 0, 1);
+// The es2025-lib surface WITHOUT a lowering fences by name: Iterator.from
+// over objects with their own next method, and the unlowered forms of the
+// implemented statics (Promise.try with fewer arguments than parameters,
+// groupBy's literal-union keys, a set-like non-Set argument).
 
 // Iterator.from over an object with its own next method.
 const it = Iterator.from({ next: (): IteratorResult<number> => ({ value: 1, done: false }) });

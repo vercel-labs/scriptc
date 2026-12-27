@@ -9,6 +9,7 @@ import {
   type IrExpr,
   type IrFunction,
   type IrLocal,
+  type IrStmt,
   type IrType,
   type SrcLoc,
   UNDEFINED_T,
@@ -16,6 +17,7 @@ import {
   isUnitType,
 } from "../../../ir/ir.js";
 import { genResultRecord } from "../../type-mapper.js";
+import { lowerBuiltinOptionalDefault } from "./arguments.js";
 import { builtinImportOf } from "./module-bindings.js";
 
 /** The async generator type of a timers/promises setInterval call. The
@@ -57,7 +59,8 @@ export function isTimersPromisesIntervalCall(
  * typed async generator whose loop awaits the existing promise timeout then
  * yields the retained value; creating the iterator remains lazy. Options are
  * setTimeout's: `ref` (true when absent) and `signal`, the latter rejecting
- * the wait with an AbortError when it aborts. */
+ * the wait with an AbortError when it aborts. This lowering evaluates the
+ * options as (ref, signal), so the shorthand `ref` stays refused here. */
 export function lowerTimersPromisesSetInterval(
   lowerer: Lowerer,
   expr: ts.CallExpression,
@@ -87,7 +90,9 @@ export function lowerTimersPromisesSetInterval(
   const genT = timersPromisesIntervalType(lowerer, expr);
   if (genT === null) lowerer.badType(expr, lowerer.typeOf(expr));
   const yielded = lowerer.coerceInto(valueNode, value, genT.yieldT);
-  const { ref, signal } = timersPromisesOptions(lowerer, "setInterval", optionsNode, loc);
+  const { ref, signal } = timersPromisesOptions(lowerer, "setInterval", optionsNode, loc, {
+    refShorthand: false,
+  });
   const fnName = lowerer.closureName(loc, "_tpInterval");
   const msParam: IrLocal = { id: "%tp.ms", name: "delay", type: F64, mutable: false };
   const valueParam: IrLocal = { id: "%tp.value", name: "value", type: genT.yieldT, mutable: false };
@@ -362,23 +367,27 @@ export function lowerTimersPromisesCall(
         type: resultT!,
         loc,
       };
-  const { ref, signal } = timersPromisesOptions(lowerer, bi.member, optionsNode, loc);
-  if (signal !== null) {
-    return {
-      kind: "libCall",
-      fn: timeout ? "tp.setTimeoutSignal" : "tp.setImmediateSignal",
-      args: timeout ? [ms!, value, ref, signal] : [value, ref, signal],
-      type: voidValue ? promiseVoid : resultT!,
-      loc,
-    };
-  }
-  return {
-    kind: "libCall",
-    fn: timeout ? "tp.setTimeoutValue" : "tp.setImmediateValue",
-    args: timeout ? [ms!, value, ref] : [value, ref],
-    type: voidValue ? promiseVoid : resultT!,
-    loc,
-  };
+  const opts = timersPromisesOptions(lowerer, bi.member, optionsNode, loc);
+  const type = voidValue ? promiseVoid : resultT!;
+  // The runtime call takes the options as (ref, signal), which is also the
+  // order they evaluate in unless the source object writes `signal` first.
+  const head: IrExpr[] = timeout ? [ms!, value] : [value];
+  const staged = timersPromisesArgs(lowerer, loc, head, opts);
+  const args = [...(staged?.head ?? head)];
+  const ref = staged?.ref ?? opts.ref;
+  const signal = staged === null ? opts.signal : staged.signal;
+  args.push(ref);
+  if (signal !== null) args.push(signal);
+  const fn =
+    signal !== null
+      ? timeout
+        ? "tp.setTimeoutSignal"
+        : "tp.setImmediateSignal"
+      : timeout
+        ? "tp.setTimeoutValue"
+        : "tp.setImmediateValue";
+  const call: IrExpr = { kind: "libCall", fn, args, type, loc };
+  return staged === null ? call : { kind: "seqExpr", stmts: staged.stmts, result: call, type, loc };
 }
 
 /** scheduler.wait(delay[, options]) and scheduler.yield(): Node's Scheduler
@@ -403,7 +412,7 @@ function lowerSchedulerCall(
     : { kind: "numLit", value: NaN, type: F64, loc };
   if (optionsNode === undefined)
     return { kind: "libCall", fn: "tp.schedulerWait", args: [ms], type: promiseVoid, loc };
-  const { ref, signal } = timersPromisesOptions(lowerer, member, optionsNode, loc);
+  const opts = timersPromisesOptions(lowerer, member, optionsNode, loc);
   const value: IrExpr = {
     kind: "intrinsic",
     name: "promise.resolve",
@@ -411,48 +420,93 @@ function lowerSchedulerCall(
     type: promiseVoid,
     loc,
   };
-  return {
+  const head: IrExpr[] = [ms, value];
+  const staged = timersPromisesArgs(lowerer, loc, head, opts);
+  const args = [...(staged?.head ?? head)];
+  const ref = staged?.ref ?? opts.ref;
+  const signal = staged === null ? opts.signal : staged.signal;
+  args.push(ref);
+  if (signal !== null) args.push(signal);
+  const call: IrExpr = {
     kind: "libCall",
     fn: signal === null ? "tp.schedulerWaitValue" : "tp.schedulerWaitSignal",
-    args: signal === null ? [ms, value, ref] : [ms, value, ref, signal],
+    args,
     type: promiseVoid,
     loc,
   };
+  return staged === null
+    ? call
+    : { kind: "seqExpr", stmts: staged.stmts, result: call, type: promiseVoid, loc };
+}
+
+/** A timers/promises options object literal as the runtime calls take it:
+ * `ref` (true when absent), `signal` (null when absent), and the order the
+ * source writes the options in. */
+interface TimersPromisesOptions {
+  ref: IrExpr;
+  signal: IrExpr | null;
+  order: ("ref" | "signal")[];
 }
 
 /** The `ref` (true when absent) and `signal` (null when absent) options of
- * a timers/promises options object literal, in source order. Options that
- * are not an object literal fence. */
+ * a timers/promises options object literal, plus the order the source writes
+ * them in. Options that are not an object literal fence. `refShorthand` is
+ * false for a caller that evaluates the options as (ref, signal) regardless
+ * of source order, so accepting `{ ref }` there would change which value the
+ * timer keeps. */
 function timersPromisesOptions(
   lowerer: Lowerer,
   member: string,
   optionsNode: ts.Expression | undefined,
   loc: SrcLoc,
-): { ref: IrExpr; signal: IrExpr | null } {
+  { refShorthand = true }: { refShorthand?: boolean } = {},
+): TimersPromisesOptions {
   const absent: IrExpr = { kind: "boolLit", value: true, type: BOOL, loc };
-  if (optionsNode === undefined) return { ref: absent, signal: null };
+  if (optionsNode === undefined) return { ref: absent, signal: null, order: [] };
   if (!ts.isObjectLiteralExpression(optionsNode)) {
     lowerer.noLowering(
       `timers/promises ${member} options that are not an object literal`,
       optionsNode,
       "pass the options as an object literal: { ref, signal }",
     );
-    return { ref: absent, signal: null };
+    return { ref: absent, signal: null, order: [] };
   }
   let ref: IrExpr = absent;
   let signal: IrExpr | null = null;
+  const order: ("ref" | "signal")[] = [];
   for (const prop of optionsNode.properties.nodes) {
     const name = prop.name && ts.isIdentifier(prop.name) ? prop.name.text : null;
+    const shorthandValue = ts.isShorthandPropertyAssignment(prop)
+      ? (prop.name as ts.Identifier)
+      : null;
     if (
       name === "signal" &&
       (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))
     ) {
       signal = lowerer.lowerExprExpecting(
-        ts.isPropertyAssignment(prop) ? prop.initializer : (prop.name as ts.Identifier),
+        ts.isPropertyAssignment(prop) ? prop.initializer : shorthandValue!,
         DYN,
       );
-    } else if (name === "ref" && ts.isPropertyAssignment(prop)) {
-      ref = lowerer.lowerExprExpecting(prop.initializer, BOOL);
+      order.push("signal");
+    } else if (
+      name === "ref" &&
+      (ts.isPropertyAssignment(prop) || (refShorthand && ts.isShorthandPropertyAssignment(prop)))
+    ) {
+      // Node destructures `ref = true`: an undefined value is the default,
+      // evaluated once like any other, and `false` stays false.
+      ref = lowerBuiltinOptionalDefault(
+        lowerer,
+        ts.isPropertyAssignment(prop) ? prop.initializer : shorthandValue!,
+        BOOL,
+        absent,
+      );
+      order.push("ref");
+    } else if (name === "ref" && ts.isShorthandPropertyAssignment(prop)) {
+      lowerer.noLowering(
+        `timers/promises ${member} shorthand ref option`,
+        prop,
+        "write the option as { ref: value }",
+      );
     } else {
       lowerer.noLowering(
         `timers/promises ${member} options other than ref and signal`,
@@ -461,5 +515,37 @@ function timersPromisesOptions(
       );
     }
   }
-  return { ref, signal };
+  return { ref, signal, order };
+}
+
+/** The delay, resolve value and options of a timers/promises runtime call in
+ * the order the source evaluates them. The calls take the options as
+ * (ref, signal), so an options object that writes `signal` before `ref`
+ * would evaluate its property values in the wrong order; there the leading
+ * arguments and the option values are staged into hidden locals in source
+ * order instead. Null when the source order already matches the call. */
+function timersPromisesArgs(
+  lowerer: Lowerer,
+  loc: SrcLoc,
+  head: IrExpr[],
+  opts: TimersPromisesOptions,
+): { stmts: IrStmt[]; head: IrExpr[]; ref: IrExpr; signal: IrExpr | null } | null {
+  const signalAt = opts.order.indexOf("signal");
+  const refAt = opts.order.indexOf("ref");
+  if (opts.signal === null || signalAt < 0 || refAt < 0 || signalAt > refAt) return null;
+  const stmts: IrStmt[] = [];
+  const stage = (e: IrExpr): IrExpr => {
+    const local = lowerer.declareHiddenLocal("%timerArg", e.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: e, loc });
+    return { kind: "varRef", localId: local.id, type: e.type, loc };
+  };
+  const stagedHead = head.map(stage);
+  const values = new Map<string, IrExpr>();
+  for (const name of opts.order) values.set(name, stage(name === "ref" ? opts.ref : opts.signal!));
+  return {
+    stmts,
+    head: stagedHead,
+    ref: values.get("ref")!,
+    signal: values.get("signal")!,
+  };
 }

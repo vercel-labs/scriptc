@@ -1,0 +1,20 @@
+for-await-collection-thenables.ts:3:29 - error SC1070: for-await over Set values that may be promises or thenables are not supported yet
+
+  2 |   const pending = new Set<Promise<number>>([Promise.resolve(1)]);
+  3 |   for await (const value of pending) console.log(value);
+    |                             ^~~~~~~
+  4 |   const table = new Map<string, Promise<number>>([["a", Promise.resolve(2)]]);
+
+for-await-collection-thenables.ts:5:29 - error SC1070: for-await over Map values that may be promises or thenables are not supported yet
+
+  4 |   const table = new Map<string, Promise<number>>([["a", Promise.resolve(2)]]);
+  5 |   for await (const value of table.values()) console.log(value);
+    |                             ^~~~~~~~~~~~~~
+  6 |   const unknownValues = new Set<unknown>([1]);
+
+for-await-collection-thenables.ts:7:29 - error SC1070: for-await over Set values that may be promises or thenables are not supported yet
+
+  6 |   const unknownValues = new Set<unknown>([1]);
+  7 |   for await (const value of unknownValues) console.log(value);
+    |                             ^~~~~~~~~~~~~
+  8 |   const numbers = new Set([1, 2]);

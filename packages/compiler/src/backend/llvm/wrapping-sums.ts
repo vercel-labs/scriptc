@@ -1,6 +1,10 @@
 import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
-import { integerArithmeticRange, type IntegerRange } from "../../ir/integer-ranges.js";
+import {
+  integerArithmeticRange,
+  productCanBeNegativeZero,
+  type IntegerRange,
+} from "../../ir/integer-ranges.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { widenInteger, type LlInteger } from "./integer-values.js";
 
@@ -60,6 +64,9 @@ export function integerOrNaNRange(host: LlvmEmitterContext, e: IrExpr): IntegerR
     const left = integerOrNaNRange(host, e.left);
     const right = left && integerOrNaNRange(host, e.right);
     if (!right) return null;
+    // A product that can be -0 (a zero times a negative) is not an exact
+    // integer, so it has no range at all.
+    if (e.op === "*" && productCanBeNegativeZero(left!, right)) return null;
     // Integral operands give an integral result, but past the exact-integer
     // range the double result rounds, so the sum has no exact range: an
     // unbounded range says so. Analyses that need a magnitude (a wrapping
@@ -68,6 +75,52 @@ export function integerOrNaNRange(host: LlvmEmitterContext, e: IrExpr): IntegerR
     return integerArithmeticRange(e.op, left!, right) ?? UNBOUNDED_INTEGERS;
   }
   return null;
+}
+
+/** The largest magnitude an integral value of `e` can have, when every
+ * operand is an integer: a typed-array or Int32[] element read, a
+ * `charCodeAt` unit, a known range, a finite integer literal, or a sum,
+ * difference or product of those. Unlike `integerOrNaNRange`, a product may
+ * exceed the exact-integer range: rounding an integer product or sum still
+ * gives an integer double, so a ToUint32 consumer needs only the magnitude —
+ * below 2^63 the i64 conversion is defined and its low 32 bits are the
+ * value's ToUint32. NaN keeps the bound and is masked by the consumer. */
+export function integralOrNaNBound(host: LlvmEmitterContext, e: IrExpr): number | null {
+  if (e.type.kind !== "f64") return null;
+  switch (e.kind) {
+    case "numLit":
+      return Number.isFinite(e.value) && Number.isInteger(e.value) && !Object.is(e.value, -0)
+        ? Math.abs(e.value)
+        : null;
+    case "bytesIntrinsic": {
+      if (e.method !== "get" || e.invalidNaN !== true || e.receiver.type.kind !== "bytes")
+        return null;
+      const range = ELEMENT_RANGES[e.receiver.type.elem];
+      return range ? Math.max(Math.abs(range.min), Math.abs(range.max)) : null;
+    }
+    case "arrIntrinsic": {
+      const int32Elements = host.int32Elements;
+      return e.method === "getNumber" && int32Elements !== null && int32Elements(e.receiver)
+        ? 2 ** 31
+        : null;
+    }
+    case "strIntrinsic":
+      return e.method === "charCodeAt" ? 65535 : null;
+    case "varRef": {
+      const range = host.integerOrNaNLocals.get(e.localId);
+      return range ? Math.max(Math.abs(range.min), Math.abs(range.max)) : null;
+    }
+    case "bin": {
+      if (e.op !== "+" && e.op !== "-" && e.op !== "*") return null;
+      const left = integralOrNaNBound(host, e.left),
+        right = integralOrNaNBound(host, e.right);
+      if (left === null || right === null) return null;
+      const bound = e.op === "*" ? left * right : left + right;
+      return Number.isFinite(bound) ? bound : null;
+    }
+    default:
+      return null;
+  }
 }
 
 /** An index that is an exact integer or NaN (`integerOrNaNRange`): the integer as an i64, and an
@@ -86,7 +139,9 @@ export function integerOrNaNIndex(
   // 2^63 fptosi is poison and freeze would hand the caller an arbitrary
   // integer. `bounded` says whether the range proves that; an unbounded one
   // leaves the caller to test the double itself before using the conversion.
-  const bounded = range.min >= -(2 ** 63) && range.max <= 2 ** 63 - 1;
+  // The upper test is strict because `2 ** 63 - 1` rounds to `2 ** 63` as a
+  // double, and the i64 max is `2^63 - 1`.
+  const bounded = range.min >= -(2 ** 63) && range.max < 2 ** 63;
   // A value that carries its integer and ordered bit needs no conversion.
   if (value.nanInteger !== undefined && value.ordered !== undefined)
     return { wide: value.nanInteger, ordered: value.ordered, bounded };
@@ -324,7 +379,10 @@ export function findIntegerOrNaNLocals(
       [value.right, value.left],
     ] as const) {
       if (self.kind !== "varRef" || self.localId !== id) continue;
-      if (other.kind === "numLit") return Number.isSafeInteger(other.value);
+      // A `-0` step of 0 yields -0 (`(-0) - 0`), which is not the exact
+      // integer 0.
+      if (other.kind === "numLit")
+        return Number.isSafeInteger(other.value) && !Object.is(other.value, -0);
       if (other.kind === "varRef") return found.has(other.localId);
     }
     return false;

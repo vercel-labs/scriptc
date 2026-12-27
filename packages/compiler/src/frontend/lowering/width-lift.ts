@@ -50,6 +50,10 @@ export type WidthLift =
    * every arm converts on its own tag, unit arms take the stranded
    * TypeError. */
   | { how: "unionArr" }
+  /** An array whose element type IS one arm of the destination array's
+   * union element type: an identity conversion (arrayRetype), answered with
+   * the very same array where the union's values are the arm pointers. */
+  | { how: "arrayRetype"; tag: number }
   | { how: "arr" }
   | { how: "tupleArr" }
   /** An array claimed as a fixed tuple (`table as [Handler]` where the
@@ -95,6 +99,8 @@ export const COPY_HELPERS = {
   arr: "%arr.width",
   /** A tuple into an array. */
   tupleArr: "%tup.arr",
+  /** A builtin handle projected into a record of its members. */
+  builtinMembers: "%builtin.members",
 } as const;
 
 /** Helpers that route their argument to copy helpers by a union tag, a

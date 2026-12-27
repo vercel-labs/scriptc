@@ -33,15 +33,16 @@ typedef struct {
   void (*release)(ScrChannel *channel);
 } ScrMessagePortOps;
 extern const ScrMessagePortOps *scr_message_port_ops;
-/* The primitive-wrapper unit's half (scr_js_wrapper.c installs it): a wrapper
- * is not carried through a message yet, so the encoder refuses it by name
- * instead of sending the plain object its internal slot hides. */
+/* The primitive-wrapper unit's half (scr_js_wrapper.c installs it): a message
+ * carries a wrapper as the kind of primitive it holds and that primitive's
+ * value, so the receiver builds its own wrapper. */
 typedef struct {
-  bool (*is_wrapper)(const ScrDyn *value);
+  bool (*primitive)(const ScrDyn *value, ScrDyn **primitive);
+  ScrDyn *(*box)(const ScrDyn *primitive);
 } ScrMessageWrapperOps;
-/* Written by every thread that makes its first wrapper, so it is atomic:
+/* Written by the wrapper unit's link-time constructor, so it is atomic:
  * every writer stores the same static table's address, and a reader may see
- * NULL (no wrapper in the program) or that address, never a torn value. */
+ * NULL (no wrapper unit) or that address, never a torn value. */
 extern _Atomic(const ScrMessageWrapperOps *) scr_message_wrapper_ops;
 void scr_message_set_wrapper_ops(const ScrMessageWrapperOps *ops);
 ScrDyn *scr_message_decode(const ScrMessage *message);

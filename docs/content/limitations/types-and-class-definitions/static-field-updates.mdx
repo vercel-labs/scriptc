@@ -1,2 +1,3 @@
 - **Static field updates:** Numeric static fields support `++` and `--` through the declaring class or an immutable alias.
-  Updates through a subclass name are unsupported because JavaScript creates a separate property on the subclass.
+  An update through a subclass name creates the subclass's own property, as JavaScript does: it reads the value the subclass answers, and a later read through that subclass or a class below it answers the own property, while the declaring class keeps its value.
+  Assigning through a subclass name (`Sub.x = v`, `Sub.x += v`, `Sub.x ??= v`) is unsupported.

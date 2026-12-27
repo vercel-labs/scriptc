@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/int32-local-postfix-decrement-divisor.ts"
+ ],
+ "diags": []
+}

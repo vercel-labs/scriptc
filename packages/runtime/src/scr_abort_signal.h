@@ -25,6 +25,7 @@ struct SfSignalWatch {
 struct SfSignal {
   size_t rc;
   bool aborted;
+  bool is_composite;
   ScrDyn *reason;
   ScrError *error_reason;
   bool reason_self;
@@ -33,9 +34,12 @@ struct SfSignal {
   SfSignal *reason_next;
   ScrEventTargetCore core; /* listeners and the onabort attribute */
   SfSignalWatch *watchers;
-  SfSignal **sources;
-  SfSignalWatch **source_watches;
+  SfSignal **sources; /* retained direct inputs of AbortSignal.any() */
   size_t source_count;
+  struct SfSignalDependency *dependencies;
+  struct SfSignalDependency *dependents;
+  struct SfSignalDependency *dependents_tail;
+  SfSignal *abort_next; /* retained pending dispatch queue, only while aborting */
   double timer_id;
 };
 

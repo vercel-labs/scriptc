@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/urlpattern-duplicate-capture-names.ts"
+ ],
+ "diags": []
+}

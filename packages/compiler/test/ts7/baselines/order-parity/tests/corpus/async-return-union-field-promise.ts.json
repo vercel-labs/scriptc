@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/async-return-union-field-promise.ts"
+ ],
+ "diags": []
+}

@@ -20,7 +20,13 @@ import { LlvmUnsupportedError } from "./unsupported.js";
 import { offsetIndex } from "./expr-bytes.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 
-import { BYTES_ELEM_NUM, closureIdentityEqual, f64Lit } from "./common.js";
+import {
+  BYTES_ELEM_NUM,
+  closureIdentityEqual,
+  f64Lit,
+  SCR_ARR_FIELD,
+  storeArrCount,
+} from "./common.js";
 import { llvmBytes, wtf8Bytes } from "../literals.js";
 import { literalCapWord, literalCapWord32 } from "./string-key-hash.js";
 import { CHECKED_INT32_MIN_LENGTH } from "../../ir/int32-arrays.js";
@@ -47,7 +53,7 @@ import {
   withinUint32,
   type IntegerRange,
 } from "../../ir/integer-ranges.js";
-import { charAtUnitRead, emitArrayValues } from "./expr-containers.js";
+import { charAtUnitRead, emitArrayValues, emitRetargetedTransferCheck } from "./expr-containers.js";
 import {
   constantDivisor,
   emitCheckedRemainder,
@@ -70,6 +76,7 @@ import {
   markWrappingOperands,
 } from "./wrapping-sums.js";
 import { emitPowF64, emitPowerOfTwoQuotient, isPowerOfTwoCall } from "./lib-filesystem.js";
+import { emitNativeIntBinary, emitNativeIntUnary } from "./native-ints.js";
 
 /** The signed integer predicates of the number compares. */
 const INTEGER_COMPARES: Record<string, string> = {
@@ -155,6 +162,16 @@ export function emitLiteralExpr(
   const B = host.B;
   switch (e.kind) {
     case "numLit":
+      if (e.type.kind === "i64" || e.type.kind === "u64") {
+        // Native integers are emitted from their exact decimal spelling,
+        // never from the lossy `value` double. LLVM accepts a full-width
+        // u64 decimal (it wraps to the same two's-complement pattern).
+        if (e.spelling === undefined)
+          throw new InternalCompilerError(
+            `llvm emitter bug: ${e.type.kind} literal without a spelling`,
+          );
+        return { name: BigInt(e.spelling).toString(), type: e.type };
+      }
       return { name: f64Lit(e.value), type: e.type, uint32: String(e.value >>> 0) };
     case "boolLit":
       return { name: e.value ? "true" : "false", type: e.type };
@@ -211,9 +228,12 @@ export function emitLiteralExpr(
       }
       if (host.int32Locals.has(e.localId)) {
         const bits = B.tmp();
-        B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
+        B.line(
+          `${bits} = load i32, ptr ${host.int32LocalSlot(e.localId, host.binding(e.localId).slot)}`,
+        );
         return host.int32LocalValue(e.localId, bits, e.type);
       }
+      if (host.floatLocals.has(e.localId)) return host.floatLocalValue(e.localId, e.type);
       const b = host.binding(e.localId);
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
       if (b.kind === "boxed") {
@@ -361,6 +381,8 @@ export function emitOperatorExpr(
   const B = host.B;
   switch (e.kind) {
     case "bin": {
+      if (e.left.type.kind === "i64" || e.left.type.kind === "u64")
+        return emitNativeIntBinary(host, e);
       // UTF-8 and UTF-16 disagree on length, but agree exactly on zero.
       // A literal comparison has no second operand effects; evaluate the
       // receiver once and keep its normal ownership through the load.
@@ -658,6 +680,7 @@ export function emitOperatorExpr(
       return { name: t, type: e.type };
     }
     case "unary": {
+      if (e.type.kind === "i64" || e.type.kind === "u64") return emitNativeIntUnary(host, e);
       if (e.op === "~") markWrappingOperands(host, e.operand);
       const v = host.emitExpr(e.operand);
       const t = B.tmp();
@@ -706,9 +729,10 @@ export function emitOperatorExpr(
         // The written value is proven in the local's range: no wrap.
         const old = B.tmp();
         const next = B.tmp();
-        B.line(`${old} = load i32, ptr ${b.slot}`);
+        const slot = host.int32LocalSlot(e.localId, b.slot);
+        B.line(`${old} = load i32, ptr ${slot}`);
         B.line(`${next} = ${e.op === "+" ? "add" : "sub"} i32 ${old}, 1`);
-        B.line(`store i32 ${next}, ptr ${b.slot}`);
+        B.line(`store i32 ${next}, ptr ${slot}`);
         return host.int32LocalValue(e.localId, e.prefix ? next : old, e.type);
       }
       if (b.kind === "boxed") {
@@ -772,9 +796,12 @@ export function emitOperatorExpr(
       // value — release the old value before storing the retained value.
       const self = matchStringSelfConcat(e.localId, e.value);
       if (self) return host.emitStringSelfConcatAssign(e.localId, self.left, self.suffix, true);
+      const boxedAdd = host.emitBoxedJsSelfAdd(e.localId, e.value);
+      if (boxedAdd) return boxedAdd;
       const b = host.binding(e.localId);
       const v = host.emitExpr(e.value);
       if (host.storeInt32Local(e.localId, v, e.value)) return v;
+      if (host.storeFloatLocal(e.localId, v, e.value)) return v;
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
       if (b.kind === "boxed") {
         // box_set takes ownership of the passed reference, so hand it a
@@ -1299,6 +1326,61 @@ function constantElementData(e: ExprOf<"arrayLit">, acc: ArrayAccess): number[] 
   return values;
 }
 
+/** Fills the slots of an array this expression just constructed, with the
+ * length and hole-free bound the runtime's own fill of a fresh array sets:
+ * scr_arr_push_many without its stack buffer, call, and checks. A reference
+ * slot is 8 bytes wide on every target, so a 32-bit one stores the address
+ * zero-extended. */
+function emitLiteralStore(
+  host: LlvmEmitterContext,
+  arr: string,
+  acc: ArrayAccess,
+  values: readonly LlValue[],
+): void {
+  const B = host.B;
+  const size = host.sizeType;
+  const header = (field: number): string => {
+    const ptr = B.tmp();
+    B.line(`${ptr} = getelementptr inbounds %ScrArr, ptr ${arr}, i32 0, i32 ${field}`);
+    host.markMemoryPointer(ptr, "array:header");
+    return ptr;
+  };
+  const dataPtr = header(SCR_ARR_FIELD.data);
+  const data = B.tmp();
+  B.line(`${data} = load ptr, ptr ${dataPtr}${host.fieldAliasAttachment(dataPtr)}`);
+  const wideRef = acc === "ref" && size === "i32";
+  const ty =
+    acc === "f64"
+      ? "double"
+      : acc === "bool"
+        ? "i8"
+        : acc === "i64"
+          ? "i64"
+          : wideRef
+            ? "i64"
+            : "ptr";
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!.name;
+    let stored = value;
+    if (acc === "bool") {
+      stored = B.tmp();
+      B.line(`${stored} = zext i1 ${value} to i8`);
+    } else if (wideRef) {
+      stored = B.tmp();
+      B.line(`${stored} = ptrtoint ptr ${value} to i64`);
+    }
+    const ptr = B.tmp();
+    B.line(`${ptr} = getelementptr inbounds ${ty}, ptr ${data}, ${size} ${i}`);
+    host.markMemoryPointer(ptr, "array:elements");
+    B.line(`store ${ty} ${stored}, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+  }
+  const len = String(values.length);
+  for (const field of [SCR_ARR_FIELD.len, SCR_ARR_FIELD.filled]) {
+    const ptr = header(field);
+    storeArrCount(host, len, ptr, host.fieldAliasAttachment(ptr));
+  }
+}
+
 export function emitContainerExpr(
   host: LlvmEmitterContext,
   e: ExprOf<
@@ -1477,6 +1559,24 @@ export function emitContainerExpr(
       }
       const out = host.own({ name: arr, type: e.type });
       const acc: ArrayAccess = int32 ? "i32" : elemAccess(elem);
+      // A literal whose slots the construction already reserved (no spreads,
+      // and a capacity that covers every element) is filled in place: the
+      // array is fresh, so it has no states, and scr_arr_new* keeps a known
+      // count of slots inline or sizes for it.
+      if (
+        !small &&
+        firstSpread < 0 &&
+        e.elems.length > 0 &&
+        e.elems.length <= LITERAL_BATCH &&
+        acc !== "i32" &&
+        (e.capacity === undefined || e.capacity >= e.elems.length) &&
+        (acc !== "ref" || host.compactArrayElem?.(elem) !== true)
+      ) {
+        const values = e.elems.map((el) => host.emitExpr(el));
+        if (acc === "ref") values.forEach((value) => host.toHeap(value));
+        emitLiteralStore(host, arr, acc, values);
+        return out;
+      }
       let pending: LlValue[] = [];
       let buffer: string | undefined;
       const flush = (): void => {
@@ -1501,6 +1601,7 @@ export function emitContainerExpr(
             `call void @scr_arr_reserve_spread(ptr ${arr}, ptr ${v.name}, ${host.sizeType} ${plain})`,
           );
           // A literal with spreads is never an int32 allocation.
+          emitRetargetedTransferCheck(host, v.name, v.type, elem);
           host.emitArrayCopyLoop(arr, v.name, runtimeAccess(acc));
           continue;
         }
@@ -1542,7 +1643,8 @@ export function emitContainerExpr(
       B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
       const out = host.own({ name: arr, type: e.type });
       const acc = elemAccess(elem);
-      let fill = acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : "null";
+      let fill =
+        acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : acc === "i64" ? "0" : "null";
       if (elem.kind === "union") {
         const tag = undefinedArmTag(elem, host.unionsById);
         if (tag >= 0) fill = host.unitInstanceRef(elem.unionId, tag);

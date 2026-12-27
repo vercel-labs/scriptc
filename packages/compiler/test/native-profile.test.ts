@@ -205,6 +205,41 @@ async function sectionOf(object: string, name: string): Promise<string | undefin
     ?.at(-3);
 }
 
+/** The object that defines `name` in its symbol table. */
+async function definingObject(
+  objects: readonly string[],
+  name: string,
+): Promise<string | undefined> {
+  for (const object of objects) {
+    const { stdout } = await execFileAsync("objdump", ["-t", object]);
+    for (const line of stdout.split("\n")) {
+      const fields = line.trim().split(/\s+/);
+      if (fields.at(-1) === name && !line.includes("*UND*")) return object;
+    }
+  }
+  return undefined;
+}
+
+/** The symbols an object's code sections relocate to. A relocation in a data
+ * section is an address a table holds, not a call. */
+async function textRelocations(object: string): Promise<string[]> {
+  const { stdout } = await execFileAsync("objdump", ["-r", object]);
+  const symbols: string[] = [];
+  let text = false;
+  for (const line of stdout.split("\n")) {
+    const header = /^RELOCATION RECORDS FOR \[(.*)\]:$/.exec(line.trim());
+    if (header !== null) {
+      text = header[1]!.startsWith(".text");
+      continue;
+    }
+    if (!text) continue;
+    const fields = line.trim().split(/\s+/);
+    if (fields.length >= 3 && fields[1]!.startsWith("R_"))
+      symbols.push(fields[2]!.replace(/[+-]0x[0-9a-f]+$/, ""));
+  }
+  return symbols;
+}
+
 const INLINED = 6;
 
 /** A program whose helpers are too large for the inliner that runs before the
@@ -262,6 +297,88 @@ function inlinedExit(argc: number): number {
   for (let i = 0n; i < BigInt(argc * 1000); i++)
     for (let index = 0; index < INLINED; index++) total = (total + g(index, g(index, i))) & mask;
   return Number(total % 251n);
+}
+
+/** A program whose only indirect call loads its callee from `@targets`, a
+ * table of two external functions that the partitioner places in partitions
+ * of their own. The pads are external too, so every function is placed by
+ * its name instead of following `main` into one partition that the helper
+ * would then optimize as one module. */
+const INDIRECT_PADS = 64;
+
+function indirectProgram(): string {
+  const lines = [
+    "; profiled program whose indirect call targets live in other partitions",
+    "@targets = internal global [2 x ptr] [ptr @lift0, ptr @lift1]",
+  ];
+  const lifts: [string, number, number, number, number][] = [
+    ["lift0", 3, 1, 5, 9],
+    ["lift1", 5, 7, 11, 13],
+  ];
+  for (const [name, scale, offset, mask, add] of lifts)
+    lines.push(
+      `define i64 @${name}(i64 %x) {`,
+      "entry:",
+      `  %a = mul i64 %x, ${scale}`,
+      `  %b = add i64 %a, ${offset}`,
+      `  %c = xor i64 %b, ${mask}`,
+      `  %d = add i64 %c, ${add}`,
+      "  ret i64 %d",
+      "}",
+    );
+  lines.push(
+    "define internal i64 @caller(i64 %n) {",
+    "entry:",
+    "  br label %loop",
+    "loop:",
+    "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]",
+    "  %total = phi i64 [ 0, %entry ], [ %grown, %loop ]",
+    "  %pick = and i64 %i, 7",
+    "  %is1 = icmp eq i64 %pick, 0",
+    "  %idx = select i1 %is1, i64 1, i64 0",
+    "  %slot = getelementptr [2 x ptr], ptr @targets, i64 0, i64 %idx",
+    "  %f = load volatile ptr, ptr %slot",
+    "  %v = call i64 %f(i64 %i)",
+    "  %grown = add i64 %total, %v",
+    "  %next = add i64 %i, 1",
+    "  %again = icmp ult i64 %next, %n",
+    "  br i1 %again, label %loop, label %done",
+    "done:",
+    "  ret i64 %grown",
+    "}",
+  );
+  for (let index = 0; index < INDIRECT_PADS; index++)
+    lines.push(
+      `define i64 @pad${index}(i64 %x) {`,
+      "entry:",
+      `  %a = mul i64 %x, ${index * 2 + 3}`,
+      `  %b = add i64 %a, ${index + 1}`,
+      `  %c = xor i64 %b, ${index * 7 + 5}`,
+      `  %d = add i64 %c, ${index * 3 + 7}`,
+      "  ret i64 %d",
+      "}",
+    );
+  lines.push(
+    "define i32 @main(i32 %argc, ptr %argv) {",
+    "entry:",
+    "  %w = sext i32 %argc to i64",
+    "  %limit = mul i64 %w, 2000",
+    "  %peek = getelementptr [2 x ptr], ptr @targets, i64 0, i64 1",
+    "  %hint = load volatile ptr, ptr %peek",
+    "  %isnull = icmp eq ptr %hint, null",
+    "  %bump = zext i1 %isnull to i64",
+    "  %r = call i64 @caller(i64 %limit)",
+    "  %m0 = add i64 %r, %bump",
+  );
+  for (let index = 0; index < INDIRECT_PADS; index++)
+    lines.push(`  %m${index + 1} = call i64 @pad${index}(i64 %m${index})`);
+  lines.push(
+    `  %low = and i64 %m${INDIRECT_PADS}, 127`,
+    "  %code = trunc i64 %low to i32",
+    "  ret i32 %code",
+    "}",
+  );
+  return lines.join("\n") + "\n";
 }
 
 type EmitOptions = {
@@ -718,6 +835,67 @@ describe.runIf(helper !== null)("LLVM profile-guided optimization", () => {
         expect(await bytes(objects)).not.toEqual(await bytes(plain));
       });
     }
+
+    test.runIf(elfTarget)(
+      "an indirect call target in another partition resolves in the profile",
+      async () => {
+        const dir = await mkdtemp(join(tmpdir(), "scriptc-profile-indirect-"));
+        dirs.push(dir);
+        const source = indirectProgram();
+        // The case depends on the layout: the lifted targets are defined in
+        // partitions of their own, away from the partition that holds the call
+        // site. Eight outputs place them so, since every function here is
+        // placed by the hash of its name; a change that puts a target beside
+        // the call site must not leave this test passing without covering the
+        // cross-partition case.
+        const raw = join(dir, "raw");
+        const objects = await emit(dir, source, {
+          outputs: 8,
+          name: "indirect",
+          generate: join(raw, "%p.profraw"),
+        });
+        const callSite = await definingObject(objects, "main");
+        expect(callSite).toBeDefined();
+        for (const target of ["lift0", "lift1"]) {
+          const definition = await definingObject(objects, target);
+          expect(definition).toBeDefined();
+          expect(definition).not.toBe(callSite);
+        }
+
+        const instrumented = await link(dir, objects, "indirect", true);
+        const exit = await run(instrumented, 2);
+        const profiles = (await readdir(raw)).map((file) => join(raw, file));
+        expect(profiles).toHaveLength(1);
+        const profile = join(dir, "indirect.profdata");
+        await merge(profile, profiles);
+        // Both targets were instrumented, so the profile can name them.
+        const { stdout } = await execFileAsync(helper!, ["profile-functions", "--input", profile]);
+        const { functions } = JSON.parse(stdout) as { functions: string[] };
+        expect(functions).toEqual(expect.arrayContaining(["lift0", "lift1"]));
+
+        const plain = await emit(dir, source, { outputs: 8, name: "plain" });
+        const guided = await emit(dir, source, { outputs: 8, name: "guided", use: profile });
+        const plainCallSite = await definingObject(plain, "main");
+        const guidedCallSite = await definingObject(guided, "main");
+        expect(plainCallSite).toBeDefined();
+        expect(guidedCallSite).toBeDefined();
+        // Without a profile, the call site only loads the table: the targets
+        // are addresses in a data section, not calls from its code.
+        const plainCode = await textRelocations(plainCallSite!);
+        expect(plainCode).not.toContain("lift0");
+        expect(plainCode).not.toContain("lift1");
+        // The profile records both targets at the indirect call site, so the
+        // profile-guided inliner promotes the call, and the call site's code
+        // names a target defined in another partition. This is what a profile
+        // whose targets an importing partition cannot resolve would lose.
+        const guidedCode = await textRelocations(guidedCallSite!);
+        expect(guidedCode).toContain("lift0");
+        expect(guidedCode).toContain("lift1");
+        // The promotion changes the code, not the program's result.
+        expect(await run(await link(dir, plain, "plain"), 2)).toBe(exit);
+        expect(await run(await link(dir, guided, "guided"), 2)).toBe(exit);
+      },
+    );
 
     test("merge-profiles combines raw and indexed profiles", async () => {
       const dir = await mkdtemp(join(tmpdir(), "scriptc-profile-merge-"));

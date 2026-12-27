@@ -185,6 +185,41 @@ test("unknown keys and values are SC8004, located at the key", () => {
   expect(c.nodeIslands.auto).toBe(true);
 });
 
+test("diagnostic offsets find keys with colons and JSON escapes", () => {
+  // A colon inside a key is part of the key, not the key/value separator.
+  const colonKey = JSON.stringify(
+    { scriptc: { packages: { "npm:foo": { badKey: true } } } },
+    null,
+    2,
+  );
+  const a = parseProjectConfig(manifest, colonKey);
+  expect(a.diagnostics.map((d) => d.message)).toEqual([
+    "package.json 'scriptc.packages.npm:foo.badKey' is not a known package setting",
+  ]);
+  const at = a.diagnostics[0]!.loc.start;
+  expect(colonKey.slice(at, at + 8)).toBe('"badKey"');
+
+  // A key spelled with a `\u` escape matches the key it decodes to.
+  const escaped = '{ "\\u0073criptc": { "strict": "yes" } }';
+  const b = parseProjectConfig(manifest, escaped);
+  expect(b.diagnostics.map((d) => d.message)).toEqual([
+    `package.json 'scriptc.strict' must be true or false, not "yes"`,
+  ]);
+  expect(b.diagnostics[0]!.loc.start).toBe(escaped.indexOf('"strict"'));
+});
+
+test("diagnostic offsets follow the effective duplicate key", () => {
+  // JSON.parse keeps the last value of a repeated key, so the diagnostic
+  // about `"yes"` must point at the second `scriptc.strict`.
+  const duplicate = '{"\\u0073criptc":{"strict":true},"scriptc":{"strict":"yes"}}';
+  const c = parseProjectConfig(manifest, duplicate);
+  expect(c.diagnostics.map((d) => d.message)).toEqual([
+    `package.json 'scriptc.strict' must be true or false, not "yes"`,
+  ]);
+  expect(c.diagnostics[0]!.loc.start).toBe(duplicate.lastIndexOf('"strict"'));
+  expect(c.diagnostics[0]!.loc.start).not.toBe(duplicate.indexOf('"strict"'));
+});
+
 test("a non-object packages or nodeIslands value is SC8004", () => {
   expect(config({ packages: ["a"] }).diagnostics.map((d) => d.message)).toEqual([
     "package.json 'scriptc.packages' must be an object mapping package names to settings, not an array",

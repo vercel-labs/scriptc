@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/asserted-dictionary-read-escape-typeof.ts"
+ ],
+ "diags": []
+}

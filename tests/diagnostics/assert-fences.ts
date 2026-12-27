@@ -5,9 +5,9 @@
 // (typed arrays, class instances), namespace-object calls, unsupported
 // throws/rejects expectations (properties outside the static error
 // surface, empty shapes, non-literal objects, doesNotReject shapes —
-// Node's own TypeError), ifError over uncomparable types, and assert.throws
-// as a value. Every reached site terminates in a named
-// diagnostic — never a miscompare, never silence.
+// Node's own TypeError) and ifError over uncomparable types. Every reached
+// site terminates in a named diagnostic — never a miscompare, never
+// silence.
 import assert from "node:assert";
 import * as assertNs from "node:assert";
 
@@ -45,9 +45,8 @@ assert.throws(() => { throw new Error("x"); }, {}); // Node rejects the empty sh
 // errValue key walk; corpus 2556 pins it)
 void assert.doesNotReject(async () => {}, { name: "TypeError" }); // Node's own TypeError (function or RegExp only)
 assert.ifError(new Uint8Array(1)); // no honest ifError rendering for a typed array (its brand would not survive the copy)
-
-const throwsFn = assert.throws; // assert.throws as a value: it takes the function to run
-throwsFn(() => {});
+const doesNotMatchFn = assert.doesNotMatch;
+void doesNotMatchFn;
 
 interface Tree { label: string; kids: Tree[] }
 const tree: Tree = { label: "t", kids: [] };
@@ -55,3 +54,4 @@ assert.deepEqual(tree, tree); // recursive type: the failure message needs a dee
 const handler = { run: () => 1 };
 assert.deepEqual(handler, handler); // functions inside a structure: the boxes carry no source names
 assert.partialDeepStrictEqual(tree, { label: "t" }); // recursive type: the failure message needs a deep copy
+export {};

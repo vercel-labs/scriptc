@@ -208,7 +208,7 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
   // state. Function calls are followed into the module's own functions.
   const pureMemo = new Map<string, boolean>();
   const ownedGlobalsMemo = new Map<string, ReadonlySet<string>>();
-  const mkCheckers = (view: ModuleView) => {
+  const mkCheckers = (view: ModuleView, keptReads?: ReadonlySet<string>) => {
     const reached = new Set<string>();
     const reads = (id: string): boolean => {
       const g = globalsById.get(id);
@@ -219,6 +219,10 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     const writes = (id: string): boolean => {
       const g = globalsById.get(id);
       if (g === undefined) return true; // a local
+      // A write to this module's own state is private only when nothing the
+      // strip KEEPS still reads it: a helper's flag that a kept handler reads
+      // must not be dropped, or the handler sees the uninitialized value.
+      if (keptReads?.has(id) === true) return false;
       return view.globals.has(id);
     };
     const isGlobal = (id: string): boolean => globalsById.has(id);
@@ -397,7 +401,24 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
 
   const reachedFunctions = new Set<string>();
   for (const [name, candidate] of candidates) {
-    const { ctx, reached } = mkCheckers(candidate.view);
+    // The globals the statements this strip keeps still read: a callee that
+    // writes one of them is not inert here.
+    const keptReads = new Set<string>();
+    const addReads = (stmts: readonly IrStmt[]): void => {
+      everyStmtList([...stmts], {
+        expr: (node) => {
+          if (node.kind === "varRef" && globalsById.has(node.localId)) keptReads.add(node.localId);
+          return true;
+        },
+        stmt: () => true,
+      });
+    };
+    if (candidate.view.inner.length !== candidate.fn.body.length) addReads(candidate.view.inner);
+    // A function this strip cannot drop (a registered handler, a helper the
+    // module keeps) still reads module state after evaluation: a callee that
+    // writes one of those globals is not inert here.
+    for (const fn of functions) if (fn.name !== candidate.fn.name) addReads(fn.body);
+    const { ctx, reached } = mkCheckers(candidate.view, keptReads);
     let ok = true;
     for (const stmt of candidate.view.inner) {
       if (loadOf(stmt) !== null) continue;

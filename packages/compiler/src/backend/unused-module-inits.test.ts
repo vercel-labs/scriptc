@@ -288,6 +288,48 @@ test("a registered handler keeps the state it reads later", () => {
   expect(out.functions.map((f) => f.name)).toContain("%m2.handler");
 });
 
+test("a helper that sets a flag a kept handler reads keeps its call", () => {
+  const mod = unusedModule();
+  const register: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "call",
+      callee: "%m2.register",
+      args: [
+        {
+          kind: "closure",
+          fnName: "%m2.handler",
+          captures: [],
+          type: { kind: "func", params: [], ret: F64 },
+          loc: at("unused.ts"),
+        },
+      ],
+      type: VOID,
+      loc: at("unused.ts"),
+    },
+    loc: at("unused.ts"),
+  };
+  // The flag is set by a helper, not inline: dropping the call would leave the
+  // kept handler reading the uninitialized value.
+  mod.functions[3] = init(2, "unused.ts", [], [run("%m2.setFlag", "unused.ts"), register]);
+  mod.functions.push(
+    fn("%m2.setFlag", "unused.ts", [assign("%g.m2.flag", num(1, "unused.ts"), "unused.ts")], VOID),
+  );
+  mod.functions.push(
+    fn(
+      "%m2.handler",
+      "unused.ts",
+      [{ kind: "return", value: ref("%g.m2.flag", "unused.ts"), loc: at("unused.ts") }],
+      F64,
+    ),
+  );
+  mod.globals?.push(global("%g.m2.flag", "unused.ts"));
+  const out = dropUnusedModuleInitializers(mod);
+  const initOut = out.functions.find((f) => f.name === "%init.2");
+  expect(initOut).toBeDefined();
+  expect(JSON.stringify(initOut!.body)).toContain("%m2.setFlag");
+});
+
 test("an initializer whose body is only its guard is dropped with its globals", () => {
   const mod = unusedModule();
   mod.functions[3] = init(2, "unused.ts", [], []);

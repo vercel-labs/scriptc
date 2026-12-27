@@ -428,6 +428,47 @@ RE(re_matched_g, "(b)", "g");
 RE(re_pair, "(a)(\\d+)?", "");
 RE(re_digits_g, "\\d+", "g");
 
+extern long scr_regex_wtf8_scan_count; /* defined in scr_regex.c */
+void scr_regex_scratch_reset(void);
+
+/* A global match over one large non-ASCII subject must scan it for well-formed
+ * WTF-8 once, not once per match: the subject is remembered per regex, so
+ * lastIndex iteration stays linear in the subject instead of quadratic. */
+static void test_wide_subject_scanned_once(void) {
+  re_digits_g.matcher = NULL;
+  size_t pairs = 5000;
+  /* "xé" repeated: 5000 matches, and not one ASCII-only byte in the subject. */
+  size_t n = pairs * 3;
+  char *bytes = malloc(n);
+  for (size_t i = 0; i < pairs; i++) {
+    bytes[i * 3] = 'x';
+    bytes[i * 3 + 1] = (char)0xC3;
+    bytes[i * 3 + 2] = (char)0xA9;
+  }
+  ScrStr *subject = scr_str_new(bytes, n);
+  free(bytes);
+  long before = scr_regex_wtf8_scan_count;
+  long matches = 0;
+  /* A heap regex, so whatever it caches for a wide subject is released with it. */
+  ScrStr *src = S("x");
+  ScrStr *fl = S("g");
+  ScrRegex *re = scr_regex_new(src, fl);
+  scr_str_release(src);
+  scr_str_release(fl);
+  ScrArr *m = scr_regex_exec(subject, re);
+  while (m != NULL) {
+    matches++;
+    scr_arr_release(m);
+    m = scr_regex_exec(subject, re);
+  }
+  long scans = scr_regex_wtf8_scan_count - before;
+  check(matches == 5000, "wide subject: every 'x' matched");
+  check(scans == 1, "wide subject: one scan for 5000 execs, not one per exec");
+  scr_str_release(subject);
+  scr_regex_scratch_reset();
+  scr_regex_release(re);
+}
+
 static void test_replace_matcher(void) {
   /* The direct loop over a build-time matcher: templates decode once. */
   re_matched_g.matcher = fake_b_matcher;
@@ -698,11 +739,13 @@ int main(int argc, char **argv) {
   test_string_replace_one_char();
   test_build_time_matcher();
   test_replace_matcher();
+  test_wide_subject_scanned_once();
   test_exec_spans();
   test_replace_chars();
   test_first_set_analysis();
 
 #ifdef SCR_RC_AUDIT
+  scr_regex_scratch_reset();
   check(scr_str_live_count() == 0, "no live heap strings at exit (RC audit)");
 #endif
 

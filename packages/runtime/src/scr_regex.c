@@ -290,9 +290,70 @@ static inline ScrRegexMatcherFn scr_regex_matcher(const ScrRegex *re) {
  * Literal instances borrow bytecode from their immortal templates;
  * constructed regexes own their compiled bytecode. */
 
+/* Subjects already known to be well-formed WTF-8, keyed by the regex that
+ * matched them. `lastIndex` iteration re-executes one regex over one subject,
+ * so the whole-subject scan would otherwise run once per match and a global
+ * match over a large non-ASCII subject would be quadratic. The entry holds a
+ * reference to the subject: a cached subject cannot be freed (nor have its
+ * address reused by another string) while it is in the table. Kept out of the
+ * regex object so that no runtime layout changes. */
+#define SCR_REGEX_VALID_SLOTS 16
+static struct {
+  const ScrRegex *re;
+  ScrStr *subject;
+} scr_regex_valid_slots[SCR_REGEX_VALID_SLOTS];
+static size_t scr_regex_valid_next;
+
+static bool scr_regex_subject_known(const ScrRegex *re, const ScrStr *s) {
+  for (size_t i = 0; i < SCR_REGEX_VALID_SLOTS; i++)
+    if (scr_regex_valid_slots[i].re == re && scr_regex_valid_slots[i].subject == s) return true;
+  return false;
+}
+
+static void scr_regex_subject_remember(const ScrRegex *re, ScrStr *s) {
+  /* One slot per regex: replace this regex's own entry if it has one, or take
+   * the next slot round-robin. The subject reference moves with the slot. */
+  size_t slot = SCR_REGEX_VALID_SLOTS;
+  for (size_t i = 0; i < SCR_REGEX_VALID_SLOTS; i++)
+    if (scr_regex_valid_slots[i].re == re) {
+      slot = i;
+      break;
+    }
+  if (slot == SCR_REGEX_VALID_SLOTS) {
+    slot = scr_regex_valid_next;
+    scr_regex_valid_next = (scr_regex_valid_next + 1) % SCR_REGEX_VALID_SLOTS;
+  }
+  if (scr_regex_valid_slots[slot].subject != NULL) scr_str_release(scr_regex_valid_slots[slot].subject);
+  scr_regex_valid_slots[slot].re = re;
+  scr_regex_valid_slots[slot].subject = scr_str_retain(s);
+}
+
+/* Drops every cached subject (and the reference each slot holds). The cache is
+ * bounded and self-evicting, so this is for teardown and the RC audit. */
+void scr_regex_cache_reset(void) {
+  for (size_t i = 0; i < SCR_REGEX_VALID_SLOTS; i++) {
+    if (scr_regex_valid_slots[i].subject != NULL) scr_str_release(scr_regex_valid_slots[i].subject);
+    scr_regex_valid_slots[i].re = NULL;
+    scr_regex_valid_slots[i].subject = NULL;
+  }
+}
+
+/* A regex that is going away must not leave a slot that a later regex could be
+ * mistaken for (nor hold its subject alive). */
+static void scr_regex_subject_forget(const ScrRegex *re) {
+  for (size_t i = 0; i < SCR_REGEX_VALID_SLOTS; i++)
+    if (scr_regex_valid_slots[i].re == re) {
+      if (scr_regex_valid_slots[i].subject != NULL)
+        scr_str_release(scr_regex_valid_slots[i].subject);
+      scr_regex_valid_slots[i].re = NULL;
+      scr_regex_valid_slots[i].subject = NULL;
+    }
+}
+
 void scr_regex_release(ScrRegex *re) {
   if (!re || re->rc == SIZE_MAX) return;
   if (--re->rc == 0) {
+    scr_regex_subject_forget(re);
     scr_str_release(re->source);
     scr_str_release(re->flags);
     if (re->bc && !re->literal) {
@@ -465,6 +526,15 @@ static void scr_regex_subject_clear(void) {
   scr_str_release(old);
 }
 
+/* Releases the per-thread regex scratch: the remembered long subject (the
+ * ASCII/validity memo, also released at exit) and the cached well-formed
+ * subjects. Teardown and the RC audit use it; nothing observable depends on
+ * either entry surviving. */
+void scr_regex_scratch_reset(void) {
+  scr_regex_subject_clear();
+  scr_regex_cache_reset();
+}
+
 static bool scr_regex_subject_ascii(ScrStr *s) {
   if (scr_str_known_ascii(s)) return true;
   if (s->len < SCR_REGEX_SUBJECT_MEMO_MIN) return scr_text_ascii(s);
@@ -528,7 +598,12 @@ static uint8_t **scr_capture_scratch_take(int count) {
 /* Whether `p` is well-formed WTF-8: every lead byte is an ASCII byte or one
  * of C2..F4 followed by as many continuation bytes as it names. A surrogate
  * encoded as three bytes is well-formed WTF-8 and stays valid. */
+/* Counts whole-subject scans, so the fixture can prove a global match over one
+ * large non-ASCII subject scans it once rather than once per match. */
+long scr_regex_wtf8_scan_count;
+
 static bool scr_regex_wtf8_ok(const uint8_t *p, size_t n) {
+  scr_regex_wtf8_scan_count++;
   size_t i = 0;
   while (i < n) {
     unsigned char c = p[i];
@@ -613,7 +688,13 @@ static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
    * repaired copy, in which each broken byte is the code point its value
    * names, as scr_utf8_decode reads one; a well-formed subject keeps its own
    * bytes and costs nothing. */
-  input->owned = input->wide ? scr_regex_wtf8_repair(s) : NULL;
+  input->owned = NULL;
+  if (input->wide && !scr_regex_subject_known(re, s)) {
+    input->owned = scr_regex_wtf8_repair(s);
+    /* Only a subject that needed no repair is remembered: a malformed one is
+     * still repaired on each call, so the repair never outlives its call. */
+    if (input->owned == NULL) scr_regex_subject_remember(re, s);
+  }
   if (input->owned != NULL) s = input->owned;
   input->data = (const uint8_t *)s->data;
   input->subject = s;

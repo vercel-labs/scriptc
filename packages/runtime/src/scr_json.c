@@ -9382,6 +9382,8 @@ static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *k
  * as they are now, while the cached view may also hold expando symbols that
  * only the view knows. Copy the cached-only symbols into `fresh`, keeping
  * the fresh value and attributes for every symbol the native record has.
+ * A cached accessor is not a value over the native field but the property
+ * itself, so it is carried whole and keeps its getter and setter.
  *
  * "The native record has it" means an OWN symbol: an inherited symbol with
  * the same key (an array's or a class prototype's) is not the native
@@ -9403,16 +9405,25 @@ static void scr_typed_ref_view_merge_symbols(ScrDyn *fresh, const ScrDyn *cached
       ScrDyn *cached_table = scr_dyn_symbol_receiver((ScrDyn *)cached);
       ScrDynEntry *before =
           cached_table != NULL ? scr_dyn_symbol_entry(cached_table, key, true) : NULL;
-      if (before != NULL) {
+      bool cached_accessor = before != NULL && before->accessor;
+      if (before != NULL && !cached_accessor) {
         entry->writable = before->writable;
         entry->enumerable = before->enumerable;
         entry->configurable = before->configurable;
       }
       scr_dyn_release(cached_table);
+      scr_dyn_release(table);
+      if (scr_exc_pending()) return;
+      // An accessor the view installed IS the property: keeping the record's
+      // fresh entry for the symbol would hand back a plain data value, so the
+      // getter or setter would stop running and a later copy would read the
+      // native field instead. Only a cached data descriptor refreshes its
+      // native value; an accessor's own descriptor is carried below, whole.
+      if (!cached_accessor) continue;
+    } else {
+      scr_dyn_release(table);
+      if (scr_exc_pending()) return;
     }
-    scr_dyn_release(table);
-    if (scr_exc_pending()) return;
-    if (entry != NULL) continue;
     // Copy the cached property, not just its value: plain assignment would
     // rebuild a locked (non-writable/non-configurable) or hidden symbol as
     // an ordinary writable, enumerable, configurable one, and a later write

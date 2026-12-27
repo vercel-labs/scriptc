@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/instanceof-any-class-value.ts"
+ ],
+ "diags": []
+}

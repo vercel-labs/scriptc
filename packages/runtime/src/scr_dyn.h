@@ -461,6 +461,12 @@ typedef struct {
    * hasOwnProperty) answer as they do on the instance, where the accessor
    * is a prototype member. */
   bool class_view : 1;
+  /* An ACCESSOR descriptor a program defined through this object (a
+   * defineProperty-style helper putting a configurable getter over a native
+   * symbol field). A refresh of a typed view keeps this entry's descriptor
+   * over the fresh native data entry; the view's own synthesised accessors
+   * (class_view above) do not carry it. */
+  bool program_accessor : 1;
   /* Ordinary object insertion sets all three attributes true. */
   bool writable;
   bool enumerable;

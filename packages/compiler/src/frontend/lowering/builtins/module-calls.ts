@@ -32,6 +32,7 @@ import {
   lowerFsSyncWriteOptionsCall,
   lowerFsReadPathCall,
   lowerFsExistsValueCall,
+  lowerFsDescriptorCall,
 } from "./filesystem-calls.js";
 import { lowerBuiltinOptionalDefault } from "./arguments.js";
 import {
@@ -65,6 +66,7 @@ import {
 } from "../../../ir/ir.js";
 import { typeKey } from "../../type-mapper.js";
 import { lowerProcessLoadEnvFile } from "./environment.js";
+import { lowerProcessExecve } from "./process.js";
 import { withIgnoredArguments } from "./call-arguments.js";
 import {
   lowerFsWatchCall,
@@ -106,6 +108,10 @@ export function lowerBuiltinModuleCall(
   );
   if (fallible) return fallible;
   checkFsUrlPaths(lowerer, expr, bi);
+  {
+    const descriptorCall = lowerFsDescriptorCall(lowerer, expr, bi, loc);
+    if (descriptorCall) return descriptorCall;
+  }
   // accessSync(p, mode?) and truncateSync(p, len?), with their promise
   // spellings: an omitted mode is Node's F_OK (0) and an omitted len is 0.
   // An explicit undefined (or a `number | undefined` value) takes the same
@@ -132,6 +138,7 @@ export function lowerBuiltinModuleCall(
   }
   if (bi.module === "process" && bi.member === "loadEnvFile")
     return lowerProcessLoadEnvFile(lowerer, expr);
+  if (bi.module === "process" && bi.member === "execve") return lowerProcessExecve(lowerer, expr);
   if (bi.module === "buffer" && ["isAscii", "isUtf8", "transcode"].includes(bi.member)) {
     return lowerBufferEncodingCall(lowerer, expr, bi, fn, loc);
   }

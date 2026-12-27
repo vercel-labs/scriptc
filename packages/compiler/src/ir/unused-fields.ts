@@ -190,6 +190,11 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
       const field = cls.fields[i]!;
       // The runtime finds a toJSON by name.
       if (field.name === "toJSON") continue;
+      // The class environment is compiler storage: a method reads it through
+      // its classCaptures list (emit-function.ts emits that GEP itself), so no
+      // IR fieldGet ever names it. Dropping it leaves a local class whose
+      // methods capture an environment the layout no longer has.
+      if (field.name.startsWith("%classEnvironment:")) continue;
       // A symbol-keyed or error-named field is part of a runtime surface.
       if (
         cls.symbolFields?.some((entry) => entry.field === field.name) ||

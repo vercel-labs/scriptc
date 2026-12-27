@@ -221,6 +221,20 @@ extern ScrDyn *(*scr_dns_servers_hook)(bool promises);
 ScrStr *scr_dns_get_default_result_order(void);     /* +1 */
 void scr_dns_set_default_result_order(const ScrDyn *order);
 void scr_dns_thunk0(ScrClosure *cb, ScrStr *errmsg, ScrStr *addr, double family);
+/* Why a bind attempt stopped waiting: the socket started listening, its
+ * failure was dispatched, or it closed. */
+typedef enum {
+  SCR_DGRAM_SETTLED_LISTENING,
+  SCR_DGRAM_SETTLED_ERROR,
+  SCR_DGRAM_SETTLED_CLOSE
+} ScrDgramSettlement;
+
+/* Called when a bind attempt settles, BEFORE any typed or dynamic listener
+ * sees the event that settled it, so a unit holding its own attempt state
+ * learns the outcome independently of listener registration. NULL when no
+ * unit needs it (the checked-dynamic socket unit installs it). */
+extern SCR_TL void (*scr_dgram_settle_hook)(ScrDgramSocket *s, ScrDgramSettlement how);
+
 void scr_dgram_install(void);
 #ifdef SCR_RC_AUDIT
 long scr_dgram_live_count(void);

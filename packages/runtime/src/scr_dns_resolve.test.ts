@@ -20,12 +20,17 @@ const GATED_SOURCES = [
   "scr_net.c",
   "scr_idna.c",
   "scr_regex.c",
+  "scr_inspect.c",
+  "scr_util_style.c",
   "scr_async_dyn.c",
   "scr_events.c",
   "scr_dyn_handle.c",
   "scr_dyn_handle_class.c",
   "scr_stream_defaults.c",
   "scr_assert.c",
+  // The fixture builds a transparent Proxy, so it links the unit a program that
+  // can create one links, and installs its table (scr_dyn_proxy_ops.h).
+  "scr_dyn_proxy_ops.c",
 ];
 const VENDOR_SOURCES = ["libregexp.c", "libunicode.c"];
 const POLLER_BACKENDS = ["scr_loop_kqueue.c", "scr_loop_epoll.c", "scr_loop_wsapoll.c"];

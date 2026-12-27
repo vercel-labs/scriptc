@@ -18,6 +18,7 @@
  * and answers the job (NULL with the exception pending); scr_fs_cp_run
  * copies, leaving any copy error pending. */
 #include "scr_runtime.h"
+#include "scr_readline.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -468,22 +469,29 @@ static bool cp_filter(const ScrFsCp *job, const ScrStr *src, const ScrStr *dest,
   scr_dyn_release(args[1]);
   if (!result) return false;
   bool ok = true;
-  if (result->kind == SCR_DYN_PROMISE) {
-    if (!promise_form) {
+  if (!promise_form) {
+    if (result->kind == SCR_DYN_PROMISE) {
       static const char message[] = "Expected boolean to be returned from the \"filter\" function but got an instance of Promise.";
       scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_RETURN_VALUE");
       ok = false;
-    } else if (!scr_promise_settled_now(result->v.promise)) {
-      static const char message[] = "fs.cp filter promises that are still pending have no native lowering";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-      ok = false;
-    } else if (scr_exc_pending()) {
-      ok = false;
     } else {
-      *copy = scr_promise_payload_truthy(result->v.promise);
+      *copy = scr_dyn_truthy(result);
     }
   } else {
-    *copy = scr_dyn_truthy(result);
+    ScrPromise *settled = result->kind == SCR_DYN_PROMISE ? scr_promise_retain(result->v.promise)
+                                                         : scr_promise_new();
+    if (result->kind != SCR_DYN_PROMISE) scr_dyn_promise_resolve_with(settled, result);
+#ifdef __wasi__
+    if (scr_promise_is_pending(settled)) {
+      static const char message[] = "fs.cp filter promises that are still pending have no native lowering";
+      scr_promise_mark_handled(settled);
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+      ok = false;
+    } else
+#endif
+    if (!scr_promise_await_settled(settled)) ok = false;
+    else *copy = scr_promise_payload_truthy(settled);
+    scr_promise_release(settled);
   }
   scr_dyn_release(result);
   return ok;
@@ -1489,9 +1497,58 @@ void scr_fs_cp_sync(const ScrDyn *src, const ScrDyn *dest, const ScrDyn *options
   scr_fs_cp_free(job);
 }
 
+#ifndef __wasi__
+static void cp_fiber(ScrFiber *fiber, void *payload) {
+  ScrFsCp *job = payload;
+  scr_fs_cp_run(job, true);
+  scr_fs_cp_free(job);
+  if (!scr_exc_pending()) scr_promise_fulfill_void(scr_fiber_promise(fiber));
+}
+#endif
+
 ScrPromise *scr_fsp_cp(const ScrDyn *src, const ScrDyn *dest, const ScrDyn *options) {
   ScrFsCp *job = scr_fs_cp_begin(src, dest, options);
-  if (job) scr_fs_cp_run(job, true);
+  if (!job) return scr_promise_rejected_pending();
+#ifdef __wasi__
+  scr_fs_cp_run(job, true);
   scr_fs_cp_free(job);
   return scr_promise_settled_void();
+#else
+  return scr_async_spawn(cp_fiber, job);
+#endif
+}
+
+typedef struct {
+  ScrFsCp *job;
+  ScrDyn *callback;
+} ScrFsCpCb;
+
+static void cp_cb_deliver(ScrFsCpCb *cbjob) {
+  scr_fs_cb_schedule(cbjob->callback, scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined()), NULL);
+  scr_dyn_release(cbjob->callback);
+  free(cbjob);
+}
+
+#ifndef __wasi__
+static void cp_cb_fiber(ScrFiber *fiber, void *payload) {
+  ScrFsCpCb *cbjob = payload;
+  scr_fs_cp_run(cbjob->job, true);
+  scr_fs_cp_free(cbjob->job);
+  if (!scr_exc_pending()) scr_promise_fulfill_void(scr_fiber_promise(fiber));
+  cp_cb_deliver(cbjob);
+}
+#endif
+
+void scr_fs_cp_cb(ScrFsCp *job, const ScrDyn *callback) {
+  ScrFsCpCb *cbjob = malloc(sizeof *cbjob);
+  if (!cbjob) scr_trap("scriptc: out of memory\n");
+  cbjob->job = job;
+  cbjob->callback = scr_dyn_retain((ScrDyn *)callback);
+#ifdef __wasi__
+  scr_fs_cp_run(job, true);
+  scr_fs_cp_free(job);
+  cp_cb_deliver(cbjob);
+#else
+  scr_promise_release(scr_async_spawn(cp_cb_fiber, cbjob));
+#endif
 }

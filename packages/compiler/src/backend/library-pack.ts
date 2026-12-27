@@ -40,9 +40,11 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // A computed global-object read names the host-absent unit and the
     // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
+    ...(options.ints === true ? { ints: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
     ...(options.tracebacks === true ? { tracebacks: true } : {}),
     ...(options.floatDigits === true ? { floatDigits: true } : {}),
+    ...(options.processFeatures === true ? { processFeatures: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one walks the prototype through
@@ -63,8 +65,23 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
     // scr_js_wrapper.c from the archive and the embedder's link fails on it.
     ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
+    // A program that can create a proxy installs the descriptor and set table
+    // from its initializer, so the archive carries scr_dyn_proxy_ops.c.
+    ...(options.proxy === true ? { proxy: true } : {}),
     dc: false,
-    dynAsync: false,
+    // Checked-dynamic promise work (`.then` over a dynamic value, dynamic
+    // Promise.all) needs its own unit; a host-loop library admits it, but
+    // only a program that actually reaches it links the unit.
+    dynAsync: options.dynAsync === true,
+    // A promise inspection's scr_inspect.c build reads a rejected promise's
+    // reason through scr_async_dyn.c, so the archive carries the unit even
+    // when the program has no other checked-dynamic promise work; leaving
+    // the gate off drops it and the embedder's link fails on
+    // scr_promise_reason_dyn.
+    ...(options.inspPromise === true ? { inspPromise: true } : {}),
+    // Off-thread fs/promises: the raw-syscall job layer and the
+    // SCR_FSP_ASYNC builds of scr_async.c/scr_bytes_io.c.
+    ...(options.fspAsync === true ? { fspAsync: true } : {}),
     events: false,
     emitter: options.emitter ?? false,
     symbol: options.symbol ?? false,
@@ -74,7 +91,11 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     utilPromisify: false,
     dynBuiltinClass: false,
     dynBuiltinStream: false,
-    parseArgs: false,
+    // util.isDeepStrictEqual and the other util entries the program calls
+    // live in scr_util.c and, with the symbol unit, scr_util_compare.c;
+    // leaving the gate off drops both from the archive and the embedder's
+    // link fails on scr_util_is_deep_strict_equal.
+    parseArgs: options.parseArgs ?? false,
     stream: false,
     net: false,
     http: false,
@@ -113,11 +134,21 @@ export async function compilePackedLibrary(
 ): Promise<void> {
   const optimization = options.optimization ?? "release";
   const features = libraryArchiveFeatures(options);
+  // The host-loop flavors carry the scheduler units and the pump; the
+  // thread-instanced variant composes them with SCR_THREAD_INSTANCES.
+  const mode =
+    options.hostLoop === true
+      ? options.threadInstances
+        ? "library-thread-host-loop"
+        : "library-host-loop"
+      : options.threadInstances
+        ? "library-thread"
+        : "library";
   const selection = await loadRuntimePack({
     target,
     features,
     optimization,
-    mode: options.threadInstances ? "library-thread" : "library",
+    mode,
   });
   if (target.platform === "wasi") {
     if (wasmExports === undefined)

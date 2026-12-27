@@ -1,12 +1,12 @@
 // Generated from packages/compiler/src/ir/ir.ts by scripts/generate-ir-codec.mjs.
 // Run `pnpm generate:ir-codec` after changing the IR's types.
-import type { IrBindingSource, IrClassDef, IrContracts, IrExpr, IrFfiCallbackParam, IrFfiContextParam, IrFfiImport, IrFfiParam, IrFfiReleaseParam, IrFunction, IrGlobal, IrLibCallback, IrLibExport, IrLibIdentity, IrLibSection, IrLibTrapOverlay, IrLocal, IrModule, IrNodeIslandModules, IrParam, IrRecordField, IrRecordLink, IrRecordShape, IrStmt, IrType, IrUnionDef, IrUnionDiscriminant, IrWasmModule, IrWasmUntranslated, SrcLoc } from "./ir.js";
+import type { IrBindingSource, IrClassDef, IrContracts, IrExpr, IrFfiCallbackParam, IrFfiContextParam, IrFfiImport, IrFfiParam, IrFfiReleaseParam, IrFunction, IrGlobal, IrLibCallback, IrLibExport, IrLibHostLoop, IrLibIdentity, IrLibSection, IrLibTrapOverlay, IrLocal, IrModule, IrNodeIslandModules, IrParam, IrRecordField, IrRecordLink, IrRecordShape, IrStmt, IrType, IrUnionDef, IrUnionDiscriminant, IrWasmModule, IrWasmUntranslated, SrcLoc } from "./ir.js";
 import type { IrReader, IrWriter } from "./codec.js";
 import type { IrSchemaTable } from "./schema.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "4e974b7548232275";
+export const IR_CODEC_LAYOUT = "766cab749dd17fdb";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -28,7 +28,7 @@ export function decodeIrFunction(r: IrReader): IrFunction {
 const KEYS0: readonly string[] = ["irVersion","sourceFile","functions","classes","globals","records","unions","entry","workers","workerThreads","declBoundary","inferredFactFiles","declOrigins","lifetimeRegions","foreignElementKeys","recordLinks","recordSourcesFolded","threadSlotKeys","weakKeys","bytesHeadersMutable","freezableArrays","sloppyDynWrites","sloppyArrayWrites","untypedIntegrity","commonJsEntry","nodeIsland","ffiImports","lib","contracts","int32ArrayCandidates","wasmModules","wasmUntranslated","wasmCustomSections","prototypeOverrideArrayKinds"];
 const KEYS1: readonly string[] = ["name","sourceName","displayName","sourceText","ownsPrototype","params","returnType","locals","captures","classCaptures","body","loc","jsEntry","boxesSource","tier","speculativeDispatch","fastRead","plainLoops","async","generator","asyncCacheGlobal","asyncCycleCacheGlobal"];
 const KEYS2: readonly string[] = ["libnode","nodeVersion","modules"];
-const KEYS3: readonly string[] = ["profileName","prefix","initSymbol","sinkRegisterSymbol","collectSymbol","resultResetSymbol","threadInstances","callbackRegisterSymbol","callbacks","exports","trapOverlays","identity"];
+const KEYS3: readonly string[] = ["profileName","prefix","initSymbol","sinkRegisterSymbol","collectSymbol","resultResetSymbol","threadInstances","callbackRegisterSymbol","callbacks","hostLoop","hostOperations","exports","trapOverlays","identity"];
 const KEYS4: readonly string[] = ["int32Fields","int32Params","int32Returns","int32Locals","int32Elements","noThrow","acyclic","immortalGlobals","programLifetime","inlineArrays","singleOwner"];
 const KEYS5: readonly string[] = ["kind","elem","optionalElements"];
 const KEYS6: readonly string[] = ["kind"];
@@ -57,207 +57,210 @@ const KEYS28: readonly string[] = ["kind"];
 const KEYS29: readonly string[] = ["kind"];
 const KEYS30: readonly string[] = ["kind"];
 const KEYS31: readonly string[] = ["kind"];
-const KEYS32: readonly string[] = ["kind","key","value"];
-const KEYS33: readonly string[] = ["kind"];
-const KEYS34: readonly string[] = ["kind","moduleId"];
-const KEYS35: readonly string[] = ["kind"];
+const KEYS32: readonly string[] = ["kind"];
+const KEYS33: readonly string[] = ["kind","key","value"];
+const KEYS34: readonly string[] = ["kind"];
+const KEYS35: readonly string[] = ["kind","moduleId"];
 const KEYS36: readonly string[] = ["kind"];
 const KEYS37: readonly string[] = ["kind"];
-const KEYS38: readonly string[] = ["kind","className"];
-const KEYS39: readonly string[] = ["kind"];
-const KEYS40: readonly string[] = ["kind","inner"];
-const KEYS41: readonly string[] = ["kind","shapeId"];
-const KEYS42: readonly string[] = ["kind"];
+const KEYS38: readonly string[] = ["kind"];
+const KEYS39: readonly string[] = ["kind","className"];
+const KEYS40: readonly string[] = ["kind"];
+const KEYS41: readonly string[] = ["kind","inner"];
+const KEYS42: readonly string[] = ["kind","shapeId"];
 const KEYS43: readonly string[] = ["kind"];
 const KEYS44: readonly string[] = ["kind"];
-const KEYS45: readonly string[] = ["kind","elem"];
-const KEYS46: readonly string[] = ["kind"];
+const KEYS45: readonly string[] = ["kind"];
+const KEYS46: readonly string[] = ["kind","elem"];
 const KEYS47: readonly string[] = ["kind"];
 const KEYS48: readonly string[] = ["kind"];
 const KEYS49: readonly string[] = ["kind"];
 const KEYS50: readonly string[] = ["kind"];
 const KEYS51: readonly string[] = ["kind"];
 const KEYS52: readonly string[] = ["kind"];
-const KEYS53: readonly string[] = ["kind","unionId"];
+const KEYS53: readonly string[] = ["kind"];
 const KEYS54: readonly string[] = ["kind"];
-const KEYS55: readonly string[] = ["kind"];
+const KEYS55: readonly string[] = ["kind","unionId"];
 const KEYS56: readonly string[] = ["kind"];
-const KEYS57: readonly string[] = ["file","start","end"];
-const KEYS58: readonly string[] = ["yieldT","nextT","resultType","closesSource","tag","inheritsTag","bindAtCall"];
-const KEYS59: readonly string[] = ["name","localCaptures","localBaseCapture","baseValueGlobal","jsName","jsLength","ownStaticFields","prototypeDataHelper","instancePrototypeHelper","stringTagHelper","viewAccessors","tracksOwnFields","errorNameAfter","errorBagOrder","symbolFields","runtime","arrayElem","arrayFields","arraySpecies","base","fields","methods","prototypeNames","abstract","abstractMethods","genericOf","loc"];
-const KEYS60: readonly string[] = ["id","name","type","mutable","tdz","initFlag","source"];
-const KEYS61: readonly string[] = ["id","fields","tuple","indexValue","freezable","declaredOrder","accessorOrder","orderVariants"];
-const KEYS62: readonly string[] = ["id","arms","discriminant"];
-const KEYS63: readonly string[] = ["file","pkg"];
-const KEYS64: readonly string[] = ["pair","from","to","compose"];
-const KEYS65: readonly string[] = ["root","files","links","location"];
-const KEYS66: readonly string[] = ["name","symbol","library","callbackOperation","callbackTarget","params","returns"];
-const KEYS67: readonly string[] = ["buildIdSymbol","abiVersionSymbol","buildId","abiVersion"];
-const KEYS68: readonly string[] = ["sha256","bytes"];
-const KEYS69: readonly string[] = ["sha256","size","reason"];
-const KEYS70: readonly string[] = ["localId","name","type","owned","constLength"];
-const KEYS71: readonly string[] = ["id","name","type","mutable","source","boxed","tdz"];
-const KEYS72: readonly string[] = ["localId","name","type","owned","constLength","slot"];
-const KEYS73: readonly string[] = ["kind","arr","index","loc"];
-const KEYS74: readonly string[] = ["kind","arr","index","value","loc"];
-const KEYS75: readonly string[] = ["kind","arr","length","loc","pop","reserve"];
+const KEYS57: readonly string[] = ["kind"];
+const KEYS58: readonly string[] = ["kind"];
+const KEYS59: readonly string[] = ["file","start","end"];
+const KEYS60: readonly string[] = ["yieldT","nextT","resultType","closesSource","tag","inheritsTag","bindAtCall"];
+const KEYS61: readonly string[] = ["name","localCaptures","localBaseCapture","baseValueGlobal","jsName","jsLength","ownStaticFields","prototypeDataHelper","instancePrototypeHelper","stringTagHelper","viewAccessors","tracksOwnFields","errorNameAfter","errorBagOrder","symbolFields","runtime","arrayElem","arrayFields","arraySpecies","base","fields","methods","prototypeNames","abstract","abstractMethods","genericOf","loc"];
+const KEYS62: readonly string[] = ["id","name","type","mutable","tdz","initFlag","source"];
+const KEYS63: readonly string[] = ["id","fields","tuple","indexValue","freezable","declaredOrder","accessorOrder","orderVariants"];
+const KEYS64: readonly string[] = ["id","arms","discriminant"];
+const KEYS65: readonly string[] = ["file","pkg"];
+const KEYS66: readonly string[] = ["pair","from","to","compose"];
+const KEYS67: readonly string[] = ["root","files","links","location"];
+const KEYS68: readonly string[] = ["name","symbol","library","callbackOperation","callbackTarget","params","returns"];
+const KEYS69: readonly string[] = ["initSymbol","stepSymbol","nextDeadlineSymbol","pollFdsSymbol","waitHandlesSymbol","shutdownSymbol","opResolveSymbol","opRejectSymbol","opCancelSymbol"];
+const KEYS70: readonly string[] = ["buildIdSymbol","abiVersionSymbol","buildId","abiVersion"];
+const KEYS71: readonly string[] = ["sha256","bytes"];
+const KEYS72: readonly string[] = ["sha256","size","reason"];
+const KEYS73: readonly string[] = ["localId","name","type","owned","constLength"];
+const KEYS74: readonly string[] = ["id","name","type","mutable","source","boxed","tdz"];
+const KEYS75: readonly string[] = ["localId","name","type","owned","constLength","slot"];
 const KEYS76: readonly string[] = ["kind","arr","index","loc"];
-const KEYS77: readonly string[] = ["kind","localId","value","initializes","loc"];
-const KEYS78: readonly string[] = ["kind","labels","body","loc"];
-const KEYS79: readonly string[] = ["kind","label","loc"];
-const KEYS80: readonly string[] = ["kind","arr","index","value","loc"];
-const KEYS81: readonly string[] = ["kind","label","loc"];
-const KEYS82: readonly string[] = ["kind","body","cond","labels","loc"];
-const KEYS83: readonly string[] = ["kind","expr","loc"];
-const KEYS84: readonly string[] = ["kind","obj","className","field","value","sloppy","define","attributesChecked","loc"];
-const KEYS85: readonly string[] = ["kind","init","cond","update","body","labels","loc"];
-const KEYS86: readonly string[] = ["kind","localId","iterable","body","labels","loc"];
-const KEYS87: readonly string[] = ["kind","loc"];
-const KEYS88: readonly string[] = ["kind","cond","then","else_","loc"];
-const KEYS89: readonly string[] = ["kind","obj","shapeId","key","loc"];
-const KEYS90: readonly string[] = ["kind","obj","shapeId","key","value","overflowOnly","loc"];
-const KEYS91: readonly string[] = ["kind","obj","shapeId","field","value","loc"];
-const KEYS92: readonly string[] = ["kind","localId","loc"];
-const KEYS93: readonly string[] = ["kind","value","awaited","loc"];
-const KEYS94: readonly string[] = ["kind","code","message","guarded","errorClass","loc"];
-const KEYS95: readonly string[] = ["kind","disc","cases","labels","loc"];
-const KEYS96: readonly string[] = ["kind","value","loc"];
-const KEYS97: readonly string[] = ["kind","tryBody","catchBody","catchLocalId","dropFinallyErrors","finallyBody","suppressFinallyErrors","loc"];
-const KEYS98: readonly string[] = ["kind","localId","init","loc"];
-const KEYS99: readonly string[] = ["kind","cond","body","labels","loc"];
-const KEYS100: readonly string[] = ["kind","shapeId"];
-const KEYS101: readonly string[] = ["loc","scope"];
-const KEYS102: readonly string[] = ["field","cases"];
-const KEYS103: readonly string[] = ["name","slot","params","returns","unregisteredTrap"];
-const KEYS104: readonly string[] = ["symbol","fnName","params","returns","inboundBytesTrap","inboundIntTrap","inboundCstringTrap"];
-const KEYS105: readonly string[] = ["code","teaching","remediation"];
-const KEYS106: readonly string[] = ["kind","method","receiver","args","type","loc"];
-const KEYS107: readonly string[] = ["kind","arr","index","type","loc"];
-const KEYS108: readonly string[] = ["kind","arr","index","type","loc"];
-const KEYS109: readonly string[] = ["kind","elems","spreads","capacity","type","loc"];
-const KEYS110: readonly string[] = ["kind","length","type","loc"];
-const KEYS111: readonly string[] = ["kind","unionId","tag","value","fallback","type","loc"];
-const KEYS112: readonly string[] = ["kind","arr","index","type","loc"];
-const KEYS113: readonly string[] = ["kind","localId","value","type","loc"];
-const KEYS114: readonly string[] = ["kind","value","type","adopt","unobserved","loc"];
-const KEYS115: readonly string[] = ["kind","value","promiseTag","type","loc"];
-const KEYS116: readonly string[] = ["kind","op","left","right","type","loc"];
-const KEYS117: readonly string[] = ["kind","value","type","loc"];
-const KEYS118: readonly string[] = ["kind","method","receiver","args","type","loc","invalidNaN"];
-const KEYS119: readonly string[] = ["kind","source","from","type","loc"];
-const KEYS120: readonly string[] = ["kind","callee","args","type","loc"];
-const KEYS121: readonly string[] = ["kind","callee","receiver","args","untyped","type","loc"];
-const KEYS122: readonly string[] = ["kind","value","className","type","loc"];
-const KEYS123: readonly string[] = ["kind","value","type","loc"];
-const KEYS124: readonly string[] = ["kind","value","test","className","negated","type","loc"];
-const KEYS125: readonly string[] = ["kind","value","type","loc"];
-const KEYS126: readonly string[] = ["kind","id","type","loc"];
-const KEYS127: readonly string[] = ["kind","className","type","loc","captures"];
-const KEYS128: readonly string[] = ["kind","fnName","captures","adapts","length","type","loc"];
-const KEYS129: readonly string[] = ["kind","numbers","strings","index","type","loc"];
-const KEYS130: readonly string[] = ["kind","value","type","loc"];
-const KEYS131: readonly string[] = ["kind","elems","type","loc"];
-const KEYS132: readonly string[] = ["kind","callee","receiver","calleeName","calleeNameValue","args","spreads","type","loc"];
-const KEYS133: readonly string[] = ["kind","value","preserveRefs","adopt","shared","keyIdentity","exact","partialView","inferredSite","origin","pathIndex","pathKey","kindProven","type","loc"];
-const KEYS134: readonly string[] = ["kind","value","spelling","firstProp","type","loc"];
-const KEYS135: readonly string[] = ["kind","value","type","loc","liveRef","fnName","fnNameMainThreadOnly","fnLength"];
-const KEYS136: readonly string[] = ["kind","key","negated","value","type","loc"];
-const KEYS137: readonly string[] = ["kind","recv","method","calleeName","calleeNameValue","args","type","loc"];
-const KEYS138: readonly string[] = ["kind","value","count","notIterableMessage","type","loc"];
-const KEYS139: readonly string[] = ["kind","key","optional","value","type","loc"];
-const KEYS140: readonly string[] = ["kind","fields","type","loc"];
-const KEYS141: readonly string[] = ["kind","left","right","negated","type","loc"];
-const KEYS142: readonly string[] = ["kind","test","bytesElem","negated","value","type","loc"];
-const KEYS143: readonly string[] = ["kind","import","args","type","loc"];
-const KEYS144: readonly string[] = ["kind","unionId","type","loc"];
-const KEYS145: readonly string[] = ["kind","obj","className","field","type","loc"];
-const KEYS146: readonly string[] = ["kind","op","prefix","obj","className","field","fieldDyn","type","loc"];
-const KEYS147: readonly string[] = ["kind","mode","gen","arg","rawResult","type","loc"];
-const KEYS148: readonly string[] = ["kind","op","prefix","localId","type","loc"];
-const KEYS149: readonly string[] = ["kind","value","className","type","loc"];
-const KEYS150: readonly string[] = ["kind","value","classValue","type","loc"];
-const KEYS151: readonly string[] = ["kind","name","args","type","loc"];
-const KEYS152: readonly string[] = ["kind","value","indent","circular","type","loc"];
-const KEYS153: readonly string[] = ["kind","fn","args","type","loc","prototypeIdentityOnly","realTimer","assertOptions","bindsThis","namedKey"];
-const KEYS154: readonly string[] = ["kind","op","left","right","type","loc"];
-const KEYS155: readonly string[] = ["kind","method","receiver","args","type","loc"];
-const KEYS156: readonly string[] = ["kind","seed","type","loc"];
-const KEYS157: readonly string[] = ["kind","moduleId","type","loc","esmNamespace"];
-const KEYS158: readonly string[] = ["kind","className","args","type","loc"];
-const KEYS159: readonly string[] = ["kind","executor","resolves","type","loc"];
-const KEYS160: readonly string[] = ["kind","callee","args","type","loc"];
-const KEYS161: readonly string[] = ["kind","left","right","type","loc"];
-const KEYS162: readonly string[] = ["kind","value","spelling","type","loc"];
-const KEYS163: readonly string[] = ["kind","id","receiver","body","type","loc"];
-const KEYS164: readonly string[] = ["kind","left","right","retag","type","loc"];
-const KEYS165: readonly string[] = ["kind","value","type","loc"];
-const KEYS166: readonly string[] = ["kind","type","loc"];
-const KEYS167: readonly string[] = ["kind","source","overrides","type","loc"];
-const KEYS168: readonly string[] = ["kind","obj","shapeId","field","type","loc"];
-const KEYS169: readonly string[] = ["kind","obj","shapeId","field","type","loc"];
-const KEYS170: readonly string[] = ["kind","obj","shapeId","key","overflowOnly","missNaN","type","loc"];
-const KEYS171: readonly string[] = ["kind","fields","nullProto","type","loc"];
-const KEYS172: readonly string[] = ["kind","obj","shapeId","type","loc"];
-const KEYS173: readonly string[] = ["kind","obj","shapeId","key","type","loc"];
-const KEYS174: readonly string[] = ["kind","obj","shapeId","type","loc"];
-const KEYS175: readonly string[] = ["kind","method","receiver","args","type","loc"];
-const KEYS176: readonly string[] = ["kind","pattern","flags","type","loc"];
-const KEYS177: readonly string[] = ["kind","type","loc"];
-const KEYS178: readonly string[] = ["kind","stmts","result","generatorDelegate","diverges","type","loc"];
-const KEYS179: readonly string[] = ["kind","method","receiver","args","type","loc"];
-const KEYS180: readonly string[] = ["kind","seed","type","loc"];
-const KEYS181: readonly string[] = ["kind","op","left","right","type","loc"];
-const KEYS182: readonly string[] = ["kind","left","right","type","loc"];
-const KEYS183: readonly string[] = ["kind","negated","left","right","type","loc"];
-const KEYS184: readonly string[] = ["kind","method","receiver","args","type","loc"];
-const KEYS185: readonly string[] = ["kind","value","type","loc"];
-const KEYS186: readonly string[] = ["kind","key","cooked","type","loc"];
-const KEYS187: readonly string[] = ["kind","cond","then","else_","type","loc"];
-const KEYS188: readonly string[] = ["kind","operand","type","loc"];
-const KEYS189: readonly string[] = ["kind","operand","type","loc"];
-const KEYS190: readonly string[] = ["kind","op","operand","type","loc"];
-const KEYS191: readonly string[] = ["kind","unionId","field","value","type","loc"];
-const KEYS192: readonly string[] = ["kind","unionId","negated","sameValue","left","right","type","loc"];
-const KEYS193: readonly string[] = ["kind","unionId","tag","union","func","negated","type","loc"];
-const KEYS194: readonly string[] = ["kind","unionId","tag","negated","value","type","loc"];
-const KEYS195: readonly string[] = ["kind","unionId","key","value","type","loc"];
-const KEYS196: readonly string[] = ["kind","unionId","tag","value","type","loc"];
-const KEYS197: readonly string[] = ["kind","fromId","unionId","tags","value","type","loc"];
-const KEYS198: readonly string[] = ["kind","unionId","tag","value","type","loc"];
-const KEYS199: readonly string[] = ["kind","unit","type","loc"];
-const KEYS200: readonly string[] = ["kind","value","type","loc"];
-const KEYS201: readonly string[] = ["kind","localId","type","loc"];
-const KEYS202: readonly string[] = ["kind","value","adapter","type","loc"];
-const KEYS203: readonly string[] = ["kind","value","adapter","type","loc"];
-const KEYS204: readonly string[] = ["kind","className","method","args","type","loc","targets"];
-const KEYS205: readonly string[] = ["kind","value","awaited","delegated","captureCompletion","type","loc"];
-const KEYS206: readonly string[] = ["member","helper"];
-const KEYS207: readonly string[] = ["name","type"];
-const KEYS208: readonly string[] = ["name","type","optional"];
-const KEYS209: readonly string[] = ["path","size","sha256","placeholder","generated"];
-const KEYS210: readonly string[] = ["path","target"];
-const KEYS211: readonly string[] = ["record"];
-const KEYS212: readonly string[] = ["diff","skipPrototype"];
-const KEYS213: readonly string[] = ["returnType"];
-const KEYS214: readonly string[] = ["test","body"];
-const KEYS215: readonly string[] = ["field","globalId"];
-const KEYS216: readonly string[] = ["field","wellKnown"];
-const KEYS217: readonly string[] = ["field","registry"];
-const KEYS218: readonly string[] = ["tag","values"];
-const KEYS219: readonly string[] = ["context"];
-const KEYS220: readonly string[] = ["callback"];
-const KEYS221: readonly string[] = ["callback"];
-const KEYS222: readonly string[] = ["arg","what"];
-const KEYS223: readonly string[] = ["key","value"];
-const KEYS224: readonly string[] = ["key","value"];
-const KEYS225: readonly string[] = ["name","value"];
-const KEYS226: readonly string[] = ["name","value","overflow"];
-const KEYS227: readonly string[] = ["id","params","returns","lifetime","invoke"];
-const KEYS228: readonly string[] = ["release","params","returns"];
+const KEYS77: readonly string[] = ["kind","arr","index","value","loc"];
+const KEYS78: readonly string[] = ["kind","arr","length","loc","pop","reserve"];
+const KEYS79: readonly string[] = ["kind","arr","index","loc"];
+const KEYS80: readonly string[] = ["kind","localId","value","initializes","loc"];
+const KEYS81: readonly string[] = ["kind","labels","body","loc"];
+const KEYS82: readonly string[] = ["kind","label","loc"];
+const KEYS83: readonly string[] = ["kind","arr","index","value","loc"];
+const KEYS84: readonly string[] = ["kind","label","loc"];
+const KEYS85: readonly string[] = ["kind","body","cond","labels","loc"];
+const KEYS86: readonly string[] = ["kind","expr","loc"];
+const KEYS87: readonly string[] = ["kind","obj","className","field","value","sloppy","define","attributesChecked","loc"];
+const KEYS88: readonly string[] = ["kind","init","cond","update","body","labels","loc"];
+const KEYS89: readonly string[] = ["kind","localId","iterable","body","labels","loc"];
+const KEYS90: readonly string[] = ["kind","loc"];
+const KEYS91: readonly string[] = ["kind","cond","then","else_","loc"];
+const KEYS92: readonly string[] = ["kind","obj","shapeId","key","loc"];
+const KEYS93: readonly string[] = ["kind","obj","shapeId","key","value","overflowOnly","loc"];
+const KEYS94: readonly string[] = ["kind","obj","shapeId","field","value","loc"];
+const KEYS95: readonly string[] = ["kind","localId","loc"];
+const KEYS96: readonly string[] = ["kind","value","awaited","loc"];
+const KEYS97: readonly string[] = ["kind","code","message","guarded","errorClass","loc"];
+const KEYS98: readonly string[] = ["kind","disc","cases","labels","loc"];
+const KEYS99: readonly string[] = ["kind","value","loc"];
+const KEYS100: readonly string[] = ["kind","tryBody","catchBody","catchLocalId","dropFinallyErrors","finallyBody","suppressFinallyErrors","loc"];
+const KEYS101: readonly string[] = ["kind","localId","init","loc"];
+const KEYS102: readonly string[] = ["kind","cond","body","labels","loc"];
+const KEYS103: readonly string[] = ["kind","shapeId"];
+const KEYS104: readonly string[] = ["loc","scope"];
+const KEYS105: readonly string[] = ["field","cases"];
+const KEYS106: readonly string[] = ["name","slot","params","returns","unregisteredTrap"];
+const KEYS107: readonly string[] = ["symbol","fnName","params","returns","async","inboundBytesTrap","inboundIntTrap","inboundCstringTrap"];
+const KEYS108: readonly string[] = ["code","teaching","remediation"];
+const KEYS109: readonly string[] = ["kind","method","receiver","args","type","loc"];
+const KEYS110: readonly string[] = ["kind","arr","index","type","loc"];
+const KEYS111: readonly string[] = ["kind","arr","index","type","loc"];
+const KEYS112: readonly string[] = ["kind","elems","spreads","capacity","type","loc"];
+const KEYS113: readonly string[] = ["kind","length","type","loc"];
+const KEYS114: readonly string[] = ["kind","unionId","tag","value","fallback","type","loc"];
+const KEYS115: readonly string[] = ["kind","arr","index","type","loc"];
+const KEYS116: readonly string[] = ["kind","localId","value","type","loc"];
+const KEYS117: readonly string[] = ["kind","value","type","adopt","unobserved","loc"];
+const KEYS118: readonly string[] = ["kind","value","promiseTag","type","loc"];
+const KEYS119: readonly string[] = ["kind","op","left","right","type","loc"];
+const KEYS120: readonly string[] = ["kind","value","type","loc"];
+const KEYS121: readonly string[] = ["kind","method","receiver","args","type","loc","invalidNaN"];
+const KEYS122: readonly string[] = ["kind","source","from","type","loc"];
+const KEYS123: readonly string[] = ["kind","callee","args","type","loc"];
+const KEYS124: readonly string[] = ["kind","callee","receiver","args","untyped","type","loc"];
+const KEYS125: readonly string[] = ["kind","value","className","type","loc"];
+const KEYS126: readonly string[] = ["kind","value","type","loc"];
+const KEYS127: readonly string[] = ["kind","value","test","className","negated","type","loc"];
+const KEYS128: readonly string[] = ["kind","value","type","loc"];
+const KEYS129: readonly string[] = ["kind","id","type","loc"];
+const KEYS130: readonly string[] = ["kind","className","type","loc","captures"];
+const KEYS131: readonly string[] = ["kind","fnName","captures","adapts","length","type","loc"];
+const KEYS132: readonly string[] = ["kind","numbers","strings","index","type","loc"];
+const KEYS133: readonly string[] = ["kind","value","type","loc"];
+const KEYS134: readonly string[] = ["kind","elems","type","loc"];
+const KEYS135: readonly string[] = ["kind","callee","receiver","calleeName","calleeNameValue","args","spreads","type","loc"];
+const KEYS136: readonly string[] = ["kind","value","preserveRefs","adopt","shared","keyIdentity","exact","partialView","inferredSite","origin","pathIndex","pathKey","kindProven","type","loc"];
+const KEYS137: readonly string[] = ["kind","value","spelling","firstProp","type","loc"];
+const KEYS138: readonly string[] = ["kind","value","type","loc","liveRef","fnName","fnNameMainThreadOnly","fnLength"];
+const KEYS139: readonly string[] = ["kind","key","negated","value","type","loc"];
+const KEYS140: readonly string[] = ["kind","recv","method","calleeName","calleeNameValue","args","type","loc"];
+const KEYS141: readonly string[] = ["kind","value","count","notIterableMessage","type","loc"];
+const KEYS142: readonly string[] = ["kind","key","optional","value","type","loc"];
+const KEYS143: readonly string[] = ["kind","fields","type","loc"];
+const KEYS144: readonly string[] = ["kind","left","right","negated","type","loc"];
+const KEYS145: readonly string[] = ["kind","test","bytesElem","negated","value","type","loc"];
+const KEYS146: readonly string[] = ["kind","import","args","type","loc"];
+const KEYS147: readonly string[] = ["kind","unionId","type","loc"];
+const KEYS148: readonly string[] = ["kind","obj","className","field","type","loc"];
+const KEYS149: readonly string[] = ["kind","op","prefix","obj","className","field","fieldDyn","type","loc"];
+const KEYS150: readonly string[] = ["kind","mode","gen","arg","rawResult","type","loc"];
+const KEYS151: readonly string[] = ["kind","op","prefix","localId","type","loc"];
+const KEYS152: readonly string[] = ["kind","value","className","type","loc"];
+const KEYS153: readonly string[] = ["kind","value","classValue","type","loc"];
+const KEYS154: readonly string[] = ["kind","name","args","type","loc"];
+const KEYS155: readonly string[] = ["kind","value","indent","circular","type","loc"];
+const KEYS156: readonly string[] = ["kind","fn","args","type","loc","prototypeIdentityOnly","realTimer","assertOptions","bindsThis","namedKey"];
+const KEYS157: readonly string[] = ["kind","op","left","right","type","loc"];
+const KEYS158: readonly string[] = ["kind","method","receiver","args","type","loc"];
+const KEYS159: readonly string[] = ["kind","seed","type","loc"];
+const KEYS160: readonly string[] = ["kind","moduleId","type","loc","esmNamespace"];
+const KEYS161: readonly string[] = ["kind","className","args","type","loc"];
+const KEYS162: readonly string[] = ["kind","executor","resolves","type","loc"];
+const KEYS163: readonly string[] = ["kind","callee","args","type","loc"];
+const KEYS164: readonly string[] = ["kind","left","right","type","loc"];
+const KEYS165: readonly string[] = ["kind","value","spelling","type","loc"];
+const KEYS166: readonly string[] = ["kind","id","receiver","body","type","loc"];
+const KEYS167: readonly string[] = ["kind","left","right","retag","type","loc"];
+const KEYS168: readonly string[] = ["kind","value","type","loc"];
+const KEYS169: readonly string[] = ["kind","type","loc"];
+const KEYS170: readonly string[] = ["kind","source","overrides","type","loc"];
+const KEYS171: readonly string[] = ["kind","obj","shapeId","field","type","loc"];
+const KEYS172: readonly string[] = ["kind","obj","shapeId","field","type","loc"];
+const KEYS173: readonly string[] = ["kind","obj","shapeId","key","overflowOnly","missNaN","type","loc"];
+const KEYS174: readonly string[] = ["kind","fields","nullProto","type","loc"];
+const KEYS175: readonly string[] = ["kind","obj","shapeId","type","loc"];
+const KEYS176: readonly string[] = ["kind","obj","shapeId","key","type","loc"];
+const KEYS177: readonly string[] = ["kind","obj","shapeId","type","loc"];
+const KEYS178: readonly string[] = ["kind","method","receiver","args","type","loc"];
+const KEYS179: readonly string[] = ["kind","pattern","flags","type","loc"];
+const KEYS180: readonly string[] = ["kind","type","loc"];
+const KEYS181: readonly string[] = ["kind","stmts","result","generatorDelegate","diverges","type","loc"];
+const KEYS182: readonly string[] = ["kind","method","receiver","args","type","loc"];
+const KEYS183: readonly string[] = ["kind","seed","type","loc"];
+const KEYS184: readonly string[] = ["kind","op","left","right","type","loc"];
+const KEYS185: readonly string[] = ["kind","left","right","type","loc"];
+const KEYS186: readonly string[] = ["kind","negated","left","right","type","loc"];
+const KEYS187: readonly string[] = ["kind","method","receiver","args","type","loc"];
+const KEYS188: readonly string[] = ["kind","value","type","loc"];
+const KEYS189: readonly string[] = ["kind","key","cooked","type","loc"];
+const KEYS190: readonly string[] = ["kind","cond","then","else_","type","loc"];
+const KEYS191: readonly string[] = ["kind","operand","type","loc"];
+const KEYS192: readonly string[] = ["kind","operand","type","loc"];
+const KEYS193: readonly string[] = ["kind","op","operand","type","loc"];
+const KEYS194: readonly string[] = ["kind","unionId","field","value","type","loc"];
+const KEYS195: readonly string[] = ["kind","unionId","negated","sameValue","left","right","type","loc"];
+const KEYS196: readonly string[] = ["kind","unionId","tag","union","func","negated","type","loc"];
+const KEYS197: readonly string[] = ["kind","unionId","tag","negated","value","type","loc"];
+const KEYS198: readonly string[] = ["kind","unionId","key","value","type","loc"];
+const KEYS199: readonly string[] = ["kind","unionId","tag","value","type","loc"];
+const KEYS200: readonly string[] = ["kind","fromId","unionId","tags","value","type","loc"];
+const KEYS201: readonly string[] = ["kind","unionId","tag","value","type","loc"];
+const KEYS202: readonly string[] = ["kind","unit","type","loc"];
+const KEYS203: readonly string[] = ["kind","value","type","loc"];
+const KEYS204: readonly string[] = ["kind","localId","type","loc"];
+const KEYS205: readonly string[] = ["kind","value","adapter","type","loc"];
+const KEYS206: readonly string[] = ["kind","value","adapter","type","loc"];
+const KEYS207: readonly string[] = ["kind","className","method","args","type","loc","targets"];
+const KEYS208: readonly string[] = ["kind","value","awaited","delegated","captureCompletion","type","loc"];
+const KEYS209: readonly string[] = ["member","helper"];
+const KEYS210: readonly string[] = ["name","type"];
+const KEYS211: readonly string[] = ["name","type","optional"];
+const KEYS212: readonly string[] = ["path","size","sha256","placeholder","generated"];
+const KEYS213: readonly string[] = ["path","target"];
+const KEYS214: readonly string[] = ["record"];
+const KEYS215: readonly string[] = ["diff","skipPrototype"];
+const KEYS216: readonly string[] = ["returnType"];
+const KEYS217: readonly string[] = ["test","body"];
+const KEYS218: readonly string[] = ["field","globalId"];
+const KEYS219: readonly string[] = ["field","wellKnown"];
+const KEYS220: readonly string[] = ["field","registry"];
+const KEYS221: readonly string[] = ["tag","values"];
+const KEYS222: readonly string[] = ["context"];
+const KEYS223: readonly string[] = ["callback"];
+const KEYS224: readonly string[] = ["callback"];
+const KEYS225: readonly string[] = ["arg","what"];
+const KEYS226: readonly string[] = ["key","value"];
+const KEYS227: readonly string[] = ["key","value"];
+const KEYS228: readonly string[] = ["name","value"];
+const KEYS229: readonly string[] = ["name","value","overflow"];
+const KEYS230: readonly string[] = ["id","params","returns","lifetime","invoke"];
+const KEYS231: readonly string[] = ["release","params","returns"];
 
 /** The declared fields of every record and `kind` union, for the external
  * IR validator (schema.ts). */
-export const IR_SCHEMA: IrSchemaTable = {"IrModule":{"t":"object","f":[{"n":"irVersion","d":{"k":"number","e":[17]}},{"n":"sourceFile","d":{"k":"string"}},{"n":"functions","d":{"r":"T2"}},{"n":"classes","o":true,"d":{"r":"T3","u":true}},{"n":"globals","o":true,"d":{"r":"T4","u":true}},{"n":"records","o":true,"d":{"r":"T5","u":true}},{"n":"unions","o":true,"d":{"r":"T6","u":true}},{"n":"entry","d":{"k":"string"}},{"n":"workers","o":true,"d":{"k":"boolean","u":true}},{"n":"workerThreads","o":true,"d":{"k":"boolean","u":true}},{"n":"declBoundary","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredFactFiles","o":true,"d":{"r":"T7","u":true}},{"n":"declOrigins","o":true,"d":{"r":"T8","u":true}},{"n":"lifetimeRegions","o":true,"d":{"k":"boolean","u":true}},{"n":"foreignElementKeys","o":true,"d":{"r":"T8","u":true}},{"n":"recordLinks","o":true,"d":{"r":"T9","u":true}},{"n":"recordSourcesFolded","o":true,"d":{"r":"T8","u":true}},{"n":"threadSlotKeys","o":true,"d":{"r":"T8","u":true}},{"n":"weakKeys","o":true,"d":{"r":"T8","u":true}},{"n":"bytesHeadersMutable","o":true,"d":{"k":"boolean","u":true}},{"n":"freezableArrays","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyDynWrites","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyArrayWrites","o":true,"d":{"r":"T8","u":true}},{"n":"untypedIntegrity","o":true,"d":{"k":"boolean","u":true}},{"n":"commonJsEntry","o":true,"d":{"k":"boolean","u":true}},{"n":"nodeIsland","o":true,"d":{"r":"T10","u":true}},{"n":"ffiImports","o":true,"d":{"r":"T11","u":true}},{"n":"lib","o":true,"d":{"r":"IrLibSection","u":true}},{"n":"contracts","o":true,"d":{"r":"IrContracts","u":true}},{"n":"int32ArrayCandidates","o":true,"d":{"r":"T8","u":true}},{"n":"wasmModules","o":true,"d":{"r":"T14","u":true}},{"n":"wasmUntranslated","o":true,"d":{"r":"T15","u":true}},{"n":"wasmCustomSections","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeOverrideArrayKinds","o":true,"d":{"r":"T16","u":true}}]},"IrFunction":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"sourceName","o":true,"d":{"k":"string","u":true}},{"n":"displayName","o":true,"d":{"k":"string","u":true}},{"n":"sourceText","o":true,"d":{"k":"string","u":true}},{"n":"ownsPrototype","o":true,"d":{"k":"boolean","u":true}},{"n":"params","d":{"r":"T17"}},{"n":"returnType","d":{"r":"IrType"}},{"n":"locals","d":{"r":"T19"}},{"n":"captures","o":true,"d":{"r":"T17","u":true}},{"n":"classCaptures","o":true,"d":{"r":"T20","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"jsEntry","o":true,"d":{"k":"string","u":true}},{"n":"boxesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tier","o":true,"d":{"k":"string","e":["dynamic"],"u":true}},{"n":"speculativeDispatch","o":true,"d":{"k":"boolean","u":true}},{"n":"fastRead","o":true,"d":{"k":"string","e":["index"],"u":true}},{"n":"plainLoops","o":true,"d":{"k":"boolean","u":true}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"generator","o":true,"d":{"r":"T23","u":true}},{"n":"asyncCacheGlobal","o":true,"d":{"k":"string","u":true}},{"n":"asyncCycleCacheGlobal","o":true,"d":{"k":"string","u":true}}]},"T2":{"t":"array","i":{"r":"IrFunction"}},"T3":{"t":"array","i":{"r":"IrClassDef"}},"T4":{"t":"array","i":{"r":"IrGlobal"}},"T5":{"t":"array","i":{"r":"IrRecordShape"}},"T6":{"t":"array","i":{"r":"IrUnionDef"}},"T7":{"t":"array","i":{"r":"T28"}},"T8":{"t":"array","i":{"k":"string"}},"T9":{"t":"array","i":{"r":"IrRecordLink"}},"T10":{"t":"object","f":[{"n":"libnode","d":{"k":"string"}},{"n":"nodeVersion","d":{"k":"string"}},{"n":"modules","o":true,"d":{"r":"IrNodeIslandModules","u":true}}]},"T11":{"t":"array","i":{"r":"IrFfiImport"}},"IrLibSection":{"t":"object","f":[{"n":"profileName","d":{"k":"string"}},{"n":"prefix","d":{"k":"string"}},{"n":"initSymbol","d":{"k":"string"}},{"n":"sinkRegisterSymbol","d":{"k":"string"}},{"n":"collectSymbol","d":{"k":"string","n":true}},{"n":"resultResetSymbol","d":{"k":"string","n":true}},{"n":"threadInstances","d":{"k":"boolean"}},{"n":"callbackRegisterSymbol","o":true,"d":{"k":"string","u":true}},{"n":"callbacks","o":true,"d":{"r":"T32","u":true}},{"n":"exports","d":{"r":"T33"}},{"n":"trapOverlays","d":{"r":"T34"}},{"n":"identity","o":true,"d":{"r":"IrLibIdentity","u":true}}]},"IrContracts":{"t":"object","f":[{"n":"int32Fields","o":true,"d":{"r":"T8","u":true}},{"n":"int32Params","o":true,"d":{"r":"T8","u":true}},{"n":"int32Returns","o":true,"d":{"r":"T8","u":true}},{"n":"int32Locals","o":true,"d":{"r":"T8","u":true}},{"n":"int32Elements","o":true,"d":{"r":"T8","u":true}},{"n":"noThrow","o":true,"d":{"r":"T8","u":true}},{"n":"acyclic","o":true,"d":{"r":"T8","u":true}},{"n":"immortalGlobals","o":true,"d":{"r":"T8","u":true}},{"n":"programLifetime","o":true,"d":{"r":"T8","u":true}},{"n":"inlineArrays","o":true,"d":{"r":"T8","u":true}},{"n":"singleOwner","o":true,"d":{"r":"T8","u":true}}]},"T14":{"t":"array","i":{"r":"IrWasmModule"}},"T15":{"t":"array","i":{"r":"IrWasmUntranslated"}},"T16":{"t":"array","i":{"k":"number"}},"T17":{"t":"array","i":{"r":"IrParam"}},"IrType":{"t":"kinds","m":[{"k":"array","f":[{"n":"elem","d":{"r":"IrType"}},{"n":"optionalElements","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bigint","f":[]},{"k":"bigintStats","f":[]},{"k":"bool","f":[]},{"k":"bytes","f":[{"n":"elem","d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"]}}]},{"k":"caught","f":[]},{"k":"child","f":[]},{"k":"childStream","f":[]},{"k":"childWriter","f":[]},{"k":"classval","f":[{"n":"className","d":{"k":"string"}}]},{"k":"cryptoHash","f":[]},{"k":"cryptoHmac","f":[]},{"k":"date","f":[]},{"k":"dgramSocket","f":[]},{"k":"dir","f":[]},{"k":"dyn","f":[]},{"k":"f64","f":[]},{"k":"fileHandle","f":[]},{"k":"fsWatcher","f":[]},{"k":"func","f":[{"n":"params","d":{"r":"T39"}},{"n":"ret","d":{"r":"IrType"}},{"n":"rest","o":true,"d":{"k":"boolean","u":true}},{"n":"restAbi","o":true,"d":{"k":"string","e":["typed"],"u":true}},{"n":"argumentsAll","o":true,"d":{"k":"boolean","u":true}},{"n":"argumentsPresence","o":true,"d":{"k":"boolean","u":true}}]},{"k":"generator","f":[{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"yieldT","d":{"r":"IrType"}},{"n":"retT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}}]},{"k":"http2Session","f":[]},{"k":"http2Stream","f":[]},{"k":"httpClientReq","f":[]},{"k":"httpReq","f":[]},{"k":"httpRes","f":[]},{"k":"jsval","f":[]},{"k":"map","f":[{"n":"key","d":{"r":"IrType"}},{"n":"value","d":{"r":"IrType"}}]},{"k":"mkdtempResult","f":[]},{"k":"moduleNs","f":[{"n":"moduleId","d":{"k":"string"}}]},{"k":"netServer","f":[]},{"k":"netSocket","f":[]},{"k":"nullT","f":[]},{"k":"object","f":[{"n":"className","d":{"k":"string"}}]},{"k":"procStream","f":[]},{"k":"promise","f":[{"n":"inner","d":{"r":"IrType"}}]},{"k":"record","f":[{"n":"shapeId","d":{"k":"string"}}]},{"k":"regex","f":[]},{"k":"searchParams","f":[]},{"k":"secureCtx","f":[]},{"k":"set","f":[{"n":"elem","d":{"r":"IrType"}}]},{"k":"spawnRes","f":[]},{"k":"statWatcher","f":[]},{"k":"stats","f":[]},{"k":"string","f":[]},{"k":"symbol","f":[]},{"k":"testCtx","f":[]},{"k":"undefinedT","f":[]},{"k":"union","f":[{"n":"unionId","d":{"k":"string"}}]},{"k":"url","f":[]},{"k":"void","f":[]},{"k":"watchEvents","f":[]}]},"T19":{"t":"array","i":{"r":"IrLocal"}},"T20":{"t":"array","i":{"r":"T41"}},"T21":{"t":"array","i":{"r":"IrStmt"}},"SrcLoc":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"start","d":{"k":"number"}},{"n":"end","d":{"k":"number"}}]},"T23":{"t":"object","f":[{"n":"yieldT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}},{"n":"resultType","d":{"r":"T43"}},{"n":"closesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tag","o":true,"d":{"k":"string","u":true}},{"n":"inheritsTag","o":true,"d":{"k":"boolean","u":true}},{"n":"bindAtCall","o":true,"d":{"k":"boolean","u":true}}]},"IrClassDef":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"localCaptures","o":true,"d":{"r":"T17","u":true}},{"n":"localBaseCapture","o":true,"d":{"k":"number","u":true}},{"n":"baseValueGlobal","o":true,"d":{"k":"string","u":true}},{"n":"jsName","o":true,"d":{"k":"string","u":true}},{"n":"jsLength","o":true,"d":{"k":"number","u":true}},{"n":"ownStaticFields","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeDataHelper","o":true,"d":{"k":"string","u":true}},{"n":"instancePrototypeHelper","o":true,"d":{"k":"string","u":true}},{"n":"stringTagHelper","o":true,"d":{"k":"string","u":true}},{"n":"viewAccessors","o":true,"d":{"r":"T44","u":true}},{"n":"tracksOwnFields","o":true,"d":{"k":"boolean","u":true}},{"n":"errorNameAfter","o":true,"d":{"k":"string","u":true,"n":true}},{"n":"errorBagOrder","o":true,"d":{"k":"boolean","u":true}},{"n":"symbolFields","o":true,"d":{"r":"T45","u":true}},{"n":"runtime","o":true,"d":{"k":"boolean","u":true}},{"n":"arrayElem","o":true,"d":{"r":"IrType","u":true}},{"n":"arrayFields","o":true,"d":{"k":"string","u":true}},{"n":"arraySpecies","o":true,"d":{"k":"string","u":true}},{"n":"base","o":true,"d":{"k":"string","u":true}},{"n":"fields","d":{"r":"T46"}},{"n":"methods","o":true,"d":{"r":"T8","u":true}},{"n":"prototypeNames","o":true,"d":{"r":"T8","u":true}},{"n":"abstract","o":true,"d":{"k":"boolean","u":true}},{"n":"abstractMethods","o":true,"d":{"r":"T8","u":true}},{"n":"genericOf","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},"IrGlobal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}},{"n":"initFlag","o":true,"d":{"k":"string","u":true}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}}]},"IrRecordShape":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"fields","d":{"r":"T48"}},{"n":"tuple","o":true,"d":{"k":"boolean","u":true}},{"n":"indexValue","o":true,"d":{"r":"IrType","u":true}},{"n":"freezable","o":true,"d":{"k":"boolean","u":true}},{"n":"declaredOrder","o":true,"d":{"r":"T8","u":true}},{"n":"accessorOrder","o":true,"d":{"r":"T8","u":true}},{"n":"orderVariants","o":true,"d":{"r":"T49","u":true}}]},"IrUnionDef":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"arms","d":{"r":"T39"}},{"n":"discriminant","o":true,"d":{"r":"IrUnionDiscriminant","u":true}}]},"T28":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"pkg","d":{"k":"string"}}]},"IrRecordLink":{"t":"object","f":[{"n":"pair","d":{"k":"number"}},{"n":"from","d":{"k":"string"}},{"n":"to","d":{"k":"string"}},{"n":"compose","d":{"k":"string"}}]},"IrNodeIslandModules":{"t":"object","f":[{"n":"root","d":{"k":"string"}},{"n":"files","d":{"r":"T51"}},{"n":"links","d":{"r":"T52"}},{"n":"location","o":true,"d":{"k":"string","u":true}}]},"IrFfiImport":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"symbol","d":{"k":"string"}},{"n":"library","o":true,"d":{"k":"string","u":true}},{"n":"callbackOperation","o":true,"d":{"k":"string","e":["register","release"],"u":true}},{"n":"callbackTarget","o":true,"d":{"k":"string","u":true}},{"n":"params","d":{"r":"T53"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","bool","void","i64","u64","pointer"]}}]},"T32":{"t":"array","i":{"r":"IrLibCallback"}},"T33":{"t":"array","i":{"r":"IrLibExport"}},"T34":{"t":"array","i":{"r":"IrLibTrapOverlay"}},"IrLibIdentity":{"t":"object","f":[{"n":"buildIdSymbol","d":{"k":"string"}},{"n":"abiVersionSymbol","d":{"k":"string"}},{"n":"buildId","d":{"k":"string"}},{"n":"abiVersion","d":{"k":"number"}}]},"IrWasmModule":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"bytes","d":{"k":"string"}}]},"IrWasmUntranslated":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"reason","d":{"k":"string"}}]},"IrParam":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}}]},"T39":{"t":"array","i":{"r":"IrType"}},"IrLocal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}},{"n":"boxed","o":true,"d":{"k":"boolean","u":true}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}}]},"T41":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}},{"n":"slot","d":{"k":"number"}}]},"IrStmt":{"t":"kinds","m":[{"k":"arrayDelete","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySetLength","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"length","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"pop","o":true,"d":{"k":"boolean","u":true}},{"n":"reserve","o":true,"d":{"k":"boolean","u":true}}]},{"k":"arraySetUndefined","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assign","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"initializes","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"block","f":[{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"break","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesSet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"continue","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"doWhile","f":[{"n":"body","d":{"r":"T21"}},{"n":"cond","d":{"r":"IrExpr"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"exprStmt","f":[{"n":"expr","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"sloppy","o":true,"d":{"k":"boolean","u":true}},{"n":"define","o":true,"d":{"k":"boolean","u":true}},{"n":"attributesChecked","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"for","f":[{"n":"init","d":{"r":"IrStmt","n":true}},{"n":"cond","d":{"r":"IrExpr","n":true}},{"n":"update","d":{"r":"IrStmt","n":true}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"forOf","f":[{"n":"localId","d":{"k":"string"}},{"n":"iterable","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genBindBarrier","f":[{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"if","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"T21"}},{"n":"else_","d":{"r":"T21","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyDelete","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeySet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"rethrow","f":[{"n":"localId","d":{"k":"string"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"return","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"runtimeFence","f":[{"n":"code","d":{"k":"string"}},{"n":"message","d":{"k":"string"}},{"n":"guarded","o":true,"d":{"k":"boolean","u":true}},{"n":"errorClass","o":true,"d":{"k":"string","e":["type"],"u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"switch","f":[{"n":"disc","d":{"r":"IrExpr"}},{"n":"cases","d":{"r":"T58"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"throw","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"tryCatch","f":[{"n":"tryBody","d":{"r":"T21"}},{"n":"catchBody","d":{"r":"T21","n":true}},{"n":"catchLocalId","d":{"k":"string","n":true}},{"n":"dropFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"finallyBody","d":{"r":"T21","n":true}},{"n":"suppressFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varDecl","f":[{"n":"localId","d":{"k":"string"}},{"n":"init","d":{"r":"IrExpr","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"while","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T43":{"t":"object","f":[{"n":"kind","d":{"k":"string","e":["record"]}},{"n":"shapeId","d":{"k":"string"}}]},"T44":{"t":"array","i":{"r":"T59"}},"T45":{"t":"array","i":{"r":"T60"}},"T46":{"t":"array","i":{"r":"T61"}},"IrBindingSource":{"t":"object","f":[{"n":"loc","d":{"r":"SrcLoc"}},{"n":"scope","d":{"r":"SrcLoc"}}]},"T48":{"t":"array","i":{"r":"IrRecordField"}},"T49":{"t":"array","i":{"r":"T8"}},"IrUnionDiscriminant":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"cases","d":{"r":"T63"}}]},"T51":{"t":"array","i":{"r":"T64"}},"T52":{"t":"array","i":{"r":"T65"}},"T53":{"t":"array","i":{"r":"IrFfiParam"}},"IrLibCallback":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"slot","d":{"k":"number"}},{"n":"params","d":{"r":"T67"}},{"n":"returns","d":{"k":"string","e":["u8","u32","i32","f64","bool","void","i64","u64","pointer"]}},{"n":"unregisteredTrap","d":{"k":"string"}}]},"IrLibExport":{"t":"object","f":[{"n":"symbol","d":{"k":"string"}},{"n":"fnName","d":{"k":"string"}},{"n":"params","d":{"r":"T68"}},{"n":"returns","d":{"k":"string","e":["string","f64","bool","bytes","void","i64","u64","cstring"]}},{"n":"inboundBytesTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundIntTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundCstringTrap","o":true,"d":{"k":"string","u":true}}]},"IrLibTrapOverlay":{"t":"object","f":[{"n":"code","d":{"k":"string"}},{"n":"teaching","o":true,"d":{"k":"string","u":true}},{"n":"remediation","o":true,"d":{"k":"string","u":true}}]},"IrExpr":{"t":"kinds","m":[{"k":"arrIntrinsic","f":[{"n":"method","d":{"k":"string","e":["sortPrimitive","toSortedPrimitive","sortValues","sortDense","length","getNumber","indexEq","push","pushSpread","concatSpread","unshift","unshiftSpread","pop","indexOf","includes","nextPresent","join","slice","shift","splice","flatCopy","flatOne","spliceInsert","reverse","copyWithin","fill","fillUndefined","toReversed","toSpliced","withUndefined","with"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayGet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayHas","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayLit","f":[{"n":"elems","d":{"r":"T69"}},{"n":"spreads","o":true,"d":{"r":"T16","u":true}},{"n":"capacity","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayNewLen","f":[{"n":"length","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayRetype","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"fallback","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayState","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assignExpr","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"unobserved","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitUnionExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"promiseTag","d":{"k":"number"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bin","f":[{"n":"op","d":{"k":"string","e":["+","-","*","/","%","**","&","|","^","<<",">>",">>>","<","<=",">",">=","===","!=="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"boolLit","f":[{"n":"value","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","join","slice","copyWithin","fill","toReversed","with","get","toArray","byteLength","buffer","subarray","sortNumeric","sortCompare","setFrom","setFromDyn","toString","toStringVar","readNum","writeNum","readNumVar","writeNumVar","equals","compareBuf","lastIndexOf","indexOfNum","lastIndexOfNum","includesNum","indexOfElem","lastIndexOfElem","includesElem","fillNum","fillStr","fillElem","copy","swap16","swap32","swap64","writeStr","byteOffset","dataViewNew","dvGetUint8","dvGetInt8","dvGetUint16","dvGetInt16","dvGetUint32","dvGetInt32","dvGetFloat16","dvGetFloat32","dvGetFloat64","dvGetBigUint64Number","dvGetBigInt64Number","dvSetUint8","dvSetInt8","dvSetUint16","dvSetInt16","dvSetUint32","dvSetInt32","dvSetFloat16","dvSetFloat32","dvSetFloat64"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"invalidNaN","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bytesNew","f":[{"n":"source","d":{"r":"IrExpr","n":true}},{"n":"from","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"call","f":[{"n":"callee","d":{"k":"string"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"callValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T69"}},{"n":"untyped","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtNarrow","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtTest","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"test","d":{"k":"string","e":["string","number","boolean","object","dynamic","instanceof"]}},{"n":"className","o":true,"d":{"k":"string","u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtToDyn","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"chainRecv","f":[{"n":"id","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"classRef","f":[{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"captures","o":true,"d":{"r":"T8","u":true}}]},{"k":"closure","f":[{"n":"fnName","d":{"k":"string"}},{"n":"captures","d":{"r":"T8"}},{"n":"adapts","o":true,"d":{"k":"boolean","u":true}},{"n":"length","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"constCell","f":[{"n":"numbers","o":true,"d":{"r":"T16","u":true}},{"n":"strings","o":true,"d":{"r":"T8","u":true}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"downcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynArrLit","f":[{"n":"elems","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCall","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T69"}},{"n":"spreads","o":true,"d":{"r":"T70","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"preserveRefs","o":true,"d":{"k":"boolean","u":true}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"shared","o":true,"d":{"k":"boolean","u":true}},{"n":"keyIdentity","o":true,"d":{"k":"boolean","u":true}},{"n":"exact","o":true,"d":{"k":"boolean","u":true}},{"n":"partialView","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredSite","o":true,"d":{"k":"string","u":true}},{"n":"origin","o":true,"d":{"k":"number","u":true}},{"n":"pathIndex","o":true,"d":{"k":"number","u":true}},{"n":"pathKey","o":true,"d":{"k":"string","u":true}},{"n":"kindProven","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynDestrCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"spelling","d":{"k":"string"}},{"n":"firstProp","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynFrom","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"liveRef","o":true,"d":{"k":"boolean","u":true}},{"n":"fnName","o":true,"d":{"k":"string","u":true}},{"n":"fnNameMainThreadOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"fnLength","o":true,"d":{"k":"number","u":true}}]},{"k":"dynHasKey","f":[{"n":"key","d":{"k":"string"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynInvoke","f":[{"n":"recv","d":{"r":"IrExpr"}},{"n":"method","d":{"k":"string"}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynIterN","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"count","d":{"k":"number"}},{"n":"notIterableMessage","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynKeyGet","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynObjLit","f":[{"n":"fields","o":true,"d":{"r":"T71","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynScalarEq","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynTest","f":[{"n":"test","d":{"k":"string","e":["string","number","bigint","boolean","symbol","undefined","object","function","array","bytes","promise","buffer","nullish","null","truthy","error","classCapsule","funcKind"]}},{"n":"bytesElem","o":true,"d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"],"u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ffiCall","f":[{"n":"import","d":{"k":"string"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldAbsent","f":[{"n":"unionId","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldIncDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"fieldDyn","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genResume","f":[{"n":"mode","d":{"k":"string","e":["return","throw","next","step","value","close","delegate"]}},{"n":"gen","d":{"r":"IrExpr"}},{"n":"arg","d":{"r":"IrExpr","n":true}},{"n":"rawResult","o":true,"d":{"r":"T72","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"incDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOfValue","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"classValue","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"intrinsic","f":[{"n":"name","d":{"k":"string","e":["console.log","console.error","console.trace","promise.race","promise.all","promise.allSettled","promise.any","promise.reject","promise.resolve","module.await","module.tdzCheck","threads.publish","region.create","region.enter","region.leave","region.release","itable.open","itable.find","itable.insert","itable.value","itable.size","slots.get","slots.has","slots.set","slots.delete","par.into","par.reduce","par.for"]}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"jsonStringify","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"indent","o":true,"d":{"k":"string","u":true}},{"n":"circular","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"libCall","f":[{"n":"fn","d":{"k":"string"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"prototypeIdentityOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"realTimer","o":true,"d":{"k":"boolean","u":true}},{"n":"assertOptions","o":true,"d":{"r":"T73","u":true}},{"n":"bindsThis","o":true,"d":{"k":"boolean","u":true}},{"n":"namedKey","o":true,"d":{"k":"boolean","u":true}}]},{"k":"logical","f":[{"n":"op","d":{"k":"string","e":["&&","||"]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapIntrinsic","f":[{"n":"method","d":{"k":"string","e":["set","clone","keySet","valueSet","get","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterValue","iterEnter","iterExit"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapNew","f":[{"n":"seed","o":true,"d":{"r":"T74","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"moduleNsRef","f":[{"n":"moduleId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"esmNamespace","o":true,"d":{"k":"boolean","u":true}}]},{"k":"new","f":[{"n":"className","d":{"k":"string"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newPromise","f":[{"n":"executor","d":{"r":"IrExpr"}},{"n":"resolves","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"nullish","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"numLit","f":[{"n":"value","d":{"k":"number"}},{"n":"spelling","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"optChain","f":[{"n":"id","d":{"k":"string"}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"orDefault","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"retag","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseVoidWiden","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseWithResolvers","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordClone","f":[{"n":"source","d":{"r":"IrExpr"}},{"n":"overrides","d":{"r":"T75"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"missNaN","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordLit","f":[{"n":"fields","d":{"r":"T76"}},{"n":"nullProto","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordNullProto","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfKeys","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexIntrinsic","f":[{"n":"method","d":{"k":"string","e":["split","toString","test","match","exec","execGroups","execSpans","matchGroups","lastIndex","matchAll","matchAllCaptures","matchAllInto","matchAllCapturesInto","search","source","flags","replace","replaceAll"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexLit","f":[{"n":"pattern","d":{"k":"string"}},{"n":"flags","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"selfRef","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"seqExpr","f":[{"n":"stmts","d":{"r":"T21"}},{"n":"result","d":{"r":"IrExpr"}},{"n":"generatorDelegate","o":true,"d":{"k":"boolean","u":true}},{"n":"diverges","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setIntrinsic","f":[{"n":"method","d":{"k":"string","e":["clone","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterEnter","iterExit","add","toArray"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setNew","f":[{"n":"seed","o":true,"d":{"r":"IrExpr","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strCmp","f":[{"n":"op","d":{"k":"string","e":["<","<=",">",">="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strConcat","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strEq","f":[{"n":"negated","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","slice","charCodeAt","charAt","startsWith","endsWith","substring","repeat","trim","trimStart","trimEnd","split","padStart","padEnd","toLowerCase","toUpperCase","normalize","isWellFormed","toWellFormed","byteLength","cpAtByte"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strLit","f":[{"n":"value","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"templateStrings","f":[{"n":"key","d":{"k":"string"}},{"n":"cooked","d":{"r":"T8"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ternary","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"IrExpr"}},{"n":"else_","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toBool","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toString","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unary","f":[{"n":"op","d":{"k":"string","e":["-","!","~"]}},{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionDisc","f":[{"n":"unionId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"negated","d":{"k":"boolean"}},{"n":"sameValue","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionFuncEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"union","d":{"r":"IrExpr"}},{"n":"func","d":{"r":"IrExpr"}},{"n":"negated","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionIsTag","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"negated","d":{"k":"boolean"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionKeyGet","f":[{"n":"unionId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionNarrow","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionRetype","f":[{"n":"fromId","d":{"k":"string"}},{"n":"unionId","d":{"k":"string"}},{"n":"tags","d":{"r":"T16"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionWrap","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unitLit","f":[{"n":"unit","d":{"k":"string","e":["undefined","null"]}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"upcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varRef","f":[{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewSource","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"virtualCall","f":[{"n":"className","d":{"k":"string"}},{"n":"method","d":{"k":"string"}},{"n":"args","d":{"r":"T69"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"targets","o":true,"d":{"r":"T8","u":true}}]},{"k":"yieldExpr","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"delegated","o":true,"d":{"k":"boolean","u":true}},{"n":"captureCompletion","o":true,"d":{"r":"T77","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T58":{"t":"array","i":{"r":"T78"}},"T59":{"t":"object","f":[{"n":"member","d":{"k":"string"}},{"n":"helper","d":{"k":"string"}}]},"T60":{"t":"arms","a":[{"t":"key:globalId","d":{"r":"T79"}},{"t":"key:wellKnown","d":{"r":"T80"}},{"t":"key:registry","d":{"r":"T81"}}]},"T61":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}}]},"IrRecordField":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}}]},"T63":{"t":"array","i":{"r":"T82"}},"T64":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"sha256","d":{"k":"string"}},{"n":"placeholder","o":true,"d":{"k":"boolean","u":true}},{"n":"generated","o":true,"d":{"k":"string","u":true}}]},"T65":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"target","d":{"k":"string"}}]},"IrFfiParam":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","bool","bytes","i64","u64","pointer","mutable-bytes"]}},{"t":"key:context","d":{"r":"IrFfiContextParam"}},{"t":"key:callback.id","d":{"r":"IrFfiCallbackParam"}},{"t":"key:callback.release","d":{"r":"IrFfiReleaseParam"}}]},"T67":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","bool","bytes","cstring"]}},"T68":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","bool","bytes","i64","u64","cstring"]}},"T69":{"t":"array","i":{"r":"IrExpr"}},"T70":{"t":"array","i":{"r":"T86"}},"T71":{"t":"array","i":{"r":"T87"}},"T72":{"t":"object","f":[{"n":"record","d":{"r":"IrType"}}]},"T73":{"t":"object","f":[{"n":"diff","o":true,"d":{"k":"string","e":["full"],"u":true}},{"n":"skipPrototype","o":true,"d":{"k":"boolean","u":true}}]},"T74":{"t":"array","i":{"r":"T88"}},"T75":{"t":"array","i":{"r":"T89"}},"T76":{"t":"array","i":{"r":"T90"}},"T77":{"t":"object","f":[{"n":"returnType","d":{"r":"IrType"}}]},"T78":{"t":"object","f":[{"n":"test","d":{"r":"IrExpr","n":true}},{"n":"body","d":{"r":"T21"}}]},"T79":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"globalId","d":{"k":"string"}}]},"T80":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"wellKnown","d":{"k":"string"}}]},"T81":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"registry","d":{"k":"string"}}]},"T82":{"t":"object","f":[{"n":"tag","d":{"k":"number"}},{"n":"values","d":{"r":"T91"}}]},"IrFfiContextParam":{"t":"object","f":[{"n":"context","d":{"k":"string"}}]},"IrFfiCallbackParam":{"t":"object","f":[{"n":"callback","d":{"r":"T92"}}]},"IrFfiReleaseParam":{"t":"object","f":[{"n":"callback","d":{"r":"T93"}}]},"T86":{"t":"object","f":[{"n":"arg","d":{"k":"number"}},{"n":"what","d":{"k":"string"}}]},"T87":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T88":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T89":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}}]},"T90":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflow","o":true,"d":{"k":"boolean","u":true}}]},"T91":{"t":"array","i":{"r":"T94"}},"T92":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"params","d":{"r":"T95"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","bool","void","i64","u64","pointer"]}},{"n":"lifetime","d":{"k":"string","e":["call","retained"]}},{"n":"invoke","d":{"k":"string","e":["script-thread","foreign"]}}]},"T93":{"t":"object","f":[{"n":"release","d":{"k":"string"}},{"n":"params","d":{"r":"T95"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","bool","void","i64","u64","pointer"]}}]},"T94":{"t":"arms","a":[{"t":"string","d":{"k":"string"}},{"t":"number","d":{"k":"number"}},{"t":"boolean","d":{"k":"boolean"}}]},"T95":{"t":"array","i":{"r":"T96"}},"T96":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","bool","bytes","i64","u64","pointer","cstring"]}},{"t":"object","d":{"r":"IrFfiContextParam"}}]}};
+export const IR_SCHEMA: IrSchemaTable = {"IrModule":{"t":"object","f":[{"n":"irVersion","d":{"k":"number","e":[17]}},{"n":"sourceFile","d":{"k":"string"}},{"n":"functions","d":{"r":"T2"}},{"n":"classes","o":true,"d":{"r":"T3","u":true}},{"n":"globals","o":true,"d":{"r":"T4","u":true}},{"n":"records","o":true,"d":{"r":"T5","u":true}},{"n":"unions","o":true,"d":{"r":"T6","u":true}},{"n":"entry","d":{"k":"string"}},{"n":"workers","o":true,"d":{"k":"boolean","u":true}},{"n":"workerThreads","o":true,"d":{"k":"boolean","u":true}},{"n":"declBoundary","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredFactFiles","o":true,"d":{"r":"T7","u":true}},{"n":"declOrigins","o":true,"d":{"r":"T8","u":true}},{"n":"lifetimeRegions","o":true,"d":{"k":"boolean","u":true}},{"n":"foreignElementKeys","o":true,"d":{"r":"T8","u":true}},{"n":"recordLinks","o":true,"d":{"r":"T9","u":true}},{"n":"recordSourcesFolded","o":true,"d":{"r":"T8","u":true}},{"n":"threadSlotKeys","o":true,"d":{"r":"T8","u":true}},{"n":"weakKeys","o":true,"d":{"r":"T8","u":true}},{"n":"bytesHeadersMutable","o":true,"d":{"k":"boolean","u":true}},{"n":"freezableArrays","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyDynWrites","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyArrayWrites","o":true,"d":{"r":"T8","u":true}},{"n":"untypedIntegrity","o":true,"d":{"k":"boolean","u":true}},{"n":"commonJsEntry","o":true,"d":{"k":"boolean","u":true}},{"n":"nodeIsland","o":true,"d":{"r":"T10","u":true}},{"n":"ffiImports","o":true,"d":{"r":"T11","u":true}},{"n":"lib","o":true,"d":{"r":"IrLibSection","u":true}},{"n":"contracts","o":true,"d":{"r":"IrContracts","u":true}},{"n":"int32ArrayCandidates","o":true,"d":{"r":"T8","u":true}},{"n":"wasmModules","o":true,"d":{"r":"T14","u":true}},{"n":"wasmUntranslated","o":true,"d":{"r":"T15","u":true}},{"n":"wasmCustomSections","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeOverrideArrayKinds","o":true,"d":{"r":"T16","u":true}}]},"IrFunction":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"sourceName","o":true,"d":{"k":"string","u":true}},{"n":"displayName","o":true,"d":{"k":"string","u":true}},{"n":"sourceText","o":true,"d":{"k":"string","u":true}},{"n":"ownsPrototype","o":true,"d":{"k":"boolean","u":true}},{"n":"params","d":{"r":"T17"}},{"n":"returnType","d":{"r":"IrType"}},{"n":"locals","d":{"r":"T19"}},{"n":"captures","o":true,"d":{"r":"T17","u":true}},{"n":"classCaptures","o":true,"d":{"r":"T20","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"jsEntry","o":true,"d":{"k":"string","u":true}},{"n":"boxesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tier","o":true,"d":{"k":"string","e":["dynamic"],"u":true}},{"n":"speculativeDispatch","o":true,"d":{"k":"boolean","u":true}},{"n":"fastRead","o":true,"d":{"k":"string","e":["index"],"u":true}},{"n":"plainLoops","o":true,"d":{"k":"boolean","u":true}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"generator","o":true,"d":{"r":"T23","u":true}},{"n":"asyncCacheGlobal","o":true,"d":{"k":"string","u":true}},{"n":"asyncCycleCacheGlobal","o":true,"d":{"k":"string","u":true}}]},"T2":{"t":"array","i":{"r":"IrFunction"}},"T3":{"t":"array","i":{"r":"IrClassDef"}},"T4":{"t":"array","i":{"r":"IrGlobal"}},"T5":{"t":"array","i":{"r":"IrRecordShape"}},"T6":{"t":"array","i":{"r":"IrUnionDef"}},"T7":{"t":"array","i":{"r":"T28"}},"T8":{"t":"array","i":{"k":"string"}},"T9":{"t":"array","i":{"r":"IrRecordLink"}},"T10":{"t":"object","f":[{"n":"libnode","d":{"k":"string"}},{"n":"nodeVersion","d":{"k":"string"}},{"n":"modules","o":true,"d":{"r":"IrNodeIslandModules","u":true}}]},"T11":{"t":"array","i":{"r":"IrFfiImport"}},"IrLibSection":{"t":"object","f":[{"n":"profileName","d":{"k":"string"}},{"n":"prefix","d":{"k":"string"}},{"n":"initSymbol","d":{"k":"string"}},{"n":"sinkRegisterSymbol","d":{"k":"string"}},{"n":"collectSymbol","d":{"k":"string","n":true}},{"n":"resultResetSymbol","d":{"k":"string","n":true}},{"n":"threadInstances","d":{"k":"boolean"}},{"n":"callbackRegisterSymbol","o":true,"d":{"k":"string","u":true}},{"n":"callbacks","o":true,"d":{"r":"T32","u":true}},{"n":"hostLoop","o":true,"d":{"r":"IrLibHostLoop","u":true}},{"n":"hostOperations","o":true,"d":{"r":"T8","u":true}},{"n":"exports","d":{"r":"T34"}},{"n":"trapOverlays","d":{"r":"T35"}},{"n":"identity","o":true,"d":{"r":"IrLibIdentity","u":true}}]},"IrContracts":{"t":"object","f":[{"n":"int32Fields","o":true,"d":{"r":"T8","u":true}},{"n":"int32Params","o":true,"d":{"r":"T8","u":true}},{"n":"int32Returns","o":true,"d":{"r":"T8","u":true}},{"n":"int32Locals","o":true,"d":{"r":"T8","u":true}},{"n":"int32Elements","o":true,"d":{"r":"T8","u":true}},{"n":"noThrow","o":true,"d":{"r":"T8","u":true}},{"n":"acyclic","o":true,"d":{"r":"T8","u":true}},{"n":"immortalGlobals","o":true,"d":{"r":"T8","u":true}},{"n":"programLifetime","o":true,"d":{"r":"T8","u":true}},{"n":"inlineArrays","o":true,"d":{"r":"T8","u":true}},{"n":"singleOwner","o":true,"d":{"r":"T8","u":true}}]},"T14":{"t":"array","i":{"r":"IrWasmModule"}},"T15":{"t":"array","i":{"r":"IrWasmUntranslated"}},"T16":{"t":"array","i":{"k":"number"}},"T17":{"t":"array","i":{"r":"IrParam"}},"IrType":{"t":"kinds","m":[{"k":"array","f":[{"n":"elem","d":{"r":"IrType"}},{"n":"optionalElements","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bigint","f":[]},{"k":"bigintStats","f":[]},{"k":"bool","f":[]},{"k":"bytes","f":[{"n":"elem","d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"]}}]},{"k":"caught","f":[]},{"k":"child","f":[]},{"k":"childStream","f":[]},{"k":"childWriter","f":[]},{"k":"classval","f":[{"n":"className","d":{"k":"string"}}]},{"k":"cryptoHash","f":[]},{"k":"cryptoHmac","f":[]},{"k":"date","f":[]},{"k":"dgramSocket","f":[]},{"k":"dir","f":[]},{"k":"dyn","f":[]},{"k":"f64","f":[]},{"k":"fileHandle","f":[]},{"k":"fsWatcher","f":[]},{"k":"func","f":[{"n":"params","d":{"r":"T40"}},{"n":"ret","d":{"r":"IrType"}},{"n":"rest","o":true,"d":{"k":"boolean","u":true}},{"n":"restAbi","o":true,"d":{"k":"string","e":["typed"],"u":true}},{"n":"argumentsAll","o":true,"d":{"k":"boolean","u":true}},{"n":"argumentsPresence","o":true,"d":{"k":"boolean","u":true}}]},{"k":"generator","f":[{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"yieldT","d":{"r":"IrType"}},{"n":"retT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}}]},{"k":"http2Session","f":[]},{"k":"http2Stream","f":[]},{"k":"httpClientReq","f":[]},{"k":"httpReq","f":[]},{"k":"httpRes","f":[]},{"k":"i64","f":[]},{"k":"jsval","f":[]},{"k":"map","f":[{"n":"key","d":{"r":"IrType"}},{"n":"value","d":{"r":"IrType"}}]},{"k":"mkdtempResult","f":[]},{"k":"moduleNs","f":[{"n":"moduleId","d":{"k":"string"}}]},{"k":"netServer","f":[]},{"k":"netSocket","f":[]},{"k":"nullT","f":[]},{"k":"object","f":[{"n":"className","d":{"k":"string"}}]},{"k":"procStream","f":[]},{"k":"promise","f":[{"n":"inner","d":{"r":"IrType"}}]},{"k":"record","f":[{"n":"shapeId","d":{"k":"string"}}]},{"k":"regex","f":[]},{"k":"searchParams","f":[]},{"k":"secureCtx","f":[]},{"k":"set","f":[{"n":"elem","d":{"r":"IrType"}}]},{"k":"spawnRes","f":[]},{"k":"statWatcher","f":[]},{"k":"stats","f":[]},{"k":"string","f":[]},{"k":"symbol","f":[]},{"k":"testCtx","f":[]},{"k":"u64","f":[]},{"k":"undefinedT","f":[]},{"k":"union","f":[{"n":"unionId","d":{"k":"string"}}]},{"k":"url","f":[]},{"k":"void","f":[]},{"k":"watchEvents","f":[]}]},"T19":{"t":"array","i":{"r":"IrLocal"}},"T20":{"t":"array","i":{"r":"T42"}},"T21":{"t":"array","i":{"r":"IrStmt"}},"SrcLoc":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"start","d":{"k":"number"}},{"n":"end","d":{"k":"number"}}]},"T23":{"t":"object","f":[{"n":"yieldT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}},{"n":"resultType","d":{"r":"T44"}},{"n":"closesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tag","o":true,"d":{"k":"string","u":true}},{"n":"inheritsTag","o":true,"d":{"k":"boolean","u":true}},{"n":"bindAtCall","o":true,"d":{"k":"boolean","u":true}}]},"IrClassDef":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"localCaptures","o":true,"d":{"r":"T17","u":true}},{"n":"localBaseCapture","o":true,"d":{"k":"number","u":true}},{"n":"baseValueGlobal","o":true,"d":{"k":"string","u":true}},{"n":"jsName","o":true,"d":{"k":"string","u":true}},{"n":"jsLength","o":true,"d":{"k":"number","u":true}},{"n":"ownStaticFields","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeDataHelper","o":true,"d":{"k":"string","u":true}},{"n":"instancePrototypeHelper","o":true,"d":{"k":"string","u":true}},{"n":"stringTagHelper","o":true,"d":{"k":"string","u":true}},{"n":"viewAccessors","o":true,"d":{"r":"T45","u":true}},{"n":"tracksOwnFields","o":true,"d":{"k":"boolean","u":true}},{"n":"errorNameAfter","o":true,"d":{"k":"string","u":true,"n":true}},{"n":"errorBagOrder","o":true,"d":{"k":"boolean","u":true}},{"n":"symbolFields","o":true,"d":{"r":"T46","u":true}},{"n":"runtime","o":true,"d":{"k":"boolean","u":true}},{"n":"arrayElem","o":true,"d":{"r":"IrType","u":true}},{"n":"arrayFields","o":true,"d":{"k":"string","u":true}},{"n":"arraySpecies","o":true,"d":{"k":"string","u":true}},{"n":"base","o":true,"d":{"k":"string","u":true}},{"n":"fields","d":{"r":"T47"}},{"n":"methods","o":true,"d":{"r":"T8","u":true}},{"n":"prototypeNames","o":true,"d":{"r":"T8","u":true}},{"n":"abstract","o":true,"d":{"k":"boolean","u":true}},{"n":"abstractMethods","o":true,"d":{"r":"T8","u":true}},{"n":"genericOf","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},"IrGlobal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}},{"n":"initFlag","o":true,"d":{"k":"string","u":true}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}}]},"IrRecordShape":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"fields","d":{"r":"T49"}},{"n":"tuple","o":true,"d":{"k":"boolean","u":true}},{"n":"indexValue","o":true,"d":{"r":"IrType","u":true}},{"n":"freezable","o":true,"d":{"k":"boolean","u":true}},{"n":"declaredOrder","o":true,"d":{"r":"T8","u":true}},{"n":"accessorOrder","o":true,"d":{"r":"T8","u":true}},{"n":"orderVariants","o":true,"d":{"r":"T50","u":true}}]},"IrUnionDef":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"arms","d":{"r":"T40"}},{"n":"discriminant","o":true,"d":{"r":"IrUnionDiscriminant","u":true}}]},"T28":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"pkg","d":{"k":"string"}}]},"IrRecordLink":{"t":"object","f":[{"n":"pair","d":{"k":"number"}},{"n":"from","d":{"k":"string"}},{"n":"to","d":{"k":"string"}},{"n":"compose","d":{"k":"string"}}]},"IrNodeIslandModules":{"t":"object","f":[{"n":"root","d":{"k":"string"}},{"n":"files","d":{"r":"T52"}},{"n":"links","d":{"r":"T53"}},{"n":"location","o":true,"d":{"k":"string","u":true}}]},"IrFfiImport":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"symbol","d":{"k":"string"}},{"n":"library","o":true,"d":{"k":"string","u":true}},{"n":"callbackOperation","o":true,"d":{"k":"string","e":["register","release"],"u":true}},{"n":"callbackTarget","o":true,"d":{"k":"string","u":true}},{"n":"params","d":{"r":"T54"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}}]},"T32":{"t":"array","i":{"r":"IrLibCallback"}},"IrLibHostLoop":{"t":"object","f":[{"n":"initSymbol","d":{"k":"string"}},{"n":"stepSymbol","d":{"k":"string"}},{"n":"nextDeadlineSymbol","d":{"k":"string"}},{"n":"pollFdsSymbol","d":{"k":"string"}},{"n":"waitHandlesSymbol","o":true,"d":{"k":"string","u":true}},{"n":"shutdownSymbol","d":{"k":"string"}},{"n":"opResolveSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opRejectSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opCancelSymbol","o":true,"d":{"k":"string","u":true}}]},"T34":{"t":"array","i":{"r":"IrLibExport"}},"T35":{"t":"array","i":{"r":"IrLibTrapOverlay"}},"IrLibIdentity":{"t":"object","f":[{"n":"buildIdSymbol","d":{"k":"string"}},{"n":"abiVersionSymbol","d":{"k":"string"}},{"n":"buildId","d":{"k":"string"}},{"n":"abiVersion","d":{"k":"number"}}]},"IrWasmModule":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"bytes","d":{"k":"string"}}]},"IrWasmUntranslated":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"reason","d":{"k":"string"}}]},"IrParam":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}}]},"T40":{"t":"array","i":{"r":"IrType"}},"IrLocal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}},{"n":"boxed","o":true,"d":{"k":"boolean","u":true}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}}]},"T42":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}},{"n":"slot","d":{"k":"number"}}]},"IrStmt":{"t":"kinds","m":[{"k":"arrayDelete","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySetLength","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"length","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"pop","o":true,"d":{"k":"boolean","u":true}},{"n":"reserve","o":true,"d":{"k":"boolean","u":true}}]},{"k":"arraySetUndefined","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assign","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"initializes","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"block","f":[{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"body","d":{"r":"T21"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"break","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesSet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"continue","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"doWhile","f":[{"n":"body","d":{"r":"T21"}},{"n":"cond","d":{"r":"IrExpr"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"exprStmt","f":[{"n":"expr","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"sloppy","o":true,"d":{"k":"boolean","u":true}},{"n":"define","o":true,"d":{"k":"boolean","u":true}},{"n":"attributesChecked","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"for","f":[{"n":"init","d":{"r":"IrStmt","n":true}},{"n":"cond","d":{"r":"IrExpr","n":true}},{"n":"update","d":{"r":"IrStmt","n":true}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"forOf","f":[{"n":"localId","d":{"k":"string"}},{"n":"iterable","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genBindBarrier","f":[{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"if","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"T21"}},{"n":"else_","d":{"r":"T21","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyDelete","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeySet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"rethrow","f":[{"n":"localId","d":{"k":"string"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"return","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"runtimeFence","f":[{"n":"code","d":{"k":"string"}},{"n":"message","d":{"k":"string"}},{"n":"guarded","o":true,"d":{"k":"boolean","u":true}},{"n":"errorClass","o":true,"d":{"k":"string","e":["type"],"u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"switch","f":[{"n":"disc","d":{"r":"IrExpr"}},{"n":"cases","d":{"r":"T59"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"throw","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"tryCatch","f":[{"n":"tryBody","d":{"r":"T21"}},{"n":"catchBody","d":{"r":"T21","n":true}},{"n":"catchLocalId","d":{"k":"string","n":true}},{"n":"dropFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"finallyBody","d":{"r":"T21","n":true}},{"n":"suppressFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varDecl","f":[{"n":"localId","d":{"k":"string"}},{"n":"init","d":{"r":"IrExpr","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"while","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T21"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T44":{"t":"object","f":[{"n":"kind","d":{"k":"string","e":["record"]}},{"n":"shapeId","d":{"k":"string"}}]},"T45":{"t":"array","i":{"r":"T60"}},"T46":{"t":"array","i":{"r":"T61"}},"T47":{"t":"array","i":{"r":"T62"}},"IrBindingSource":{"t":"object","f":[{"n":"loc","d":{"r":"SrcLoc"}},{"n":"scope","d":{"r":"SrcLoc"}}]},"T49":{"t":"array","i":{"r":"IrRecordField"}},"T50":{"t":"array","i":{"r":"T8"}},"IrUnionDiscriminant":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"cases","d":{"r":"T64"}}]},"T52":{"t":"array","i":{"r":"T65"}},"T53":{"t":"array","i":{"r":"T66"}},"T54":{"t":"array","i":{"r":"IrFfiParam"}},"IrLibCallback":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"slot","d":{"k":"number"}},{"n":"params","d":{"r":"T68"}},{"n":"returns","d":{"k":"string","e":["u8","u32","i32","f64","i64","u64","bool","void","pointer"]}},{"n":"unregisteredTrap","d":{"k":"string"}}]},"IrLibExport":{"t":"object","f":[{"n":"symbol","d":{"k":"string"}},{"n":"fnName","d":{"k":"string"}},{"n":"params","d":{"r":"T69"}},{"n":"returns","d":{"k":"string","e":["string","f64","i64","u64","bool","bytes","void","cstring"]}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"inboundBytesTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundIntTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundCstringTrap","o":true,"d":{"k":"string","u":true}}]},"IrLibTrapOverlay":{"t":"object","f":[{"n":"code","d":{"k":"string"}},{"n":"teaching","o":true,"d":{"k":"string","u":true}},{"n":"remediation","o":true,"d":{"k":"string","u":true}}]},"IrExpr":{"t":"kinds","m":[{"k":"arrIntrinsic","f":[{"n":"method","d":{"k":"string","e":["sortPrimitive","toSortedPrimitive","sortValues","sortDense","length","getNumber","indexEq","push","pushSpread","concatSpread","unshift","unshiftSpread","pop","indexOf","includes","nextPresent","join","slice","shift","splice","flatCopy","flatOne","spliceInsert","reverse","copyWithin","fill","fillUndefined","toReversed","toSpliced","withUndefined","with"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayGet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayHas","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayLit","f":[{"n":"elems","d":{"r":"T70"}},{"n":"spreads","o":true,"d":{"r":"T16","u":true}},{"n":"capacity","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayNewLen","f":[{"n":"length","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayRetype","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"fallback","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayState","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assignExpr","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"unobserved","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitUnionExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"promiseTag","d":{"k":"number"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bin","f":[{"n":"op","d":{"k":"string","e":["+","-","*","/","%","**","&","|","^","<<",">>",">>>","<","<=",">",">=","===","!=="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"boolLit","f":[{"n":"value","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","join","slice","copyWithin","fill","toReversed","with","get","toArray","byteLength","buffer","subarray","sortNumeric","sortCompare","setFrom","setFromDyn","toString","toStringVar","readNum","writeNum","readNumVar","writeNumVar","equals","compareBuf","lastIndexOf","indexOfNum","lastIndexOfNum","includesNum","indexOfElem","lastIndexOfElem","includesElem","fillNum","fillStr","fillElem","copy","swap16","swap32","swap64","writeStr","byteOffset","dataViewNew","dvGetUint8","dvGetInt8","dvGetUint16","dvGetInt16","dvGetUint32","dvGetInt32","dvGetFloat16","dvGetFloat32","dvGetFloat64","dvGetBigUint64Number","dvGetBigInt64Number","dvSetUint8","dvSetInt8","dvSetUint16","dvSetInt16","dvSetUint32","dvSetInt32","dvSetFloat16","dvSetFloat32","dvSetFloat64"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"invalidNaN","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bytesNew","f":[{"n":"source","d":{"r":"IrExpr","n":true}},{"n":"from","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"call","f":[{"n":"callee","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"callValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"untyped","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtNarrow","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtTest","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"test","d":{"k":"string","e":["string","number","boolean","object","dynamic","instanceof"]}},{"n":"className","o":true,"d":{"k":"string","u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtToDyn","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"chainRecv","f":[{"n":"id","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"classRef","f":[{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"captures","o":true,"d":{"r":"T8","u":true}}]},{"k":"closure","f":[{"n":"fnName","d":{"k":"string"}},{"n":"captures","d":{"r":"T8"}},{"n":"adapts","o":true,"d":{"k":"boolean","u":true}},{"n":"length","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"constCell","f":[{"n":"numbers","o":true,"d":{"r":"T16","u":true}},{"n":"strings","o":true,"d":{"r":"T8","u":true}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"downcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynArrLit","f":[{"n":"elems","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCall","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"spreads","o":true,"d":{"r":"T71","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"preserveRefs","o":true,"d":{"k":"boolean","u":true}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"shared","o":true,"d":{"k":"boolean","u":true}},{"n":"keyIdentity","o":true,"d":{"k":"boolean","u":true}},{"n":"exact","o":true,"d":{"k":"boolean","u":true}},{"n":"partialView","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredSite","o":true,"d":{"k":"string","u":true}},{"n":"origin","o":true,"d":{"k":"number","u":true}},{"n":"pathIndex","o":true,"d":{"k":"number","u":true}},{"n":"pathKey","o":true,"d":{"k":"string","u":true}},{"n":"kindProven","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynDestrCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"spelling","d":{"k":"string"}},{"n":"firstProp","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynFrom","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"liveRef","o":true,"d":{"k":"boolean","u":true}},{"n":"fnName","o":true,"d":{"k":"string","u":true}},{"n":"fnNameMainThreadOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"fnLength","o":true,"d":{"k":"number","u":true}}]},{"k":"dynHasKey","f":[{"n":"key","d":{"k":"string"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynInvoke","f":[{"n":"recv","d":{"r":"IrExpr"}},{"n":"method","d":{"k":"string"}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynIterN","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"count","d":{"k":"number"}},{"n":"notIterableMessage","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynKeyGet","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynObjLit","f":[{"n":"fields","o":true,"d":{"r":"T72","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynScalarEq","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynTest","f":[{"n":"test","d":{"k":"string","e":["string","number","bigint","boolean","symbol","undefined","object","function","array","bytes","promise","buffer","nullish","null","truthy","error","classCapsule","funcKind"]}},{"n":"bytesElem","o":true,"d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"],"u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ffiCall","f":[{"n":"import","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldAbsent","f":[{"n":"unionId","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldIncDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"fieldDyn","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genResume","f":[{"n":"mode","d":{"k":"string","e":["return","throw","next","step","value","close","delegate"]}},{"n":"gen","d":{"r":"IrExpr"}},{"n":"arg","d":{"r":"IrExpr","n":true}},{"n":"rawResult","o":true,"d":{"r":"T73","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"incDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOfValue","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"classValue","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"intrinsic","f":[{"n":"name","d":{"k":"string","e":["console.log","console.error","console.trace","promise.race","promise.all","promise.allSettled","promise.any","promise.reject","promise.resolve","module.await","module.tdzCheck","threads.publish","region.create","region.enter","region.leave","region.release","itable.open","itable.find","itable.insert","itable.value","itable.size","slots.get","slots.has","slots.set","slots.delete","par.into","par.reduce","par.for"]}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"jsonStringify","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"indent","o":true,"d":{"k":"string","u":true}},{"n":"circular","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"libCall","f":[{"n":"fn","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"prototypeIdentityOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"realTimer","o":true,"d":{"k":"boolean","u":true}},{"n":"assertOptions","o":true,"d":{"r":"T74","u":true}},{"n":"bindsThis","o":true,"d":{"k":"boolean","u":true}},{"n":"namedKey","o":true,"d":{"k":"boolean","u":true}}]},{"k":"logical","f":[{"n":"op","d":{"k":"string","e":["&&","||"]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapIntrinsic","f":[{"n":"method","d":{"k":"string","e":["set","clone","keySet","valueSet","get","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterValue","iterEnter","iterExit"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapNew","f":[{"n":"seed","o":true,"d":{"r":"T75","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"moduleNsRef","f":[{"n":"moduleId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"esmNamespace","o":true,"d":{"k":"boolean","u":true}}]},{"k":"new","f":[{"n":"className","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newPromise","f":[{"n":"executor","d":{"r":"IrExpr"}},{"n":"resolves","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"nullish","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"numLit","f":[{"n":"value","d":{"k":"number"}},{"n":"spelling","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"optChain","f":[{"n":"id","d":{"k":"string"}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"orDefault","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"retag","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseVoidWiden","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseWithResolvers","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordClone","f":[{"n":"source","d":{"r":"IrExpr"}},{"n":"overrides","d":{"r":"T76"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"missNaN","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordLit","f":[{"n":"fields","d":{"r":"T77"}},{"n":"nullProto","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordNullProto","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfKeys","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexIntrinsic","f":[{"n":"method","d":{"k":"string","e":["split","toString","test","match","exec","execGroups","execSpans","matchGroups","lastIndex","matchAll","matchAllCaptures","matchAllInto","matchAllCapturesInto","search","source","flags","replace","replaceAll"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexLit","f":[{"n":"pattern","d":{"k":"string"}},{"n":"flags","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"selfRef","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"seqExpr","f":[{"n":"stmts","d":{"r":"T21"}},{"n":"result","d":{"r":"IrExpr"}},{"n":"generatorDelegate","o":true,"d":{"k":"boolean","u":true}},{"n":"diverges","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setIntrinsic","f":[{"n":"method","d":{"k":"string","e":["clone","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterEnter","iterExit","add","toArray"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setNew","f":[{"n":"seed","o":true,"d":{"r":"IrExpr","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strCmp","f":[{"n":"op","d":{"k":"string","e":["<","<=",">",">="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strConcat","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strEq","f":[{"n":"negated","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","slice","charCodeAt","charAt","startsWith","endsWith","substring","repeat","trim","trimStart","trimEnd","split","padStart","padEnd","toLowerCase","toUpperCase","normalize","isWellFormed","toWellFormed","byteLength","cpAtByte"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strLit","f":[{"n":"value","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"templateStrings","f":[{"n":"key","d":{"k":"string"}},{"n":"cooked","d":{"r":"T8"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ternary","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"IrExpr"}},{"n":"else_","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toBool","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toString","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unary","f":[{"n":"op","d":{"k":"string","e":["-","!","~"]}},{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionDisc","f":[{"n":"unionId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"negated","d":{"k":"boolean"}},{"n":"sameValue","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionFuncEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"union","d":{"r":"IrExpr"}},{"n":"func","d":{"r":"IrExpr"}},{"n":"negated","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionIsTag","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"negated","d":{"k":"boolean"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionKeyGet","f":[{"n":"unionId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionNarrow","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionRetype","f":[{"n":"fromId","d":{"k":"string"}},{"n":"unionId","d":{"k":"string"}},{"n":"tags","d":{"r":"T16"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionWrap","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unitLit","f":[{"n":"unit","d":{"k":"string","e":["undefined","null"]}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"upcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varRef","f":[{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewSource","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"virtualCall","f":[{"n":"className","d":{"k":"string"}},{"n":"method","d":{"k":"string"}},{"n":"args","d":{"r":"T70"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"targets","o":true,"d":{"r":"T8","u":true}}]},{"k":"yieldExpr","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"delegated","o":true,"d":{"k":"boolean","u":true}},{"n":"captureCompletion","o":true,"d":{"r":"T78","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T59":{"t":"array","i":{"r":"T79"}},"T60":{"t":"object","f":[{"n":"member","d":{"k":"string"}},{"n":"helper","d":{"k":"string"}}]},"T61":{"t":"arms","a":[{"t":"key:globalId","d":{"r":"T80"}},{"t":"key:wellKnown","d":{"r":"T81"}},{"t":"key:registry","d":{"r":"T82"}}]},"T62":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}}]},"IrRecordField":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}}]},"T64":{"t":"array","i":{"r":"T83"}},"T65":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"sha256","d":{"k":"string"}},{"n":"placeholder","o":true,"d":{"k":"boolean","u":true}},{"n":"generated","o":true,"d":{"k":"string","u":true}}]},"T66":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"target","d":{"k":"string"}}]},"IrFfiParam":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","mutable-bytes"]}},{"t":"key:context","d":{"r":"IrFfiContextParam"}},{"t":"key:callback.id","d":{"r":"IrFfiCallbackParam"}},{"t":"key:callback.release","d":{"r":"IrFfiReleaseParam"}}]},"T68":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","bool","bytes","cstring"]}},"T69":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","i64","u64","bool","bytes","cstring"]}},"T70":{"t":"array","i":{"r":"IrExpr"}},"T71":{"t":"array","i":{"r":"T87"}},"T72":{"t":"array","i":{"r":"T88"}},"T73":{"t":"object","f":[{"n":"record","d":{"r":"IrType"}}]},"T74":{"t":"object","f":[{"n":"diff","o":true,"d":{"k":"string","e":["full"],"u":true}},{"n":"skipPrototype","o":true,"d":{"k":"boolean","u":true}}]},"T75":{"t":"array","i":{"r":"T89"}},"T76":{"t":"array","i":{"r":"T90"}},"T77":{"t":"array","i":{"r":"T91"}},"T78":{"t":"object","f":[{"n":"returnType","d":{"r":"IrType"}}]},"T79":{"t":"object","f":[{"n":"test","d":{"r":"IrExpr","n":true}},{"n":"body","d":{"r":"T21"}}]},"T80":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"globalId","d":{"k":"string"}}]},"T81":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"wellKnown","d":{"k":"string"}}]},"T82":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"registry","d":{"k":"string"}}]},"T83":{"t":"object","f":[{"n":"tag","d":{"k":"number"}},{"n":"values","d":{"r":"T92"}}]},"IrFfiContextParam":{"t":"object","f":[{"n":"context","d":{"k":"string"}}]},"IrFfiCallbackParam":{"t":"object","f":[{"n":"callback","d":{"r":"T93"}}]},"IrFfiReleaseParam":{"t":"object","f":[{"n":"callback","d":{"r":"T94"}}]},"T87":{"t":"object","f":[{"n":"arg","d":{"k":"number"}},{"n":"what","d":{"k":"string"}}]},"T88":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T89":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T90":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}}]},"T91":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflow","o":true,"d":{"k":"boolean","u":true}}]},"T92":{"t":"array","i":{"r":"T95"}},"T93":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"params","d":{"r":"T96"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}},{"n":"lifetime","d":{"k":"string","e":["call","retained"]}},{"n":"invoke","d":{"k":"string","e":["script-thread","foreign"]}}]},"T94":{"t":"object","f":[{"n":"release","d":{"k":"string"}},{"n":"params","d":{"r":"T96"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}}]},"T95":{"t":"arms","a":[{"t":"string","d":{"k":"string"}},{"t":"number","d":{"k":"number"}},{"t":"boolean","d":{"k":"boolean"}}]},"T96":{"t":"array","i":{"r":"T97"}},"T97":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","cstring"]}},{"t":"object","d":{"r":"IrFfiContextParam"}}]}};
 
 function encIrModule(w: IrWriter, v: IrModule): void {
   w.keys(Object.keys(v), KEYS0);
@@ -733,8 +736,18 @@ function encIrLibSection(w: IrWriter, v: IrLibSection): void {
     w.byte(1);
     encT32(w, v.callbacks);
   }
-  encT33(w, v.exports);
-  encT34(w, v.trapOverlays);
+  if (v.hostLoop === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    encIrLibHostLoop(w, v.hostLoop);
+  }
+  if (v.hostOperations === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    encT8(w, v.hostOperations);
+  }
+  encT34(w, v.exports);
+  encT35(w, v.trapOverlays);
   if (v.identity === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -751,10 +764,12 @@ function decIrLibSection(r: IrReader): IrLibSection {
   const f6 = r.bool();
   const f7 = r.tag(2, "IrModule.lib.callbackRegisterSymbol") === 0 ? undefined : r.str();
   const f8 = r.tag(2, "IrModule.lib.callbacks") === 0 ? undefined : decT32(r);
-  const f9 = decT33(r);
-  const f10 = decT34(r);
-  const f11 = r.tag(2, "IrModule.lib.identity") === 0 ? undefined : decIrLibIdentity(r);
-  const o: IrLibSection = { profileName: f0, prefix: f1, initSymbol: f2, sinkRegisterSymbol: f3, collectSymbol: f4, resultResetSymbol: f5, threadInstances: f6, ...(f7 !== undefined ? { callbackRegisterSymbol: f7 } : {}), ...(f8 !== undefined ? { callbacks: f8 } : {}), exports: f9, trapOverlays: f10, ...(f11 !== undefined ? { identity: f11 } : {}) };
+  const f9 = r.tag(2, "IrModule.lib.hostLoop") === 0 ? undefined : decIrLibHostLoop(r);
+  const f10 = r.tag(2, "IrModule.lib.hostOperations") === 0 ? undefined : decT8(r);
+  const f11 = decT34(r);
+  const f12 = decT35(r);
+  const f13 = r.tag(2, "IrModule.lib.identity") === 0 ? undefined : decIrLibIdentity(r);
+  const o: IrLibSection = { profileName: f0, prefix: f1, initSymbol: f2, sinkRegisterSymbol: f3, collectSymbol: f4, resultResetSymbol: f5, threadInstances: f6, ...(f7 !== undefined ? { callbackRegisterSymbol: f7 } : {}), ...(f8 !== undefined ? { callbacks: f8 } : {}), ...(f9 !== undefined ? { hostLoop: f9 } : {}), ...(f10 !== undefined ? { hostOperations: f10 } : {}), exports: f11, trapOverlays: f12, ...(f13 !== undefined ? { identity: f13 } : {}) };
   return o;
 }
 
@@ -992,7 +1007,7 @@ function encIrType(w: IrWriter, v: IrType): void {
     case "func": {
       w.length(19);
       w.keys(Object.keys(v), KEYS24);
-      encT39(w, v.params);
+      encT40(w, v.params);
       encIrType(w, v.ret);
       if (v.rest === undefined) w.byte(0);
       else {
@@ -1054,142 +1069,152 @@ function encIrType(w: IrWriter, v: IrType): void {
       w.keys(Object.keys(v), KEYS30);
       return;
     }
-    case "jsval": {
+    case "i64": {
       w.length(26);
       w.keys(Object.keys(v), KEYS31);
       return;
     }
-    case "map": {
+    case "jsval": {
       w.length(27);
       w.keys(Object.keys(v), KEYS32);
+      return;
+    }
+    case "map": {
+      w.length(28);
+      w.keys(Object.keys(v), KEYS33);
       encIrType(w, v.key);
       encIrType(w, v.value);
       return;
     }
     case "mkdtempResult": {
-      w.length(28);
-      w.keys(Object.keys(v), KEYS33);
+      w.length(29);
+      w.keys(Object.keys(v), KEYS34);
       return;
     }
     case "moduleNs": {
-      w.length(29);
-      w.keys(Object.keys(v), KEYS34);
+      w.length(30);
+      w.keys(Object.keys(v), KEYS35);
       w.str(v.moduleId);
       return;
     }
     case "netServer": {
-      w.length(30);
-      w.keys(Object.keys(v), KEYS35);
-      return;
-    }
-    case "netSocket": {
       w.length(31);
       w.keys(Object.keys(v), KEYS36);
       return;
     }
-    case "nullT": {
+    case "netSocket": {
       w.length(32);
       w.keys(Object.keys(v), KEYS37);
       return;
     }
-    case "object": {
+    case "nullT": {
       w.length(33);
       w.keys(Object.keys(v), KEYS38);
+      return;
+    }
+    case "object": {
+      w.length(34);
+      w.keys(Object.keys(v), KEYS39);
       w.str(v.className);
       return;
     }
     case "procStream": {
-      w.length(34);
-      w.keys(Object.keys(v), KEYS39);
+      w.length(35);
+      w.keys(Object.keys(v), KEYS40);
       return;
     }
     case "promise": {
-      w.length(35);
-      w.keys(Object.keys(v), KEYS40);
+      w.length(36);
+      w.keys(Object.keys(v), KEYS41);
       encIrType(w, v.inner);
       return;
     }
     case "record": {
-      w.length(36);
-      w.keys(Object.keys(v), KEYS41);
+      w.length(37);
+      w.keys(Object.keys(v), KEYS42);
       w.str(v.shapeId);
       return;
     }
     case "regex": {
-      w.length(37);
-      w.keys(Object.keys(v), KEYS42);
-      return;
-    }
-    case "searchParams": {
       w.length(38);
       w.keys(Object.keys(v), KEYS43);
       return;
     }
-    case "secureCtx": {
+    case "searchParams": {
       w.length(39);
       w.keys(Object.keys(v), KEYS44);
       return;
     }
-    case "set": {
+    case "secureCtx": {
       w.length(40);
       w.keys(Object.keys(v), KEYS45);
+      return;
+    }
+    case "set": {
+      w.length(41);
+      w.keys(Object.keys(v), KEYS46);
       encIrType(w, v.elem);
       return;
     }
     case "spawnRes": {
-      w.length(41);
-      w.keys(Object.keys(v), KEYS46);
-      return;
-    }
-    case "statWatcher": {
       w.length(42);
       w.keys(Object.keys(v), KEYS47);
       return;
     }
-    case "stats": {
+    case "statWatcher": {
       w.length(43);
       w.keys(Object.keys(v), KEYS48);
       return;
     }
-    case "string": {
+    case "stats": {
       w.length(44);
       w.keys(Object.keys(v), KEYS49);
       return;
     }
-    case "symbol": {
+    case "string": {
       w.length(45);
       w.keys(Object.keys(v), KEYS50);
       return;
     }
-    case "testCtx": {
+    case "symbol": {
       w.length(46);
       w.keys(Object.keys(v), KEYS51);
       return;
     }
-    case "undefinedT": {
+    case "testCtx": {
       w.length(47);
       w.keys(Object.keys(v), KEYS52);
       return;
     }
-    case "union": {
+    case "u64": {
       w.length(48);
       w.keys(Object.keys(v), KEYS53);
-      w.str(v.unionId);
       return;
     }
-    case "url": {
+    case "undefinedT": {
       w.length(49);
       w.keys(Object.keys(v), KEYS54);
       return;
     }
-    case "void": {
+    case "union": {
       w.length(50);
       w.keys(Object.keys(v), KEYS55);
+      w.str(v.unionId);
+      return;
+    }
+    case "url": {
+      w.length(51);
+      w.keys(Object.keys(v), KEYS56);
+      return;
+    }
+    case "void": {
+      w.length(52);
+      w.keys(Object.keys(v), KEYS57);
       return;
     }
     case "watchEvents": {
-      w.length(51);
-      w.keys(Object.keys(v), KEYS56);
+      w.length(53);
+      w.keys(Object.keys(v), KEYS58);
       return;
     }
   }
@@ -1278,7 +1303,7 @@ function decIrType(r: IrReader): IrType {
       return o;
     }
     case 19: {
-      const f0 = decT39(r);
+      const f0 = decT40(r);
       const f1 = decIrType(r);
       const f2 = r.tag(2, "IrFunction.returnType<func>.rest") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrType, { kind: "func" }>["rest"]>);
       const f3 = r.tag(2, "IrFunction.returnType<func>.restAbi") === 0 ? undefined : (r.str() as NonNullable<Extract<IrType, { kind: "func" }>["restAbi"]>);
@@ -1316,114 +1341,122 @@ function decIrType(r: IrReader): IrType {
       return o;
     }
     case 26: {
-      const o: Extract<IrType, { kind: "jsval" }> = { kind: "jsval" };
+      const o: Extract<IrType, { kind: "i64" }> = { kind: "i64" };
       return o;
     }
     case 27: {
+      const o: Extract<IrType, { kind: "jsval" }> = { kind: "jsval" };
+      return o;
+    }
+    case 28: {
       const f0 = decIrType(r);
       const f1 = decIrType(r);
       const o: Extract<IrType, { kind: "map" }> = { kind: "map", key: f0, value: f1 };
       return o;
     }
-    case 28: {
+    case 29: {
       const o: Extract<IrType, { kind: "mkdtempResult" }> = { kind: "mkdtempResult" };
       return o;
     }
-    case 29: {
+    case 30: {
       const f0 = r.str();
       const o: Extract<IrType, { kind: "moduleNs" }> = { kind: "moduleNs", moduleId: f0 };
       return o;
     }
-    case 30: {
+    case 31: {
       const o: Extract<IrType, { kind: "netServer" }> = { kind: "netServer" };
       return o;
     }
-    case 31: {
+    case 32: {
       const o: Extract<IrType, { kind: "netSocket" }> = { kind: "netSocket" };
       return o;
     }
-    case 32: {
+    case 33: {
       const o: Extract<IrType, { kind: "nullT" }> = { kind: "nullT" };
       return o;
     }
-    case 33: {
+    case 34: {
       const f0 = r.str();
       const o: Extract<IrType, { kind: "object" }> = { kind: "object", className: f0 };
       return o;
     }
-    case 34: {
+    case 35: {
       const o: Extract<IrType, { kind: "procStream" }> = { kind: "procStream" };
       return o;
     }
-    case 35: {
+    case 36: {
       const f0 = decIrType(r);
       const o: Extract<IrType, { kind: "promise" }> = { kind: "promise", inner: f0 };
       return o;
     }
-    case 36: {
+    case 37: {
       const f0 = r.str();
       const o: Extract<IrType, { kind: "record" }> = { kind: "record", shapeId: f0 };
       return o;
     }
-    case 37: {
+    case 38: {
       const o: Extract<IrType, { kind: "regex" }> = { kind: "regex" };
       return o;
     }
-    case 38: {
+    case 39: {
       const o: Extract<IrType, { kind: "searchParams" }> = { kind: "searchParams" };
       return o;
     }
-    case 39: {
+    case 40: {
       const o: Extract<IrType, { kind: "secureCtx" }> = { kind: "secureCtx" };
       return o;
     }
-    case 40: {
+    case 41: {
       const f0 = decIrType(r);
       const o: Extract<IrType, { kind: "set" }> = { kind: "set", elem: f0 };
       return o;
     }
-    case 41: {
+    case 42: {
       const o: Extract<IrType, { kind: "spawnRes" }> = { kind: "spawnRes" };
       return o;
     }
-    case 42: {
+    case 43: {
       const o: Extract<IrType, { kind: "statWatcher" }> = { kind: "statWatcher" };
       return o;
     }
-    case 43: {
+    case 44: {
       const o: Extract<IrType, { kind: "stats" }> = { kind: "stats" };
       return o;
     }
-    case 44: {
+    case 45: {
       const o: Extract<IrType, { kind: "string" }> = { kind: "string" };
       return o;
     }
-    case 45: {
+    case 46: {
       const o: Extract<IrType, { kind: "symbol" }> = { kind: "symbol" };
       return o;
     }
-    case 46: {
+    case 47: {
       const o: Extract<IrType, { kind: "testCtx" }> = { kind: "testCtx" };
       return o;
     }
-    case 47: {
+    case 48: {
+      const o: Extract<IrType, { kind: "u64" }> = { kind: "u64" };
+      return o;
+    }
+    case 49: {
       const o: Extract<IrType, { kind: "undefinedT" }> = { kind: "undefinedT" };
       return o;
     }
-    case 48: {
+    case 50: {
       const f0 = r.str();
       const o: Extract<IrType, { kind: "union" }> = { kind: "union", unionId: f0 };
       return o;
     }
-    case 49: {
+    case 51: {
       const o: Extract<IrType, { kind: "url" }> = { kind: "url" };
       return o;
     }
-    case 50: {
+    case 52: {
       const o: Extract<IrType, { kind: "void" }> = { kind: "void" };
       return o;
     }
-    case 51: {
+    case 53: {
       const o: Extract<IrType, { kind: "watchEvents" }> = { kind: "watchEvents" };
       return o;
     }
@@ -1447,13 +1480,13 @@ function decT19(r: IrReader): NonNullable<IrFunction["locals"]> {
 function encT20(w: IrWriter, v: NonNullable<IrFunction["classCaptures"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT41(w, item);
+    encT42(w, item);
   }
 }
 function decT20(r: IrReader): NonNullable<IrFunction["classCaptures"]> {
   const length = r.length();
   const out: NonNullable<IrFunction["classCaptures"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT41(r));
+  for (let i = 0; i < length; i++) out.push(decT42(r));
   return out;
 }
 
@@ -1471,7 +1504,7 @@ function decT21(r: IrReader): NonNullable<IrFunction["body"]> {
 }
 
 function encSrcLoc(w: IrWriter, v: SrcLoc): void {
-  w.keys(Object.keys(v), KEYS57);
+  w.keys(Object.keys(v), KEYS59);
   w.file(v.file);
   w.num(v.start);
   w.num(v.end);
@@ -1485,10 +1518,10 @@ function decSrcLoc(r: IrReader): SrcLoc {
 }
 
 function encT23(w: IrWriter, v: NonNullable<IrFunction["generator"]>): void {
-  w.keys(Object.keys(v), KEYS58);
+  w.keys(Object.keys(v), KEYS60);
   encIrType(w, v.yieldT);
   encIrType(w, v.nextT);
-  encT43(w, v.resultType);
+  encT44(w, v.resultType);
   if (v.closesSource === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -1513,7 +1546,7 @@ function encT23(w: IrWriter, v: NonNullable<IrFunction["generator"]>): void {
 function decT23(r: IrReader): NonNullable<IrFunction["generator"]> {
   const f0 = decIrType(r);
   const f1 = decIrType(r);
-  const f2 = decT43(r);
+  const f2 = decT44(r);
   const f3 = r.tag(2, "IrFunction.generator.closesSource") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<IrFunction["generator"]>["closesSource"]>);
   const f4 = r.tag(2, "IrFunction.generator.tag") === 0 ? undefined : r.str();
   const f5 = r.tag(2, "IrFunction.generator.inheritsTag") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<IrFunction["generator"]>["inheritsTag"]>);
@@ -1523,7 +1556,7 @@ function decT23(r: IrReader): NonNullable<IrFunction["generator"]> {
 }
 
 function encIrClassDef(w: IrWriter, v: IrClassDef): void {
-  w.keys(Object.keys(v), KEYS59);
+  w.keys(Object.keys(v), KEYS61);
   w.str(v.name);
   if (v.localCaptures === undefined) w.byte(0);
   else {
@@ -1573,7 +1606,7 @@ function encIrClassDef(w: IrWriter, v: IrClassDef): void {
   if (v.viewAccessors === undefined) w.byte(0);
   else {
     w.byte(1);
-    encT44(w, v.viewAccessors);
+    encT45(w, v.viewAccessors);
   }
   if (v.tracksOwnFields === undefined) w.byte(0);
   else {
@@ -1594,7 +1627,7 @@ function encIrClassDef(w: IrWriter, v: IrClassDef): void {
   if (v.symbolFields === undefined) w.byte(0);
   else {
     w.byte(1);
-    encT45(w, v.symbolFields);
+    encT46(w, v.symbolFields);
   }
   if (v.runtime === undefined) w.byte(0);
   else {
@@ -1621,7 +1654,7 @@ function encIrClassDef(w: IrWriter, v: IrClassDef): void {
     w.byte(1);
     w.str(v.base);
   }
-  encT46(w, v.fields);
+  encT47(w, v.fields);
   if (v.methods === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -1660,17 +1693,17 @@ function decIrClassDef(r: IrReader): IrClassDef {
   const f7 = r.tag(2, "IrModule.classes[].prototypeDataHelper") === 0 ? undefined : r.str();
   const f8 = r.tag(2, "IrModule.classes[].instancePrototypeHelper") === 0 ? undefined : r.str();
   const f9 = r.tag(2, "IrModule.classes[].stringTagHelper") === 0 ? undefined : r.str();
-  const f10 = r.tag(2, "IrModule.classes[].viewAccessors") === 0 ? undefined : decT44(r);
+  const f10 = r.tag(2, "IrModule.classes[].viewAccessors") === 0 ? undefined : decT45(r);
   const f11 = r.tag(2, "IrModule.classes[].tracksOwnFields") === 0 ? undefined : r.bool();
   const f12 = r.tag(3, "IrModule.classes[].errorNameAfter") === 0 ? undefined : r.lastTag === 1 ? null : r.str();
   const f13 = r.tag(2, "IrModule.classes[].errorBagOrder") === 0 ? undefined : r.bool();
-  const f14 = r.tag(2, "IrModule.classes[].symbolFields") === 0 ? undefined : decT45(r);
+  const f14 = r.tag(2, "IrModule.classes[].symbolFields") === 0 ? undefined : decT46(r);
   const f15 = r.tag(2, "IrModule.classes[].runtime") === 0 ? undefined : (r.bool() as NonNullable<IrClassDef["runtime"]>);
   const f16 = r.tag(2, "IrModule.classes[].arrayElem") === 0 ? undefined : decIrType(r);
   const f17 = r.tag(2, "IrModule.classes[].arrayFields") === 0 ? undefined : r.str();
   const f18 = r.tag(2, "IrModule.classes[].arraySpecies") === 0 ? undefined : r.str();
   const f19 = r.tag(2, "IrModule.classes[].base") === 0 ? undefined : r.str();
-  const f20 = decT46(r);
+  const f20 = decT47(r);
   const f21 = r.tag(2, "IrModule.classes[].methods") === 0 ? undefined : decT8(r);
   const f22 = r.tag(2, "IrModule.classes[].prototypeNames") === 0 ? undefined : decT8(r);
   const f23 = r.tag(2, "IrModule.classes[].abstract") === 0 ? undefined : (r.bool() as NonNullable<IrClassDef["abstract"]>);
@@ -1682,7 +1715,7 @@ function decIrClassDef(r: IrReader): IrClassDef {
 }
 
 function encIrGlobal(w: IrWriter, v: IrGlobal): void {
-  w.keys(Object.keys(v), KEYS60);
+  w.keys(Object.keys(v), KEYS62);
   w.str(v.id);
   w.str(v.name);
   encIrType(w, v.type);
@@ -1716,9 +1749,9 @@ function decIrGlobal(r: IrReader): IrGlobal {
 }
 
 function encIrRecordShape(w: IrWriter, v: IrRecordShape): void {
-  w.keys(Object.keys(v), KEYS61);
+  w.keys(Object.keys(v), KEYS63);
   w.str(v.id);
-  encT48(w, v.fields);
+  encT49(w, v.fields);
   if (v.tuple === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -1747,26 +1780,26 @@ function encIrRecordShape(w: IrWriter, v: IrRecordShape): void {
   if (v.orderVariants === undefined) w.byte(0);
   else {
     w.byte(1);
-    encT49(w, v.orderVariants);
+    encT50(w, v.orderVariants);
   }
 }
 function decIrRecordShape(r: IrReader): IrRecordShape {
   const f0 = r.str();
-  const f1 = decT48(r);
+  const f1 = decT49(r);
   const f2 = r.tag(2, "IrModule.records[].tuple") === 0 ? undefined : (r.bool() as NonNullable<IrRecordShape["tuple"]>);
   const f3 = r.tag(2, "IrModule.records[].indexValue") === 0 ? undefined : decIrType(r);
   const f4 = r.tag(2, "IrModule.records[].freezable") === 0 ? undefined : (r.bool() as NonNullable<IrRecordShape["freezable"]>);
   const f5 = r.tag(2, "IrModule.records[].declaredOrder") === 0 ? undefined : decT8(r);
   const f6 = r.tag(2, "IrModule.records[].accessorOrder") === 0 ? undefined : decT8(r);
-  const f7 = r.tag(2, "IrModule.records[].orderVariants") === 0 ? undefined : decT49(r);
+  const f7 = r.tag(2, "IrModule.records[].orderVariants") === 0 ? undefined : decT50(r);
   const o: IrRecordShape = { id: f0, fields: f1, ...(f2 !== undefined ? { tuple: f2 } : {}), ...(f3 !== undefined ? { indexValue: f3 } : {}), ...(f4 !== undefined ? { freezable: f4 } : {}), ...(f5 !== undefined ? { declaredOrder: f5 } : {}), ...(f6 !== undefined ? { accessorOrder: f6 } : {}), ...(f7 !== undefined ? { orderVariants: f7 } : {}) };
   return o;
 }
 
 function encIrUnionDef(w: IrWriter, v: IrUnionDef): void {
-  w.keys(Object.keys(v), KEYS62);
+  w.keys(Object.keys(v), KEYS64);
   w.str(v.id);
-  encT39(w, v.arms);
+  encT40(w, v.arms);
   if (v.discriminant === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -1775,14 +1808,14 @@ function encIrUnionDef(w: IrWriter, v: IrUnionDef): void {
 }
 function decIrUnionDef(r: IrReader): IrUnionDef {
   const f0 = r.str();
-  const f1 = decT39(r);
+  const f1 = decT40(r);
   const f2 = r.tag(2, "IrModule.unions[].discriminant") === 0 ? undefined : decIrUnionDiscriminant(r);
   const o: IrUnionDef = { id: f0, arms: f1, ...(f2 !== undefined ? { discriminant: f2 } : {}) };
   return o;
 }
 
 function encT28(w: IrWriter, v: NonNullable<NonNullable<IrModule["inferredFactFiles"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS63);
+  w.keys(Object.keys(v), KEYS65);
   w.file(v.file);
   w.str(v.pkg);
 }
@@ -1794,7 +1827,7 @@ function decT28(r: IrReader): NonNullable<NonNullable<IrModule["inferredFactFile
 }
 
 function encIrRecordLink(w: IrWriter, v: IrRecordLink): void {
-  w.keys(Object.keys(v), KEYS64);
+  w.keys(Object.keys(v), KEYS66);
   w.num(v.pair);
   w.str(v.from);
   w.str(v.to);
@@ -1810,10 +1843,10 @@ function decIrRecordLink(r: IrReader): IrRecordLink {
 }
 
 function encIrNodeIslandModules(w: IrWriter, v: IrNodeIslandModules): void {
-  w.keys(Object.keys(v), KEYS65);
+  w.keys(Object.keys(v), KEYS67);
   w.str(v.root);
-  encT51(w, v.files);
-  encT52(w, v.links);
+  encT52(w, v.files);
+  encT53(w, v.links);
   if (v.location === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -1822,15 +1855,15 @@ function encIrNodeIslandModules(w: IrWriter, v: IrNodeIslandModules): void {
 }
 function decIrNodeIslandModules(r: IrReader): IrNodeIslandModules {
   const f0 = r.str();
-  const f1 = decT51(r);
-  const f2 = decT52(r);
+  const f1 = decT52(r);
+  const f2 = decT53(r);
   const f3 = r.tag(2, "IrModule.nodeIsland.modules.location") === 0 ? undefined : r.str();
   const o: IrNodeIslandModules = { root: f0, files: f1, links: f2, ...(f3 !== undefined ? { location: f3 } : {}) };
   return o;
 }
 
 function encIrFfiImport(w: IrWriter, v: IrFfiImport): void {
-  w.keys(Object.keys(v), KEYS66);
+  w.keys(Object.keys(v), KEYS68);
   w.str(v.name);
   w.str(v.symbol);
   if (v.library === undefined) w.byte(0);
@@ -1848,7 +1881,7 @@ function encIrFfiImport(w: IrWriter, v: IrFfiImport): void {
     w.byte(1);
     w.str(v.callbackTarget);
   }
-  encT53(w, v.params);
+  encT54(w, v.params);
   w.str(v.returns);
 }
 function decIrFfiImport(r: IrReader): IrFfiImport {
@@ -1857,7 +1890,7 @@ function decIrFfiImport(r: IrReader): IrFfiImport {
   const f2 = r.tag(2, "IrModule.ffiImports[].library") === 0 ? undefined : r.str();
   const f3 = r.tag(2, "IrModule.ffiImports[].callbackOperation") === 0 ? undefined : (r.str() as NonNullable<IrFfiImport["callbackOperation"]>);
   const f4 = r.tag(2, "IrModule.ffiImports[].callbackTarget") === 0 ? undefined : r.str();
-  const f5 = decT53(r);
+  const f5 = decT54(r);
   const f6 = (r.str() as NonNullable<IrFfiImport["returns"]>);
   const o: IrFfiImport = { name: f0, symbol: f1, ...(f2 !== undefined ? { library: f2 } : {}), ...(f3 !== undefined ? { callbackOperation: f3 } : {}), ...(f4 !== undefined ? { callbackTarget: f4 } : {}), params: f5, returns: f6 };
   return o;
@@ -1876,26 +1909,68 @@ function decT32(r: IrReader): NonNullable<IrLibSection["callbacks"]> {
   return out;
 }
 
-function encT33(w: IrWriter, v: NonNullable<IrLibSection["exports"]>): void {
+function encIrLibHostLoop(w: IrWriter, v: IrLibHostLoop): void {
+  w.keys(Object.keys(v), KEYS69);
+  w.str(v.initSymbol);
+  w.str(v.stepSymbol);
+  w.str(v.nextDeadlineSymbol);
+  w.str(v.pollFdsSymbol);
+  if (v.waitHandlesSymbol === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.str(v.waitHandlesSymbol);
+  }
+  w.str(v.shutdownSymbol);
+  if (v.opResolveSymbol === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.str(v.opResolveSymbol);
+  }
+  if (v.opRejectSymbol === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.str(v.opRejectSymbol);
+  }
+  if (v.opCancelSymbol === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.str(v.opCancelSymbol);
+  }
+}
+function decIrLibHostLoop(r: IrReader): IrLibHostLoop {
+  const f0 = r.str();
+  const f1 = r.str();
+  const f2 = r.str();
+  const f3 = r.str();
+  const f4 = r.tag(2, "IrModule.lib.hostLoop.waitHandlesSymbol") === 0 ? undefined : r.str();
+  const f5 = r.str();
+  const f6 = r.tag(2, "IrModule.lib.hostLoop.opResolveSymbol") === 0 ? undefined : r.str();
+  const f7 = r.tag(2, "IrModule.lib.hostLoop.opRejectSymbol") === 0 ? undefined : r.str();
+  const f8 = r.tag(2, "IrModule.lib.hostLoop.opCancelSymbol") === 0 ? undefined : r.str();
+  const o: IrLibHostLoop = { initSymbol: f0, stepSymbol: f1, nextDeadlineSymbol: f2, pollFdsSymbol: f3, ...(f4 !== undefined ? { waitHandlesSymbol: f4 } : {}), shutdownSymbol: f5, ...(f6 !== undefined ? { opResolveSymbol: f6 } : {}), ...(f7 !== undefined ? { opRejectSymbol: f7 } : {}), ...(f8 !== undefined ? { opCancelSymbol: f8 } : {}) };
+  return o;
+}
+
+function encT34(w: IrWriter, v: NonNullable<IrLibSection["exports"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrLibExport(w, item);
   }
 }
-function decT33(r: IrReader): NonNullable<IrLibSection["exports"]> {
+function decT34(r: IrReader): NonNullable<IrLibSection["exports"]> {
   const length = r.length();
   const out: NonNullable<IrLibSection["exports"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrLibExport(r));
   return out;
 }
 
-function encT34(w: IrWriter, v: NonNullable<IrLibSection["trapOverlays"]>): void {
+function encT35(w: IrWriter, v: NonNullable<IrLibSection["trapOverlays"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrLibTrapOverlay(w, item);
   }
 }
-function decT34(r: IrReader): NonNullable<IrLibSection["trapOverlays"]> {
+function decT35(r: IrReader): NonNullable<IrLibSection["trapOverlays"]> {
   const length = r.length();
   const out: NonNullable<IrLibSection["trapOverlays"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrLibTrapOverlay(r));
@@ -1903,7 +1978,7 @@ function decT34(r: IrReader): NonNullable<IrLibSection["trapOverlays"]> {
 }
 
 function encIrLibIdentity(w: IrWriter, v: IrLibIdentity): void {
-  w.keys(Object.keys(v), KEYS67);
+  w.keys(Object.keys(v), KEYS70);
   w.str(v.buildIdSymbol);
   w.str(v.abiVersionSymbol);
   w.str(v.buildId);
@@ -1919,7 +1994,7 @@ function decIrLibIdentity(r: IrReader): IrLibIdentity {
 }
 
 function encIrWasmModule(w: IrWriter, v: IrWasmModule): void {
-  w.keys(Object.keys(v), KEYS68);
+  w.keys(Object.keys(v), KEYS71);
   w.str(v.sha256);
   w.str(v.bytes);
 }
@@ -1931,7 +2006,7 @@ function decIrWasmModule(r: IrReader): IrWasmModule {
 }
 
 function encIrWasmUntranslated(w: IrWriter, v: IrWasmUntranslated): void {
-  w.keys(Object.keys(v), KEYS69);
+  w.keys(Object.keys(v), KEYS72);
   w.str(v.sha256);
   w.num(v.size);
   w.str(v.reason);
@@ -1945,7 +2020,7 @@ function decIrWasmUntranslated(r: IrReader): IrWasmUntranslated {
 }
 
 function encIrParam(w: IrWriter, v: IrParam): void {
-  w.keys(Object.keys(v), KEYS70);
+  w.keys(Object.keys(v), KEYS73);
   w.str(v.localId);
   w.str(v.name);
   encIrType(w, v.type);
@@ -1970,13 +2045,13 @@ function decIrParam(r: IrReader): IrParam {
   return o;
 }
 
-function encT39(w: IrWriter, v: NonNullable<Extract<IrType, { kind: "func" }>["params"]>): void {
+function encT40(w: IrWriter, v: NonNullable<Extract<IrType, { kind: "func" }>["params"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrType(w, item);
   }
 }
-function decT39(r: IrReader): NonNullable<Extract<IrType, { kind: "func" }>["params"]> {
+function decT40(r: IrReader): NonNullable<Extract<IrType, { kind: "func" }>["params"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrType, { kind: "func" }>["params"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrType(r));
@@ -1984,7 +2059,7 @@ function decT39(r: IrReader): NonNullable<Extract<IrType, { kind: "func" }>["par
 }
 
 function encIrLocal(w: IrWriter, v: IrLocal): void {
-  w.keys(Object.keys(v), KEYS71);
+  w.keys(Object.keys(v), KEYS74);
   w.str(v.id);
   w.str(v.name);
   encIrType(w, v.type);
@@ -2017,8 +2092,8 @@ function decIrLocal(r: IrReader): IrLocal {
   return o;
 }
 
-function encT41(w: IrWriter, v: NonNullable<NonNullable<IrFunction["classCaptures"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS72);
+function encT42(w: IrWriter, v: NonNullable<NonNullable<IrFunction["classCaptures"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS75);
   w.str(v.localId);
   w.str(v.name);
   encIrType(w, v.type);
@@ -2034,7 +2109,7 @@ function encT41(w: IrWriter, v: NonNullable<NonNullable<IrFunction["classCapture
   }
   w.num(v.slot);
 }
-function decT41(r: IrReader): NonNullable<NonNullable<IrFunction["classCaptures"]>[number]> {
+function decT42(r: IrReader): NonNullable<NonNullable<IrFunction["classCaptures"]>[number]> {
   const f0 = r.str();
   const f1 = r.str();
   const f2 = decIrType(r);
@@ -2049,7 +2124,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
   switch (v.kind) {
     case "arrayDelete": {
       w.length(0);
-      w.keys(Object.keys(v), KEYS73);
+      w.keys(Object.keys(v), KEYS76);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encSrcLoc(w, v.loc);
@@ -2057,7 +2132,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "arraySet": {
       w.length(1);
-      w.keys(Object.keys(v), KEYS74);
+      w.keys(Object.keys(v), KEYS77);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrExpr(w, v.value);
@@ -2066,7 +2141,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "arraySetLength": {
       w.length(2);
-      w.keys(Object.keys(v), KEYS75);
+      w.keys(Object.keys(v), KEYS78);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.length);
       encSrcLoc(w, v.loc);
@@ -2084,7 +2159,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "arraySetUndefined": {
       w.length(3);
-      w.keys(Object.keys(v), KEYS76);
+      w.keys(Object.keys(v), KEYS79);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encSrcLoc(w, v.loc);
@@ -2092,7 +2167,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "assign": {
       w.length(4);
-      w.keys(Object.keys(v), KEYS77);
+      w.keys(Object.keys(v), KEYS80);
       w.str(v.localId);
       encIrExpr(w, v.value);
       if (v.initializes === undefined) w.byte(0);
@@ -2105,7 +2180,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "block": {
       w.length(5);
-      w.keys(Object.keys(v), KEYS78);
+      w.keys(Object.keys(v), KEYS81);
       if (v.labels === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2117,7 +2192,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "break": {
       w.length(6);
-      w.keys(Object.keys(v), KEYS79);
+      w.keys(Object.keys(v), KEYS82);
       if (v.label === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2128,7 +2203,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "bytesSet": {
       w.length(7);
-      w.keys(Object.keys(v), KEYS80);
+      w.keys(Object.keys(v), KEYS83);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrExpr(w, v.value);
@@ -2137,7 +2212,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "continue": {
       w.length(8);
-      w.keys(Object.keys(v), KEYS81);
+      w.keys(Object.keys(v), KEYS84);
       if (v.label === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2148,7 +2223,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "doWhile": {
       w.length(9);
-      w.keys(Object.keys(v), KEYS82);
+      w.keys(Object.keys(v), KEYS85);
       encT21(w, v.body);
       encIrExpr(w, v.cond);
       if (v.labels === undefined) w.byte(0);
@@ -2161,14 +2236,14 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "exprStmt": {
       w.length(10);
-      w.keys(Object.keys(v), KEYS83);
+      w.keys(Object.keys(v), KEYS86);
       encIrExpr(w, v.expr);
       encSrcLoc(w, v.loc);
       return;
     }
     case "fieldSet": {
       w.length(11);
-      w.keys(Object.keys(v), KEYS84);
+      w.keys(Object.keys(v), KEYS87);
       encIrExpr(w, v.obj);
       w.str(v.className);
       w.str(v.field);
@@ -2193,7 +2268,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "for": {
       w.length(12);
-      w.keys(Object.keys(v), KEYS85);
+      w.keys(Object.keys(v), KEYS88);
       if (v.init === null) w.byte(0);
       else {
         w.byte(1);
@@ -2220,7 +2295,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "forOf": {
       w.length(13);
-      w.keys(Object.keys(v), KEYS86);
+      w.keys(Object.keys(v), KEYS89);
       w.str(v.localId);
       encIrExpr(w, v.iterable);
       encT21(w, v.body);
@@ -2234,13 +2309,13 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "genBindBarrier": {
       w.length(14);
-      w.keys(Object.keys(v), KEYS87);
+      w.keys(Object.keys(v), KEYS90);
       encSrcLoc(w, v.loc);
       return;
     }
     case "if": {
       w.length(15);
-      w.keys(Object.keys(v), KEYS88);
+      w.keys(Object.keys(v), KEYS91);
       encIrExpr(w, v.cond);
       encT21(w, v.then);
       if (v.else_ === null) w.byte(0);
@@ -2253,7 +2328,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "recordKeyDelete": {
       w.length(16);
-      w.keys(Object.keys(v), KEYS89);
+      w.keys(Object.keys(v), KEYS92);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -2262,7 +2337,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "recordKeySet": {
       w.length(17);
-      w.keys(Object.keys(v), KEYS90);
+      w.keys(Object.keys(v), KEYS93);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -2277,7 +2352,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "recordSet": {
       w.length(18);
-      w.keys(Object.keys(v), KEYS91);
+      w.keys(Object.keys(v), KEYS94);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       w.str(v.field);
@@ -2287,14 +2362,14 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "rethrow": {
       w.length(19);
-      w.keys(Object.keys(v), KEYS92);
+      w.keys(Object.keys(v), KEYS95);
       w.str(v.localId);
       encSrcLoc(w, v.loc);
       return;
     }
     case "return": {
       w.length(20);
-      w.keys(Object.keys(v), KEYS93);
+      w.keys(Object.keys(v), KEYS96);
       if (v.value === null) w.byte(0);
       else {
         w.byte(1);
@@ -2310,7 +2385,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "runtimeFence": {
       w.length(21);
-      w.keys(Object.keys(v), KEYS94);
+      w.keys(Object.keys(v), KEYS97);
       w.str(v.code);
       w.str(v.message);
       if (v.guarded === undefined) w.byte(0);
@@ -2328,9 +2403,9 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "switch": {
       w.length(22);
-      w.keys(Object.keys(v), KEYS95);
+      w.keys(Object.keys(v), KEYS98);
       encIrExpr(w, v.disc);
-      encT58(w, v.cases);
+      encT59(w, v.cases);
       if (v.labels === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2341,14 +2416,14 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "throw": {
       w.length(23);
-      w.keys(Object.keys(v), KEYS96);
+      w.keys(Object.keys(v), KEYS99);
       encIrExpr(w, v.value);
       encSrcLoc(w, v.loc);
       return;
     }
     case "tryCatch": {
       w.length(24);
-      w.keys(Object.keys(v), KEYS97);
+      w.keys(Object.keys(v), KEYS100);
       encT21(w, v.tryBody);
       if (v.catchBody === null) w.byte(0);
       else {
@@ -2380,7 +2455,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "varDecl": {
       w.length(25);
-      w.keys(Object.keys(v), KEYS98);
+      w.keys(Object.keys(v), KEYS101);
       w.str(v.localId);
       if (v.init === null) w.byte(0);
       else {
@@ -2392,7 +2467,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "while": {
       w.length(26);
-      w.keys(Object.keys(v), KEYS99);
+      w.keys(Object.keys(v), KEYS102);
       encIrExpr(w, v.cond);
       encT21(w, v.body);
       if (v.labels === undefined) w.byte(0);
@@ -2583,7 +2658,7 @@ function decIrStmt(r: IrReader): IrStmt {
     }
     case 22: {
       const f0 = decIrExpr(r);
-      const f1 = decT58(r);
+      const f1 = decT59(r);
       const f2 = r.tag(2, "IrFunction.body[]<switch>.labels") === 0 ? undefined : decT8(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrStmt, { kind: "switch" }> = { kind: "switch", disc: f0, cases: f1, ...(f2 !== undefined ? { labels: f2 } : {}), loc: f3 };
@@ -2625,59 +2700,59 @@ function decIrStmt(r: IrReader): IrStmt {
   throw new Error("IR codec: invalid IrStmt kind");
 }
 
-function encT43(w: IrWriter, v: NonNullable<NonNullable<IrFunction["generator"]>["resultType"]>): void {
-  w.keys(Object.keys(v), KEYS100);
+function encT44(w: IrWriter, v: NonNullable<NonNullable<IrFunction["generator"]>["resultType"]>): void {
+  w.keys(Object.keys(v), KEYS103);
   w.str(v.kind);
   w.str(v.shapeId);
 }
-function decT43(r: IrReader): NonNullable<NonNullable<IrFunction["generator"]>["resultType"]> {
+function decT44(r: IrReader): NonNullable<NonNullable<IrFunction["generator"]>["resultType"]> {
   const f0 = (r.str() as NonNullable<NonNullable<NonNullable<IrFunction["generator"]>["resultType"]>["kind"]>);
   const f1 = r.str();
   const o: NonNullable<NonNullable<IrFunction["generator"]>["resultType"]> = { kind: f0, shapeId: f1 };
   return o;
 }
 
-function encT44(w: IrWriter, v: NonNullable<IrClassDef["viewAccessors"]>): void {
-  w.length(v.length);
-  for (const item of v) {
-    encT59(w, item);
-  }
-}
-function decT44(r: IrReader): NonNullable<IrClassDef["viewAccessors"]> {
-  const length = r.length();
-  const out: NonNullable<IrClassDef["viewAccessors"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT59(r));
-  return out;
-}
-
-function encT45(w: IrWriter, v: NonNullable<IrClassDef["symbolFields"]>): void {
+function encT45(w: IrWriter, v: NonNullable<IrClassDef["viewAccessors"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT60(w, item);
   }
 }
-function decT45(r: IrReader): NonNullable<IrClassDef["symbolFields"]> {
+function decT45(r: IrReader): NonNullable<IrClassDef["viewAccessors"]> {
   const length = r.length();
-  const out: NonNullable<IrClassDef["symbolFields"]>[number][] = [];
+  const out: NonNullable<IrClassDef["viewAccessors"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT60(r));
   return out;
 }
 
-function encT46(w: IrWriter, v: NonNullable<IrClassDef["fields"]>): void {
+function encT46(w: IrWriter, v: NonNullable<IrClassDef["symbolFields"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT61(w, item);
   }
 }
-function decT46(r: IrReader): NonNullable<IrClassDef["fields"]> {
+function decT46(r: IrReader): NonNullable<IrClassDef["symbolFields"]> {
   const length = r.length();
-  const out: NonNullable<IrClassDef["fields"]>[number][] = [];
+  const out: NonNullable<IrClassDef["symbolFields"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT61(r));
   return out;
 }
 
+function encT47(w: IrWriter, v: NonNullable<IrClassDef["fields"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT62(w, item);
+  }
+}
+function decT47(r: IrReader): NonNullable<IrClassDef["fields"]> {
+  const length = r.length();
+  const out: NonNullable<IrClassDef["fields"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT62(r));
+  return out;
+}
+
 function encIrBindingSource(w: IrWriter, v: IrBindingSource): void {
-  w.keys(Object.keys(v), KEYS101);
+  w.keys(Object.keys(v), KEYS104);
   encSrcLoc(w, v.loc);
   encSrcLoc(w, v.scope);
 }
@@ -2688,26 +2763,26 @@ function decIrBindingSource(r: IrReader): IrBindingSource {
   return o;
 }
 
-function encT48(w: IrWriter, v: NonNullable<IrRecordShape["fields"]>): void {
+function encT49(w: IrWriter, v: NonNullable<IrRecordShape["fields"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrRecordField(w, item);
   }
 }
-function decT48(r: IrReader): NonNullable<IrRecordShape["fields"]> {
+function decT49(r: IrReader): NonNullable<IrRecordShape["fields"]> {
   const length = r.length();
   const out: NonNullable<IrRecordShape["fields"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrRecordField(r));
   return out;
 }
 
-function encT49(w: IrWriter, v: NonNullable<IrRecordShape["orderVariants"]>): void {
+function encT50(w: IrWriter, v: NonNullable<IrRecordShape["orderVariants"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT8(w, item);
   }
 }
-function decT49(r: IrReader): NonNullable<IrRecordShape["orderVariants"]> {
+function decT50(r: IrReader): NonNullable<IrRecordShape["orderVariants"]> {
   const length = r.length();
   const out: NonNullable<IrRecordShape["orderVariants"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT8(r));
@@ -2715,50 +2790,50 @@ function decT49(r: IrReader): NonNullable<IrRecordShape["orderVariants"]> {
 }
 
 function encIrUnionDiscriminant(w: IrWriter, v: IrUnionDiscriminant): void {
-  w.keys(Object.keys(v), KEYS102);
+  w.keys(Object.keys(v), KEYS105);
   w.str(v.field);
-  encT63(w, v.cases);
+  encT64(w, v.cases);
 }
 function decIrUnionDiscriminant(r: IrReader): IrUnionDiscriminant {
   const f0 = r.str();
-  const f1 = decT63(r);
+  const f1 = decT64(r);
   const o: IrUnionDiscriminant = { field: f0, cases: f1 };
   return o;
 }
 
-function encT51(w: IrWriter, v: NonNullable<IrNodeIslandModules["files"]>): void {
-  w.length(v.length);
-  for (const item of v) {
-    encT64(w, item);
-  }
-}
-function decT51(r: IrReader): NonNullable<IrNodeIslandModules["files"]> {
-  const length = r.length();
-  const out: NonNullable<IrNodeIslandModules["files"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT64(r));
-  return out;
-}
-
-function encT52(w: IrWriter, v: NonNullable<IrNodeIslandModules["links"]>): void {
+function encT52(w: IrWriter, v: NonNullable<IrNodeIslandModules["files"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT65(w, item);
   }
 }
-function decT52(r: IrReader): NonNullable<IrNodeIslandModules["links"]> {
+function decT52(r: IrReader): NonNullable<IrNodeIslandModules["files"]> {
   const length = r.length();
-  const out: NonNullable<IrNodeIslandModules["links"]>[number][] = [];
+  const out: NonNullable<IrNodeIslandModules["files"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT65(r));
   return out;
 }
 
-function encT53(w: IrWriter, v: NonNullable<IrFfiImport["params"]>): void {
+function encT53(w: IrWriter, v: NonNullable<IrNodeIslandModules["links"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT66(w, item);
+  }
+}
+function decT53(r: IrReader): NonNullable<IrNodeIslandModules["links"]> {
+  const length = r.length();
+  const out: NonNullable<IrNodeIslandModules["links"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT66(r));
+  return out;
+}
+
+function encT54(w: IrWriter, v: NonNullable<IrFfiImport["params"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrFfiParam(w, item);
   }
 }
-function decT53(r: IrReader): NonNullable<IrFfiImport["params"]> {
+function decT54(r: IrReader): NonNullable<IrFfiImport["params"]> {
   const length = r.length();
   const out: NonNullable<IrFfiImport["params"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrFfiParam(r));
@@ -2766,17 +2841,17 @@ function decT53(r: IrReader): NonNullable<IrFfiImport["params"]> {
 }
 
 function encIrLibCallback(w: IrWriter, v: IrLibCallback): void {
-  w.keys(Object.keys(v), KEYS103);
+  w.keys(Object.keys(v), KEYS106);
   w.str(v.name);
   w.num(v.slot);
-  encT67(w, v.params);
+  encT68(w, v.params);
   w.str(v.returns);
   w.str(v.unregisteredTrap);
 }
 function decIrLibCallback(r: IrReader): IrLibCallback {
   const f0 = r.str();
   const f1 = r.num();
-  const f2 = decT67(r);
+  const f2 = decT68(r);
   const f3 = (r.str() as NonNullable<IrLibCallback["returns"]>);
   const f4 = r.str();
   const o: IrLibCallback = { name: f0, slot: f1, params: f2, returns: f3, unregisteredTrap: f4 };
@@ -2784,11 +2859,16 @@ function decIrLibCallback(r: IrReader): IrLibCallback {
 }
 
 function encIrLibExport(w: IrWriter, v: IrLibExport): void {
-  w.keys(Object.keys(v), KEYS104);
+  w.keys(Object.keys(v), KEYS107);
   w.str(v.symbol);
   w.str(v.fnName);
-  encT68(w, v.params);
+  encT69(w, v.params);
   w.str(v.returns);
+  if (v.async === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.bool(v.async);
+  }
   if (v.inboundBytesTrap === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -2808,17 +2888,18 @@ function encIrLibExport(w: IrWriter, v: IrLibExport): void {
 function decIrLibExport(r: IrReader): IrLibExport {
   const f0 = r.str();
   const f1 = r.str();
-  const f2 = decT68(r);
+  const f2 = decT69(r);
   const f3 = (r.str() as NonNullable<IrLibExport["returns"]>);
-  const f4 = r.tag(2, "IrModule.lib.exports[].inboundBytesTrap") === 0 ? undefined : r.str();
-  const f5 = r.tag(2, "IrModule.lib.exports[].inboundIntTrap") === 0 ? undefined : r.str();
-  const f6 = r.tag(2, "IrModule.lib.exports[].inboundCstringTrap") === 0 ? undefined : r.str();
-  const o: IrLibExport = { symbol: f0, fnName: f1, params: f2, returns: f3, ...(f4 !== undefined ? { inboundBytesTrap: f4 } : {}), ...(f5 !== undefined ? { inboundIntTrap: f5 } : {}), ...(f6 !== undefined ? { inboundCstringTrap: f6 } : {}) };
+  const f4 = r.tag(2, "IrModule.lib.exports[].async") === 0 ? undefined : r.bool();
+  const f5 = r.tag(2, "IrModule.lib.exports[].inboundBytesTrap") === 0 ? undefined : r.str();
+  const f6 = r.tag(2, "IrModule.lib.exports[].inboundIntTrap") === 0 ? undefined : r.str();
+  const f7 = r.tag(2, "IrModule.lib.exports[].inboundCstringTrap") === 0 ? undefined : r.str();
+  const o: IrLibExport = { symbol: f0, fnName: f1, params: f2, returns: f3, ...(f4 !== undefined ? { async: f4 } : {}), ...(f5 !== undefined ? { inboundBytesTrap: f5 } : {}), ...(f6 !== undefined ? { inboundIntTrap: f6 } : {}), ...(f7 !== undefined ? { inboundCstringTrap: f7 } : {}) };
   return o;
 }
 
 function encIrLibTrapOverlay(w: IrWriter, v: IrLibTrapOverlay): void {
-  w.keys(Object.keys(v), KEYS105);
+  w.keys(Object.keys(v), KEYS108);
   w.str(v.code);
   if (v.teaching === undefined) w.byte(0);
   else {
@@ -2843,17 +2924,17 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
   switch (v.kind) {
     case "arrIntrinsic": {
       w.length(0);
-      w.keys(Object.keys(v), KEYS106);
+      w.keys(Object.keys(v), KEYS109);
       w.str(v.method);
       encIrExpr(w, v.receiver);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "arrayGet": {
       w.length(1);
-      w.keys(Object.keys(v), KEYS107);
+      w.keys(Object.keys(v), KEYS110);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrType(w, v.type);
@@ -2862,7 +2943,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayHas": {
       w.length(2);
-      w.keys(Object.keys(v), KEYS108);
+      w.keys(Object.keys(v), KEYS111);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrType(w, v.type);
@@ -2871,8 +2952,8 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayLit": {
       w.length(3);
-      w.keys(Object.keys(v), KEYS109);
-      encT69(w, v.elems);
+      w.keys(Object.keys(v), KEYS112);
+      encT70(w, v.elems);
       if (v.spreads === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2889,7 +2970,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayNewLen": {
       w.length(4);
-      w.keys(Object.keys(v), KEYS110);
+      w.keys(Object.keys(v), KEYS113);
       encIrExpr(w, v.length);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -2897,7 +2978,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayRetype": {
       w.length(5);
-      w.keys(Object.keys(v), KEYS111);
+      w.keys(Object.keys(v), KEYS114);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.value);
@@ -2908,7 +2989,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayState": {
       w.length(6);
-      w.keys(Object.keys(v), KEYS112);
+      w.keys(Object.keys(v), KEYS115);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrType(w, v.type);
@@ -2917,7 +2998,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "assignExpr": {
       w.length(7);
-      w.keys(Object.keys(v), KEYS113);
+      w.keys(Object.keys(v), KEYS116);
       w.str(v.localId);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
@@ -2926,7 +3007,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "awaitExpr": {
       w.length(8);
-      w.keys(Object.keys(v), KEYS114);
+      w.keys(Object.keys(v), KEYS117);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       if (v.adopt === undefined) w.byte(0);
@@ -2944,7 +3025,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "awaitUnionExpr": {
       w.length(9);
-      w.keys(Object.keys(v), KEYS115);
+      w.keys(Object.keys(v), KEYS118);
       encIrExpr(w, v.value);
       w.num(v.promiseTag);
       encIrType(w, v.type);
@@ -2953,7 +3034,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "bin": {
       w.length(10);
-      w.keys(Object.keys(v), KEYS116);
+      w.keys(Object.keys(v), KEYS119);
       w.str(v.op);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -2963,7 +3044,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "boolLit": {
       w.length(11);
-      w.keys(Object.keys(v), KEYS117);
+      w.keys(Object.keys(v), KEYS120);
       w.bool(v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -2971,10 +3052,10 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "bytesIntrinsic": {
       w.length(12);
-      w.keys(Object.keys(v), KEYS118);
+      w.keys(Object.keys(v), KEYS121);
       w.str(v.method);
       encIrExpr(w, v.receiver);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       if (v.invalidNaN === undefined) w.byte(0);
@@ -2986,7 +3067,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "bytesNew": {
       w.length(13);
-      w.keys(Object.keys(v), KEYS119);
+      w.keys(Object.keys(v), KEYS122);
       if (v.source === null) w.byte(0);
       else {
         w.byte(1);
@@ -3003,23 +3084,23 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "call": {
       w.length(14);
-      w.keys(Object.keys(v), KEYS120);
+      w.keys(Object.keys(v), KEYS123);
       w.str(v.callee);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "callValue": {
       w.length(15);
-      w.keys(Object.keys(v), KEYS121);
+      w.keys(Object.keys(v), KEYS124);
       encIrExpr(w, v.callee);
       if (v.receiver === undefined) w.byte(0);
       else {
         w.byte(1);
         encIrExpr(w, v.receiver);
       }
-      encT69(w, v.args);
+      encT70(w, v.args);
       if (v.untyped === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3031,7 +3112,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtCheck": {
       w.length(16);
-      w.keys(Object.keys(v), KEYS122);
+      w.keys(Object.keys(v), KEYS125);
       encIrExpr(w, v.value);
       w.str(v.className);
       encIrType(w, v.type);
@@ -3040,7 +3121,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtNarrow": {
       w.length(17);
-      w.keys(Object.keys(v), KEYS123);
+      w.keys(Object.keys(v), KEYS126);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3048,7 +3129,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtTest": {
       w.length(18);
-      w.keys(Object.keys(v), KEYS124);
+      w.keys(Object.keys(v), KEYS127);
       encIrExpr(w, v.value);
       w.str(v.test);
       if (v.className === undefined) w.byte(0);
@@ -3067,7 +3148,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtToDyn": {
       w.length(19);
-      w.keys(Object.keys(v), KEYS125);
+      w.keys(Object.keys(v), KEYS128);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3075,7 +3156,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "chainRecv": {
       w.length(20);
-      w.keys(Object.keys(v), KEYS126);
+      w.keys(Object.keys(v), KEYS129);
       w.str(v.id);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3083,7 +3164,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "classRef": {
       w.length(21);
-      w.keys(Object.keys(v), KEYS127);
+      w.keys(Object.keys(v), KEYS130);
       w.str(v.className);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3096,7 +3177,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "closure": {
       w.length(22);
-      w.keys(Object.keys(v), KEYS128);
+      w.keys(Object.keys(v), KEYS131);
       w.str(v.fnName);
       encT8(w, v.captures);
       if (v.adapts === undefined) w.byte(0);
@@ -3115,7 +3196,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "constCell": {
       w.length(23);
-      w.keys(Object.keys(v), KEYS129);
+      w.keys(Object.keys(v), KEYS132);
       if (v.numbers === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3133,7 +3214,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "downcast": {
       w.length(24);
-      w.keys(Object.keys(v), KEYS130);
+      w.keys(Object.keys(v), KEYS133);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3141,15 +3222,15 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynArrLit": {
       w.length(25);
-      w.keys(Object.keys(v), KEYS131);
-      encT69(w, v.elems);
+      w.keys(Object.keys(v), KEYS134);
+      encT70(w, v.elems);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "dynCall": {
       w.length(26);
-      w.keys(Object.keys(v), KEYS132);
+      w.keys(Object.keys(v), KEYS135);
       encIrExpr(w, v.callee);
       if (v.receiver === undefined) w.byte(0);
       else {
@@ -3162,11 +3243,11 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
         w.byte(1);
         encIrExpr(w, v.calleeNameValue);
       }
-      encT69(w, v.args);
+      encT70(w, v.args);
       if (v.spreads === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT70(w, v.spreads);
+        encT71(w, v.spreads);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3174,7 +3255,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynCheck": {
       w.length(27);
-      w.keys(Object.keys(v), KEYS133);
+      w.keys(Object.keys(v), KEYS136);
       encIrExpr(w, v.value);
       if (v.preserveRefs === undefined) w.byte(0);
       else {
@@ -3237,7 +3318,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynDestrCheck": {
       w.length(28);
-      w.keys(Object.keys(v), KEYS134);
+      w.keys(Object.keys(v), KEYS137);
       encIrExpr(w, v.value);
       w.str(v.spelling);
       if (v.firstProp === undefined) w.byte(0);
@@ -3251,7 +3332,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynFrom": {
       w.length(29);
-      w.keys(Object.keys(v), KEYS135);
+      w.keys(Object.keys(v), KEYS138);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3279,7 +3360,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynHasKey": {
       w.length(30);
-      w.keys(Object.keys(v), KEYS136);
+      w.keys(Object.keys(v), KEYS139);
       w.str(v.key);
       if (v.negated === undefined) w.byte(0);
       else {
@@ -3293,7 +3374,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynInvoke": {
       w.length(31);
-      w.keys(Object.keys(v), KEYS137);
+      w.keys(Object.keys(v), KEYS140);
       encIrExpr(w, v.recv);
       w.str(v.method);
       w.str(v.calleeName);
@@ -3302,14 +3383,14 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
         w.byte(1);
         encIrExpr(w, v.calleeNameValue);
       }
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "dynIterN": {
       w.length(32);
-      w.keys(Object.keys(v), KEYS138);
+      w.keys(Object.keys(v), KEYS141);
       encIrExpr(w, v.value);
       w.num(v.count);
       if (v.notIterableMessage === undefined) w.byte(0);
@@ -3323,7 +3404,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynKeyGet": {
       w.length(33);
-      w.keys(Object.keys(v), KEYS139);
+      w.keys(Object.keys(v), KEYS142);
       encIrExpr(w, v.key);
       if (v.optional === undefined) w.byte(0);
       else {
@@ -3337,11 +3418,11 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynObjLit": {
       w.length(34);
-      w.keys(Object.keys(v), KEYS140);
+      w.keys(Object.keys(v), KEYS143);
       if (v.fields === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT71(w, v.fields);
+        encT72(w, v.fields);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3349,7 +3430,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynScalarEq": {
       w.length(35);
-      w.keys(Object.keys(v), KEYS141);
+      w.keys(Object.keys(v), KEYS144);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       if (v.negated === undefined) w.byte(0);
@@ -3363,7 +3444,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynTest": {
       w.length(36);
-      w.keys(Object.keys(v), KEYS142);
+      w.keys(Object.keys(v), KEYS145);
       w.str(v.test);
       if (v.bytesElem === undefined) w.byte(0);
       else {
@@ -3382,16 +3463,16 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "ffiCall": {
       w.length(37);
-      w.keys(Object.keys(v), KEYS143);
+      w.keys(Object.keys(v), KEYS146);
       w.str(v.import);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "fieldAbsent": {
       w.length(38);
-      w.keys(Object.keys(v), KEYS144);
+      w.keys(Object.keys(v), KEYS147);
       if (v.unionId === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3403,7 +3484,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "fieldGet": {
       w.length(39);
-      w.keys(Object.keys(v), KEYS145);
+      w.keys(Object.keys(v), KEYS148);
       encIrExpr(w, v.obj);
       w.str(v.className);
       w.str(v.field);
@@ -3413,7 +3494,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "fieldIncDec": {
       w.length(40);
-      w.keys(Object.keys(v), KEYS146);
+      w.keys(Object.keys(v), KEYS149);
       w.str(v.op);
       w.bool(v.prefix);
       encIrExpr(w, v.obj);
@@ -3426,7 +3507,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "genResume": {
       w.length(41);
-      w.keys(Object.keys(v), KEYS147);
+      w.keys(Object.keys(v), KEYS150);
       w.str(v.mode);
       encIrExpr(w, v.gen);
       if (v.arg === null) w.byte(0);
@@ -3437,7 +3518,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.rawResult === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT72(w, v.rawResult);
+        encT73(w, v.rawResult);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3445,7 +3526,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "incDec": {
       w.length(42);
-      w.keys(Object.keys(v), KEYS148);
+      w.keys(Object.keys(v), KEYS151);
       w.str(v.op);
       w.bool(v.prefix);
       w.str(v.localId);
@@ -3455,7 +3536,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "instanceOf": {
       w.length(43);
-      w.keys(Object.keys(v), KEYS149);
+      w.keys(Object.keys(v), KEYS152);
       encIrExpr(w, v.value);
       w.str(v.className);
       encIrType(w, v.type);
@@ -3464,7 +3545,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "instanceOfValue": {
       w.length(44);
-      w.keys(Object.keys(v), KEYS150);
+      w.keys(Object.keys(v), KEYS153);
       encIrExpr(w, v.value);
       encIrExpr(w, v.classValue);
       encIrType(w, v.type);
@@ -3473,16 +3554,16 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "intrinsic": {
       w.length(45);
-      w.keys(Object.keys(v), KEYS151);
+      w.keys(Object.keys(v), KEYS154);
       w.str(v.name);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "jsonStringify": {
       w.length(46);
-      w.keys(Object.keys(v), KEYS152);
+      w.keys(Object.keys(v), KEYS155);
       encIrExpr(w, v.value);
       if (v.indent === undefined) w.byte(0);
       else {
@@ -3500,9 +3581,9 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "libCall": {
       w.length(47);
-      w.keys(Object.keys(v), KEYS153);
+      w.keys(Object.keys(v), KEYS156);
       w.str(v.fn);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       if (v.prototypeIdentityOnly === undefined) w.byte(0);
@@ -3518,7 +3599,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.assertOptions === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT73(w, v.assertOptions);
+        encT74(w, v.assertOptions);
       }
       if (v.bindsThis === undefined) w.byte(0);
       else {
@@ -3534,7 +3615,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "logical": {
       w.length(48);
-      w.keys(Object.keys(v), KEYS154);
+      w.keys(Object.keys(v), KEYS157);
       w.str(v.op);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -3544,21 +3625,21 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "mapIntrinsic": {
       w.length(49);
-      w.keys(Object.keys(v), KEYS155);
+      w.keys(Object.keys(v), KEYS158);
       w.str(v.method);
       encIrExpr(w, v.receiver);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "mapNew": {
       w.length(50);
-      w.keys(Object.keys(v), KEYS156);
+      w.keys(Object.keys(v), KEYS159);
       if (v.seed === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT74(w, v.seed);
+        encT75(w, v.seed);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3566,7 +3647,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "moduleNsRef": {
       w.length(51);
-      w.keys(Object.keys(v), KEYS157);
+      w.keys(Object.keys(v), KEYS160);
       w.str(v.moduleId);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3579,16 +3660,16 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "new": {
       w.length(52);
-      w.keys(Object.keys(v), KEYS158);
+      w.keys(Object.keys(v), KEYS161);
       w.str(v.className);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "newPromise": {
       w.length(53);
-      w.keys(Object.keys(v), KEYS159);
+      w.keys(Object.keys(v), KEYS162);
       encIrExpr(w, v.executor);
       if (v.resolves === undefined) w.byte(0);
       else {
@@ -3601,16 +3682,16 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "newValue": {
       w.length(54);
-      w.keys(Object.keys(v), KEYS160);
+      w.keys(Object.keys(v), KEYS163);
       encIrExpr(w, v.callee);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "nullish": {
       w.length(55);
-      w.keys(Object.keys(v), KEYS161);
+      w.keys(Object.keys(v), KEYS164);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       encIrType(w, v.type);
@@ -3619,7 +3700,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "numLit": {
       w.length(56);
-      w.keys(Object.keys(v), KEYS162);
+      w.keys(Object.keys(v), KEYS165);
       w.num(v.value);
       if (v.spelling === undefined) w.byte(0);
       else {
@@ -3632,7 +3713,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "optChain": {
       w.length(57);
-      w.keys(Object.keys(v), KEYS163);
+      w.keys(Object.keys(v), KEYS166);
       w.str(v.id);
       encIrExpr(w, v.receiver);
       encIrExpr(w, v.body);
@@ -3642,7 +3723,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "orDefault": {
       w.length(58);
-      w.keys(Object.keys(v), KEYS164);
+      w.keys(Object.keys(v), KEYS167);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       if (v.retag === undefined) w.byte(0);
@@ -3656,7 +3737,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "promiseVoidWiden": {
       w.length(59);
-      w.keys(Object.keys(v), KEYS165);
+      w.keys(Object.keys(v), KEYS168);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3664,23 +3745,23 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "promiseWithResolvers": {
       w.length(60);
-      w.keys(Object.keys(v), KEYS166);
+      w.keys(Object.keys(v), KEYS169);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "recordClone": {
       w.length(61);
-      w.keys(Object.keys(v), KEYS167);
+      w.keys(Object.keys(v), KEYS170);
       encIrExpr(w, v.source);
-      encT75(w, v.overrides);
+      encT76(w, v.overrides);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "recordGet": {
       w.length(62);
-      w.keys(Object.keys(v), KEYS168);
+      w.keys(Object.keys(v), KEYS171);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       w.str(v.field);
@@ -3690,7 +3771,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordHas": {
       w.length(63);
-      w.keys(Object.keys(v), KEYS169);
+      w.keys(Object.keys(v), KEYS172);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       w.str(v.field);
@@ -3700,7 +3781,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordKeyGet": {
       w.length(64);
-      w.keys(Object.keys(v), KEYS170);
+      w.keys(Object.keys(v), KEYS173);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -3720,8 +3801,8 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordLit": {
       w.length(65);
-      w.keys(Object.keys(v), KEYS171);
-      encT76(w, v.fields);
+      w.keys(Object.keys(v), KEYS174);
+      encT77(w, v.fields);
       if (v.nullProto === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3733,7 +3814,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordNullProto": {
       w.length(66);
-      w.keys(Object.keys(v), KEYS172);
+      w.keys(Object.keys(v), KEYS175);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrType(w, v.type);
@@ -3742,7 +3823,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordOvfHas": {
       w.length(67);
-      w.keys(Object.keys(v), KEYS173);
+      w.keys(Object.keys(v), KEYS176);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -3752,7 +3833,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordOvfKeys": {
       w.length(68);
-      w.keys(Object.keys(v), KEYS174);
+      w.keys(Object.keys(v), KEYS177);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrType(w, v.type);
@@ -3761,17 +3842,17 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "regexIntrinsic": {
       w.length(69);
-      w.keys(Object.keys(v), KEYS175);
+      w.keys(Object.keys(v), KEYS178);
       w.str(v.method);
       encIrExpr(w, v.receiver);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "regexLit": {
       w.length(70);
-      w.keys(Object.keys(v), KEYS176);
+      w.keys(Object.keys(v), KEYS179);
       w.str(v.pattern);
       w.str(v.flags);
       encIrType(w, v.type);
@@ -3780,14 +3861,14 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "selfRef": {
       w.length(71);
-      w.keys(Object.keys(v), KEYS177);
+      w.keys(Object.keys(v), KEYS180);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "seqExpr": {
       w.length(72);
-      w.keys(Object.keys(v), KEYS178);
+      w.keys(Object.keys(v), KEYS181);
       encT21(w, v.stmts);
       encIrExpr(w, v.result);
       if (v.generatorDelegate === undefined) w.byte(0);
@@ -3806,17 +3887,17 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "setIntrinsic": {
       w.length(73);
-      w.keys(Object.keys(v), KEYS179);
+      w.keys(Object.keys(v), KEYS182);
       w.str(v.method);
       encIrExpr(w, v.receiver);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "setNew": {
       w.length(74);
-      w.keys(Object.keys(v), KEYS180);
+      w.keys(Object.keys(v), KEYS183);
       if (v.seed === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3828,7 +3909,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strCmp": {
       w.length(75);
-      w.keys(Object.keys(v), KEYS181);
+      w.keys(Object.keys(v), KEYS184);
       w.str(v.op);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -3838,7 +3919,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strConcat": {
       w.length(76);
-      w.keys(Object.keys(v), KEYS182);
+      w.keys(Object.keys(v), KEYS185);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       encIrType(w, v.type);
@@ -3847,7 +3928,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strEq": {
       w.length(77);
-      w.keys(Object.keys(v), KEYS183);
+      w.keys(Object.keys(v), KEYS186);
       w.bool(v.negated);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -3857,17 +3938,17 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strIntrinsic": {
       w.length(78);
-      w.keys(Object.keys(v), KEYS184);
+      w.keys(Object.keys(v), KEYS187);
       w.str(v.method);
       encIrExpr(w, v.receiver);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "strLit": {
       w.length(79);
-      w.keys(Object.keys(v), KEYS185);
+      w.keys(Object.keys(v), KEYS188);
       w.str(v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3875,7 +3956,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "templateStrings": {
       w.length(80);
-      w.keys(Object.keys(v), KEYS186);
+      w.keys(Object.keys(v), KEYS189);
       w.str(v.key);
       encT8(w, v.cooked);
       encIrType(w, v.type);
@@ -3884,7 +3965,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "ternary": {
       w.length(81);
-      w.keys(Object.keys(v), KEYS187);
+      w.keys(Object.keys(v), KEYS190);
       encIrExpr(w, v.cond);
       encIrExpr(w, v.then);
       encIrExpr(w, v.else_);
@@ -3894,7 +3975,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "toBool": {
       w.length(82);
-      w.keys(Object.keys(v), KEYS188);
+      w.keys(Object.keys(v), KEYS191);
       encIrExpr(w, v.operand);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3902,7 +3983,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "toString": {
       w.length(83);
-      w.keys(Object.keys(v), KEYS189);
+      w.keys(Object.keys(v), KEYS192);
       encIrExpr(w, v.operand);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3910,7 +3991,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unary": {
       w.length(84);
-      w.keys(Object.keys(v), KEYS190);
+      w.keys(Object.keys(v), KEYS193);
       w.str(v.op);
       encIrExpr(w, v.operand);
       encIrType(w, v.type);
@@ -3919,7 +4000,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionDisc": {
       w.length(85);
-      w.keys(Object.keys(v), KEYS191);
+      w.keys(Object.keys(v), KEYS194);
       w.str(v.unionId);
       w.str(v.field);
       encIrExpr(w, v.value);
@@ -3929,7 +4010,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionEq": {
       w.length(86);
-      w.keys(Object.keys(v), KEYS192);
+      w.keys(Object.keys(v), KEYS195);
       w.str(v.unionId);
       w.bool(v.negated);
       w.bool(v.sameValue);
@@ -3941,7 +4022,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionFuncEq": {
       w.length(87);
-      w.keys(Object.keys(v), KEYS193);
+      w.keys(Object.keys(v), KEYS196);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.union);
@@ -3953,7 +4034,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionIsTag": {
       w.length(88);
-      w.keys(Object.keys(v), KEYS194);
+      w.keys(Object.keys(v), KEYS197);
       w.str(v.unionId);
       w.num(v.tag);
       w.bool(v.negated);
@@ -3964,7 +4045,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionKeyGet": {
       w.length(89);
-      w.keys(Object.keys(v), KEYS195);
+      w.keys(Object.keys(v), KEYS198);
       w.str(v.unionId);
       encIrExpr(w, v.key);
       encIrExpr(w, v.value);
@@ -3974,7 +4055,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionNarrow": {
       w.length(90);
-      w.keys(Object.keys(v), KEYS196);
+      w.keys(Object.keys(v), KEYS199);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.value);
@@ -3984,7 +4065,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionRetype": {
       w.length(91);
-      w.keys(Object.keys(v), KEYS197);
+      w.keys(Object.keys(v), KEYS200);
       w.str(v.fromId);
       w.str(v.unionId);
       encT16(w, v.tags);
@@ -3995,7 +4076,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionWrap": {
       w.length(92);
-      w.keys(Object.keys(v), KEYS198);
+      w.keys(Object.keys(v), KEYS201);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.value);
@@ -4005,7 +4086,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unitLit": {
       w.length(93);
-      w.keys(Object.keys(v), KEYS199);
+      w.keys(Object.keys(v), KEYS202);
       w.str(v.unit);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4013,7 +4094,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "upcast": {
       w.length(94);
-      w.keys(Object.keys(v), KEYS200);
+      w.keys(Object.keys(v), KEYS203);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4021,7 +4102,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "varRef": {
       w.length(95);
-      w.keys(Object.keys(v), KEYS201);
+      w.keys(Object.keys(v), KEYS204);
       w.str(v.localId);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4029,7 +4110,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "viewOf": {
       w.length(96);
-      w.keys(Object.keys(v), KEYS202);
+      w.keys(Object.keys(v), KEYS205);
       encIrExpr(w, v.value);
       if (v.adapter === null) w.byte(0);
       else {
@@ -4042,7 +4123,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "viewSource": {
       w.length(97);
-      w.keys(Object.keys(v), KEYS203);
+      w.keys(Object.keys(v), KEYS206);
       encIrExpr(w, v.value);
       if (v.adapter === null) w.byte(0);
       else {
@@ -4055,10 +4136,10 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "virtualCall": {
       w.length(98);
-      w.keys(Object.keys(v), KEYS204);
+      w.keys(Object.keys(v), KEYS207);
       w.str(v.className);
       w.str(v.method);
-      encT69(w, v.args);
+      encT70(w, v.args);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       if (v.targets === undefined) w.byte(0);
@@ -4070,7 +4151,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "yieldExpr": {
       w.length(99);
-      w.keys(Object.keys(v), KEYS205);
+      w.keys(Object.keys(v), KEYS208);
       if (v.value === null) w.byte(0);
       else {
         w.byte(1);
@@ -4089,7 +4170,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       if (v.captureCompletion === undefined) w.byte(0);
       else {
         w.byte(1);
-        encT77(w, v.captureCompletion);
+        encT78(w, v.captureCompletion);
       }
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4103,7 +4184,7 @@ function decIrExpr(r: IrReader): IrExpr {
     case 0: {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "arrIntrinsic" }>["method"]>);
       const f1 = decIrExpr(r);
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = decIrType(r);
       const f4 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "arrIntrinsic" }> = { kind: "arrIntrinsic", method: f0, receiver: f1, args: f2, type: f3, loc: f4 };
@@ -4126,7 +4207,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 3: {
-      const f0 = decT69(r);
+      const f0 = decT70(r);
       const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<arrayLit>.spreads") === 0 ? undefined : decT16(r);
       const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<arrayLit>.capacity") === 0 ? undefined : r.num();
       const f3 = decIrType(r);
@@ -4203,7 +4284,7 @@ function decIrExpr(r: IrReader): IrExpr {
     case 12: {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "bytesIntrinsic" }>["method"]>);
       const f1 = decIrExpr(r);
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = decIrType(r);
       const f4 = decSrcLoc(r);
       const f5 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<bytesIntrinsic>.invalidNaN") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "bytesIntrinsic" }>["invalidNaN"]>);
@@ -4220,7 +4301,7 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 14: {
       const f0 = r.str();
-      const f1 = decT69(r);
+      const f1 = decT70(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "call" }> = { kind: "call", callee: f0, args: f1, type: f2, loc: f3 };
@@ -4229,7 +4310,7 @@ function decIrExpr(r: IrReader): IrExpr {
     case 15: {
       const f0 = decIrExpr(r);
       const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<callValue>.receiver") === 0 ? undefined : decIrExpr(r);
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<callValue>.untyped") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "callValue" }>["untyped"]>);
       const f4 = decIrType(r);
       const f5 = decSrcLoc(r);
@@ -4310,7 +4391,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 25: {
-      const f0 = decT69(r);
+      const f0 = decT70(r);
       const f1 = decIrType(r);
       const f2 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "dynArrLit" }> = { kind: "dynArrLit", elems: f0, type: f1, loc: f2 };
@@ -4321,8 +4402,8 @@ function decIrExpr(r: IrReader): IrExpr {
       const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynCall>.receiver") === 0 ? undefined : decIrExpr(r);
       const f2 = r.str();
       const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynCall>.calleeNameValue") === 0 ? undefined : decIrExpr(r);
-      const f4 = decT69(r);
-      const f5 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynCall>.spreads") === 0 ? undefined : decT70(r);
+      const f4 = decT70(r);
+      const f5 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynCall>.spreads") === 0 ? undefined : decT71(r);
       const f6 = decIrType(r);
       const f7 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "dynCall" }> = { kind: "dynCall", callee: f0, ...(f1 !== undefined ? { receiver: f1 } : {}), calleeName: f2, ...(f3 !== undefined ? { calleeNameValue: f3 } : {}), args: f4, ...(f5 !== undefined ? { spreads: f5 } : {}), type: f6, loc: f7 };
@@ -4380,7 +4461,7 @@ function decIrExpr(r: IrReader): IrExpr {
       const f1 = r.str();
       const f2 = r.str();
       const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynInvoke>.calleeNameValue") === 0 ? undefined : decIrExpr(r);
-      const f4 = decT69(r);
+      const f4 = decT70(r);
       const f5 = decIrType(r);
       const f6 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "dynInvoke" }> = { kind: "dynInvoke", recv: f0, method: f1, calleeName: f2, ...(f3 !== undefined ? { calleeNameValue: f3 } : {}), args: f4, type: f5, loc: f6 };
@@ -4405,7 +4486,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 34: {
-      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynObjLit>.fields") === 0 ? undefined : decT71(r);
+      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<dynObjLit>.fields") === 0 ? undefined : decT72(r);
       const f1 = decIrType(r);
       const f2 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "dynObjLit" }> = { kind: "dynObjLit", ...(f0 !== undefined ? { fields: f0 } : {}), type: f1, loc: f2 };
@@ -4432,7 +4513,7 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 37: {
       const f0 = r.str();
-      const f1 = decT69(r);
+      const f1 = decT70(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "ffiCall" }> = { kind: "ffiCall", import: f0, args: f1, type: f2, loc: f3 };
@@ -4470,7 +4551,7 @@ function decIrExpr(r: IrReader): IrExpr {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "genResume" }>["mode"]>);
       const f1 = decIrExpr(r);
       const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<genResume>.arg") === 0 ? null : decIrExpr(r);
-      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<genResume>.rawResult") === 0 ? undefined : decT72(r);
+      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<genResume>.rawResult") === 0 ? undefined : decT73(r);
       const f4 = decIrType(r);
       const f5 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "genResume" }> = { kind: "genResume", mode: f0, gen: f1, arg: f2, ...(f3 !== undefined ? { rawResult: f3 } : {}), type: f4, loc: f5 };
@@ -4503,7 +4584,7 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 45: {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "intrinsic" }>["name"]>);
-      const f1 = decT69(r);
+      const f1 = decT70(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "intrinsic" }> = { kind: "intrinsic", name: f0, args: f1, type: f2, loc: f3 };
@@ -4520,12 +4601,12 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 47: {
       const f0 = r.str();
-      const f1 = decT69(r);
+      const f1 = decT70(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const f4 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.prototypeIdentityOnly") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["prototypeIdentityOnly"]>);
       const f5 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.realTimer") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["realTimer"]>);
-      const f6 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions") === 0 ? undefined : decT73(r);
+      const f6 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions") === 0 ? undefined : decT74(r);
       const f7 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.bindsThis") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["bindsThis"]>);
       const f8 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.namedKey") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["namedKey"]>);
       const o: Extract<IrExpr, { kind: "libCall" }> = { kind: "libCall", fn: f0, args: f1, type: f2, loc: f3, ...(f4 !== undefined ? { prototypeIdentityOnly: f4 } : {}), ...(f5 !== undefined ? { realTimer: f5 } : {}), ...(f6 !== undefined ? { assertOptions: f6 } : {}), ...(f7 !== undefined ? { bindsThis: f7 } : {}), ...(f8 !== undefined ? { namedKey: f8 } : {}) };
@@ -4543,14 +4624,14 @@ function decIrExpr(r: IrReader): IrExpr {
     case 49: {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "mapIntrinsic" }>["method"]>);
       const f1 = decIrExpr(r);
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = decIrType(r);
       const f4 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "mapIntrinsic" }> = { kind: "mapIntrinsic", method: f0, receiver: f1, args: f2, type: f3, loc: f4 };
       return o;
     }
     case 50: {
-      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<mapNew>.seed") === 0 ? undefined : decT74(r);
+      const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<mapNew>.seed") === 0 ? undefined : decT75(r);
       const f1 = decIrType(r);
       const f2 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "mapNew" }> = { kind: "mapNew", ...(f0 !== undefined ? { seed: f0 } : {}), type: f1, loc: f2 };
@@ -4566,7 +4647,7 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 52: {
       const f0 = r.str();
-      const f1 = decT69(r);
+      const f1 = decT70(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "new" }> = { kind: "new", className: f0, args: f1, type: f2, loc: f3 };
@@ -4582,7 +4663,7 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 54: {
       const f0 = decIrExpr(r);
-      const f1 = decT69(r);
+      const f1 = decT70(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "newValue" }> = { kind: "newValue", callee: f0, args: f1, type: f2, loc: f3 };
@@ -4637,7 +4718,7 @@ function decIrExpr(r: IrReader): IrExpr {
     }
     case 61: {
       const f0 = decIrExpr(r);
-      const f1 = decT75(r);
+      const f1 = decT76(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "recordClone" }> = { kind: "recordClone", source: f0, overrides: f1, type: f2, loc: f3 };
@@ -4673,7 +4754,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 65: {
-      const f0 = decT76(r);
+      const f0 = decT77(r);
       const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<recordLit>.nullProto") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "recordLit" }>["nullProto"]>);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);
@@ -4708,7 +4789,7 @@ function decIrExpr(r: IrReader): IrExpr {
     case 69: {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "regexIntrinsic" }>["method"]>);
       const f1 = decIrExpr(r);
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = decIrType(r);
       const f4 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "regexIntrinsic" }> = { kind: "regexIntrinsic", method: f0, receiver: f1, args: f2, type: f3, loc: f4 };
@@ -4741,7 +4822,7 @@ function decIrExpr(r: IrReader): IrExpr {
     case 73: {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "setIntrinsic" }>["method"]>);
       const f1 = decIrExpr(r);
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = decIrType(r);
       const f4 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "setIntrinsic" }> = { kind: "setIntrinsic", method: f0, receiver: f1, args: f2, type: f3, loc: f4 };
@@ -4783,7 +4864,7 @@ function decIrExpr(r: IrReader): IrExpr {
     case 78: {
       const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "strIntrinsic" }>["method"]>);
       const f1 = decIrExpr(r);
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = decIrType(r);
       const f4 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "strIntrinsic" }> = { kind: "strIntrinsic", method: f0, receiver: f1, args: f2, type: f3, loc: f4 };
@@ -4953,7 +5034,7 @@ function decIrExpr(r: IrReader): IrExpr {
     case 98: {
       const f0 = r.str();
       const f1 = r.str();
-      const f2 = decT69(r);
+      const f2 = decT70(r);
       const f3 = decIrType(r);
       const f4 = decSrcLoc(r);
       const f5 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<virtualCall>.targets") === 0 ? undefined : decT8(r);
@@ -4964,7 +5045,7 @@ function decIrExpr(r: IrReader): IrExpr {
       const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.value") === 0 ? null : decIrExpr(r);
       const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.awaited") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["awaited"]>);
       const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.delegated") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["delegated"]>);
-      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.captureCompletion") === 0 ? undefined : decT77(r);
+      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<yieldExpr>.captureCompletion") === 0 ? undefined : decT78(r);
       const f4 = decIrType(r);
       const f5 = decSrcLoc(r);
       const o: Extract<IrExpr, { kind: "yieldExpr" }> = { kind: "yieldExpr", value: f0, ...(f1 !== undefined ? { awaited: f1 } : {}), ...(f2 !== undefined ? { delegated: f2 } : {}), ...(f3 !== undefined ? { captureCompletion: f3 } : {}), type: f4, loc: f5 };
@@ -4974,67 +5055,67 @@ function decIrExpr(r: IrReader): IrExpr {
   throw new Error("IR codec: invalid IrExpr kind");
 }
 
-function encT58(w: IrWriter, v: NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>): void {
+function encT59(w: IrWriter, v: NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT78(w, item);
+    encT79(w, item);
   }
 }
-function decT58(r: IrReader): NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]> {
+function decT59(r: IrReader): NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT78(r));
+  for (let i = 0; i < length; i++) out.push(decT79(r));
   return out;
 }
 
-function encT59(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["viewAccessors"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS206);
+function encT60(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["viewAccessors"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS209);
   w.str(v.member);
   w.str(v.helper);
 }
-function decT59(r: IrReader): NonNullable<NonNullable<IrClassDef["viewAccessors"]>[number]> {
+function decT60(r: IrReader): NonNullable<NonNullable<IrClassDef["viewAccessors"]>[number]> {
   const f0 = r.str();
   const f1 = r.str();
   const o: NonNullable<NonNullable<IrClassDef["viewAccessors"]>[number]> = { member: f0, helper: f1 };
   return o;
 }
 
-function encT60(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>): void {
+function encT61(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>): void {
   if (typeof v === "object" && "globalId" in v) {
     w.length(0);
-    encT79(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>);
+    encT80(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>);
     return;
   }
   if (typeof v === "object" && "wellKnown" in v) {
     w.length(1);
-    encT80(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>);
+    encT81(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>);
     return;
   }
   if (typeof v === "object" && "registry" in v) {
     w.length(2);
-    encT81(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>);
+    encT82(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>);
     return;
   }
-  throw new Error("IR codec: no arm of T60 matches");
+  throw new Error("IR codec: no arm of T61 matches");
 }
-function decT60(r: IrReader): NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]> {
+function decT61(r: IrReader): NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]> {
   switch (r.length()) {
     case 0:
-      return decT79(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
-    case 1:
       return decT80(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
-    case 2:
+    case 1:
       return decT81(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
+    case 2:
+      return decT82(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
   }
-  throw new Error("IR codec: invalid T60 arm");
+  throw new Error("IR codec: invalid T61 arm");
 }
 
-function encT61(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS207);
+function encT62(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["fields"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS210);
   w.str(v.name);
   encIrType(w, v.type);
 }
-function decT61(r: IrReader): NonNullable<NonNullable<IrClassDef["fields"]>[number]> {
+function decT62(r: IrReader): NonNullable<NonNullable<IrClassDef["fields"]>[number]> {
   const f0 = r.str();
   const f1 = decIrType(r);
   const o: NonNullable<NonNullable<IrClassDef["fields"]>[number]> = { name: f0, type: f1 };
@@ -5042,7 +5123,7 @@ function decT61(r: IrReader): NonNullable<NonNullable<IrClassDef["fields"]>[numb
 }
 
 function encIrRecordField(w: IrWriter, v: IrRecordField): void {
-  w.keys(Object.keys(v), KEYS208);
+  w.keys(Object.keys(v), KEYS211);
   w.str(v.name);
   encIrType(w, v.type);
   if (v.optional === undefined) w.byte(0);
@@ -5059,21 +5140,21 @@ function decIrRecordField(r: IrReader): IrRecordField {
   return o;
 }
 
-function encT63(w: IrWriter, v: NonNullable<IrUnionDiscriminant["cases"]>): void {
+function encT64(w: IrWriter, v: NonNullable<IrUnionDiscriminant["cases"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT82(w, item);
+    encT83(w, item);
   }
 }
-function decT63(r: IrReader): NonNullable<IrUnionDiscriminant["cases"]> {
+function decT64(r: IrReader): NonNullable<IrUnionDiscriminant["cases"]> {
   const length = r.length();
   const out: NonNullable<IrUnionDiscriminant["cases"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT82(r));
+  for (let i = 0; i < length; i++) out.push(decT83(r));
   return out;
 }
 
-function encT64(w: IrWriter, v: NonNullable<NonNullable<IrNodeIslandModules["files"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS209);
+function encT65(w: IrWriter, v: NonNullable<NonNullable<IrNodeIslandModules["files"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS212);
   w.str(v.path);
   w.num(v.size);
   w.str(v.sha256);
@@ -5088,7 +5169,7 @@ function encT64(w: IrWriter, v: NonNullable<NonNullable<IrNodeIslandModules["fil
     w.str(v.generated);
   }
 }
-function decT64(r: IrReader): NonNullable<NonNullable<IrNodeIslandModules["files"]>[number]> {
+function decT65(r: IrReader): NonNullable<NonNullable<IrNodeIslandModules["files"]>[number]> {
   const f0 = r.str();
   const f1 = r.num();
   const f2 = r.str();
@@ -5098,12 +5179,12 @@ function decT64(r: IrReader): NonNullable<NonNullable<IrNodeIslandModules["files
   return o;
 }
 
-function encT65(w: IrWriter, v: NonNullable<NonNullable<IrNodeIslandModules["links"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS210);
+function encT66(w: IrWriter, v: NonNullable<NonNullable<IrNodeIslandModules["links"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS213);
   w.str(v.path);
   w.str(v.target);
 }
-function decT65(r: IrReader): NonNullable<NonNullable<IrNodeIslandModules["links"]>[number]> {
+function decT66(r: IrReader): NonNullable<NonNullable<IrNodeIslandModules["links"]>[number]> {
   const f0 = r.str();
   const f1 = r.str();
   const o: NonNullable<NonNullable<IrNodeIslandModules["links"]>[number]> = { path: f0, target: f1 };
@@ -5147,83 +5228,83 @@ function decIrFfiParam(r: IrReader): IrFfiParam {
   throw new Error("IR codec: invalid IrFfiParam arm");
 }
 
-function encT67(w: IrWriter, v: NonNullable<IrLibCallback["params"]>): void {
+function encT68(w: IrWriter, v: NonNullable<IrLibCallback["params"]>): void {
   w.length(v.length);
   for (const item of v) {
     w.str(item);
   }
 }
-function decT67(r: IrReader): NonNullable<IrLibCallback["params"]> {
+function decT68(r: IrReader): NonNullable<IrLibCallback["params"]> {
   const length = r.length();
   const out: NonNullable<IrLibCallback["params"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push((r.str() as NonNullable<NonNullable<IrLibCallback["params"]>[number]>));
   return out;
 }
 
-function encT68(w: IrWriter, v: NonNullable<IrLibExport["params"]>): void {
+function encT69(w: IrWriter, v: NonNullable<IrLibExport["params"]>): void {
   w.length(v.length);
   for (const item of v) {
     w.str(item);
   }
 }
-function decT68(r: IrReader): NonNullable<IrLibExport["params"]> {
+function decT69(r: IrReader): NonNullable<IrLibExport["params"]> {
   const length = r.length();
   const out: NonNullable<IrLibExport["params"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push((r.str() as NonNullable<NonNullable<IrLibExport["params"]>[number]>));
   return out;
 }
 
-function encT69(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "arrIntrinsic" }>["args"]>): void {
+function encT70(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "arrIntrinsic" }>["args"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrExpr(w, item);
   }
 }
-function decT69(r: IrReader): NonNullable<Extract<IrExpr, { kind: "arrIntrinsic" }>["args"]> {
+function decT70(r: IrReader): NonNullable<Extract<IrExpr, { kind: "arrIntrinsic" }>["args"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrExpr, { kind: "arrIntrinsic" }>["args"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrExpr(r));
   return out;
 }
 
-function encT70(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>): void {
-  w.length(v.length);
-  for (const item of v) {
-    encT86(w, item);
-  }
-}
-function decT70(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]> {
-  const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT86(r));
-  return out;
-}
-
-function encT71(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>): void {
+function encT71(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT87(w, item);
   }
 }
-function decT71(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]> {
+function decT71(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]> {
   const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number][] = [];
+  const out: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT87(r));
   return out;
 }
 
-function encT72(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]>): void {
-  w.keys(Object.keys(v), KEYS211);
+function encT72(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT88(w, item);
+  }
+}
+function decT72(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]> {
+  const length = r.length();
+  const out: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT88(r));
+  return out;
+}
+
+function encT73(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]>): void {
+  w.keys(Object.keys(v), KEYS214);
   encIrType(w, v.record);
 }
-function decT72(r: IrReader): NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]> {
+function decT73(r: IrReader): NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]> {
   const f0 = decIrType(r);
   const o: NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]> = { record: f0 };
   return o;
 }
 
-function encT73(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>): void {
-  w.keys(Object.keys(v), KEYS212);
+function encT74(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>): void {
+  w.keys(Object.keys(v), KEYS215);
   if (v.diff === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -5235,64 +5316,64 @@ function encT73(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "libCall" }>
     w.bool(v.skipPrototype);
   }
 }
-function decT73(r: IrReader): NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]> {
+function decT74(r: IrReader): NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]> {
   const f0 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions.diff") === 0 ? undefined : (r.str() as NonNullable<NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>["diff"]>);
   const f1 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<libCall>.assertOptions.skipPrototype") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>["skipPrototype"]>);
   const o: NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]> = { ...(f0 !== undefined ? { diff: f0 } : {}), ...(f1 !== undefined ? { skipPrototype: f1 } : {}) };
   return o;
 }
 
-function encT74(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>): void {
-  w.length(v.length);
-  for (const item of v) {
-    encT88(w, item);
-  }
-}
-function decT74(r: IrReader): NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]> {
-  const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT88(r));
-  return out;
-}
-
-function encT75(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>): void {
+function encT75(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT89(w, item);
   }
 }
-function decT75(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]> {
+function decT75(r: IrReader): NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]> {
   const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number][] = [];
+  const out: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT89(r));
   return out;
 }
 
-function encT76(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>): void {
+function encT76(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT90(w, item);
   }
 }
-function decT76(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]> {
+function decT76(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]> {
   const length = r.length();
-  const out: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number][] = [];
+  const out: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT90(r));
   return out;
 }
 
-function encT77(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]>): void {
-  w.keys(Object.keys(v), KEYS213);
+function encT77(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>): void {
+  w.length(v.length);
+  for (const item of v) {
+    encT91(w, item);
+  }
+}
+function decT77(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]> {
+  const length = r.length();
+  const out: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number][] = [];
+  for (let i = 0; i < length; i++) out.push(decT91(r));
+  return out;
+}
+
+function encT78(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]>): void {
+  w.keys(Object.keys(v), KEYS216);
   encIrType(w, v.returnType);
 }
-function decT77(r: IrReader): NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]> {
+function decT78(r: IrReader): NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]> {
   const f0 = decIrType(r);
   const o: NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]> = { returnType: f0 };
   return o;
 }
 
-function encT78(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS214);
+function encT79(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS217);
   if (v.test === null) w.byte(0);
   else {
     w.byte(1);
@@ -5300,63 +5381,63 @@ function encT78(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: 
   }
   encT21(w, v.body);
 }
-function decT78(r: IrReader): NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> {
+function decT79(r: IrReader): NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> {
   const f0 = r.tag(2, "IrFunction.body[]<switch>.cases[].test") === 0 ? null : decIrExpr(r);
   const f1 = decT21(r);
   const o: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> = { test: f0, body: f1 };
   return o;
 }
 
-function encT79(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>): void {
-  w.keys(Object.keys(v), KEYS215);
+function encT80(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>): void {
+  w.keys(Object.keys(v), KEYS218);
   w.str(v.field);
   w.str(v.globalId);
 }
-function decT79(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }> {
+function decT80(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }> {
   const f0 = r.str();
   const f1 = r.str();
   const o: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }> = { field: f0, globalId: f1 };
   return o;
 }
 
-function encT80(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>): void {
-  w.keys(Object.keys(v), KEYS216);
+function encT81(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>): void {
+  w.keys(Object.keys(v), KEYS219);
   w.str(v.field);
   w.str(v.wellKnown);
 }
-function decT80(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }> {
+function decT81(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }> {
   const f0 = r.str();
   const f1 = r.str();
   const o: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }> = { field: f0, wellKnown: f1 };
   return o;
 }
 
-function encT81(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>): void {
-  w.keys(Object.keys(v), KEYS217);
+function encT82(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>): void {
+  w.keys(Object.keys(v), KEYS220);
   w.str(v.field);
   w.str(v.registry);
 }
-function decT81(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> {
+function decT82(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> {
   const f0 = r.str();
   const f1 = r.str();
   const o: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> = { field: f0, registry: f1 };
   return o;
 }
 
-function encT82(w: IrWriter, v: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS218);
+function encT83(w: IrWriter, v: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS221);
   w.num(v.tag);
-  encT91(w, v.values);
+  encT92(w, v.values);
 }
-function decT82(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> {
+function decT83(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> {
   const f0 = r.num();
-  const f1 = decT91(r);
+  const f1 = decT92(r);
   const o: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> = { tag: f0, values: f1 };
   return o;
 }
 
 function encIrFfiContextParam(w: IrWriter, v: IrFfiContextParam): void {
-  w.keys(Object.keys(v), KEYS219);
+  w.keys(Object.keys(v), KEYS222);
   w.str(v.context);
 }
 function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
@@ -5366,75 +5447,75 @@ function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
 }
 
 function encIrFfiCallbackParam(w: IrWriter, v: IrFfiCallbackParam): void {
-  w.keys(Object.keys(v), KEYS220);
-  encT92(w, v.callback);
+  w.keys(Object.keys(v), KEYS223);
+  encT93(w, v.callback);
 }
 function decIrFfiCallbackParam(r: IrReader): IrFfiCallbackParam {
-  const f0 = decT92(r);
+  const f0 = decT93(r);
   const o: IrFfiCallbackParam = { callback: f0 };
   return o;
 }
 
 function encIrFfiReleaseParam(w: IrWriter, v: IrFfiReleaseParam): void {
-  w.keys(Object.keys(v), KEYS221);
-  encT93(w, v.callback);
+  w.keys(Object.keys(v), KEYS224);
+  encT94(w, v.callback);
 }
 function decIrFfiReleaseParam(r: IrReader): IrFfiReleaseParam {
-  const f0 = decT93(r);
+  const f0 = decT94(r);
   const o: IrFfiReleaseParam = { callback: f0 };
   return o;
 }
 
-function encT86(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS222);
+function encT87(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS225);
   w.num(v.arg);
   w.str(v.what);
 }
-function decT86(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> {
+function decT87(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> {
   const f0 = r.num();
   const f1 = r.str();
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> = { arg: f0, what: f1 };
   return o;
 }
 
-function encT87(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS223);
+function encT88(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS226);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
-function decT87(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> {
+function decT88(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> {
   const f0 = decIrExpr(r);
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> = { key: f0, value: f1 };
   return o;
 }
 
-function encT88(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS224);
+function encT89(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS227);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
-function decT88(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> {
+function decT89(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> {
   const f0 = decIrExpr(r);
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> = { key: f0, value: f1 };
   return o;
 }
 
-function encT89(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS225);
+function encT90(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS228);
   w.str(v.name);
   encIrExpr(w, v.value);
 }
-function decT89(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> {
+function decT90(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> {
   const f0 = r.str();
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> = { name: f0, value: f1 };
   return o;
 }
 
-function encT90(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS226);
+function encT91(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS229);
   w.str(v.name);
   encIrExpr(w, v.value);
   if (v.overflow === undefined) w.byte(0);
@@ -5443,7 +5524,7 @@ function encT90(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: 
     w.bool(v.overflow);
   }
 }
-function decT90(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]> {
+function decT91(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]> {
   const f0 = r.str();
   const f1 = decIrExpr(r);
   const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<recordLit>.fields[].overflow") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>["overflow"]>);
@@ -5451,30 +5532,30 @@ function decT90(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "r
   return o;
 }
 
-function encT91(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>): void {
+function encT92(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT94(w, item);
+    encT95(w, item);
   }
 }
-function decT91(r: IrReader): NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]> {
+function decT92(r: IrReader): NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]> {
   const length = r.length();
   const out: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT94(r));
+  for (let i = 0; i < length; i++) out.push(decT95(r));
   return out;
 }
 
-function encT92(w: IrWriter, v: NonNullable<IrFfiCallbackParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS227);
+function encT93(w: IrWriter, v: NonNullable<IrFfiCallbackParam["callback"]>): void {
+  w.keys(Object.keys(v), KEYS230);
   w.str(v.id);
-  encT95(w, v.params);
+  encT96(w, v.params);
   w.str(v.returns);
   w.str(v.lifetime);
   w.str(v.invoke);
 }
-function decT92(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
+function decT93(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
   const f0 = r.str();
-  const f1 = decT95(r);
+  const f1 = decT96(r);
   const f2 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["returns"]>);
   const f3 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["lifetime"]>);
   const f4 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["invoke"]>);
@@ -5482,21 +5563,21 @@ function decT92(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
   return o;
 }
 
-function encT93(w: IrWriter, v: NonNullable<IrFfiReleaseParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS228);
+function encT94(w: IrWriter, v: NonNullable<IrFfiReleaseParam["callback"]>): void {
+  w.keys(Object.keys(v), KEYS231);
   w.str(v.release);
-  encT95(w, v.params);
+  encT96(w, v.params);
   w.str(v.returns);
 }
-function decT93(r: IrReader): NonNullable<IrFfiReleaseParam["callback"]> {
+function decT94(r: IrReader): NonNullable<IrFfiReleaseParam["callback"]> {
   const f0 = r.str();
-  const f1 = decT95(r);
+  const f1 = decT96(r);
   const f2 = (r.str() as NonNullable<NonNullable<IrFfiReleaseParam["callback"]>["returns"]>);
   const o: NonNullable<IrFfiReleaseParam["callback"]> = { release: f0, params: f1, returns: f2 };
   return o;
 }
 
-function encT94(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>): void {
+function encT95(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>): void {
   if (typeof v === "string") {
     w.length(0);
     w.str(v);
@@ -5512,9 +5593,9 @@ function encT94(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<
     w.bool(v);
     return;
   }
-  throw new Error("IR codec: no arm of T94 matches");
+  throw new Error("IR codec: no arm of T95 matches");
 }
-function decT94(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]> {
+function decT95(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]> {
   switch (r.length()) {
     case 0:
       return r.str() as NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>;
@@ -5523,23 +5604,23 @@ function decT94(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<Ir
     case 2:
       return r.bool() as NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>;
   }
-  throw new Error("IR codec: invalid T94 arm");
+  throw new Error("IR codec: invalid T95 arm");
 }
 
-function encT95(w: IrWriter, v: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>): void {
+function encT96(w: IrWriter, v: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT96(w, item);
+    encT97(w, item);
   }
 }
-function decT95(r: IrReader): NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]> {
+function decT96(r: IrReader): NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]> {
   const length = r.length();
   const out: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT96(r));
+  for (let i = 0; i < length; i++) out.push(decT97(r));
   return out;
 }
 
-function encT96(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>): void {
+function encT97(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>): void {
   if (typeof v === "string") {
     w.length(0);
     w.str(v);
@@ -5550,14 +5631,14 @@ function encT96(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbac
     encIrFfiContextParam(w, v as Exclude<NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>, string | number | boolean | readonly unknown[]>);
     return;
   }
-  throw new Error("IR codec: no arm of T96 matches");
+  throw new Error("IR codec: no arm of T97 matches");
 }
-function decT96(r: IrReader): NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]> {
+function decT97(r: IrReader): NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]> {
   switch (r.length()) {
     case 0:
       return r.str() as NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>;
     case 1:
       return decIrFfiContextParam(r) as NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>;
   }
-  throw new Error("IR codec: invalid T96 arm");
+  throw new Error("IR codec: invalid T97 arm");
 }

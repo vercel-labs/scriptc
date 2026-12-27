@@ -1048,14 +1048,19 @@ static ScrDyn *bc_event_names(ScrClosure *closure, ScrDyn *const *args, size_t a
   ScrDyn *count = bc_get(self, "_eventsCount");
   ScrDyn *result = NULL;
   if (count) {
-    if (bc_number(count) > 0) {
+    /* Node's `if (this._eventsCount === 0) return []`: only a count that IS
+     * zero answers the empty list. Any other receiver reads its own `_events`
+     * and hands it to Reflect.ownKeys, which throws Node's TypeError for a
+     * value that is no object (an object without the members, a function's
+     * absent state, a primitive). */
+    if (count->kind == SCR_DYN_NUM && count->v.num == 0) {
+      result = scr_dyn_new_arr();
+    } else {
       ScrDyn *events = bc_get(self, "_events");
       if (events) {
         result = scr_dyn_own_keys(events);
         scr_dyn_release(events);
       }
-    } else {
-      result = scr_dyn_new_arr();
     }
     scr_dyn_release(count);
   }

@@ -934,6 +934,7 @@ export class ArrayElementStates {
     const callee = withoutParenthesesTypeWrappers(node.expression);
     if (!ts.isPropertyAccessExpression(callee)) return changed;
     if (this.scanReflectiveWrite(callee, args)) changed = true;
+    if (this.scanGroupBy(callee, args)) changed = true;
     // In-place stores into the receiver.
     let stored: readonly ts.Expression[];
     switch (callee.name.text) {
@@ -1009,6 +1010,27 @@ export class ArrayElementStates {
       if (this.addHolesTo(target)) changed = true;
     }
     return changed;
+  }
+
+  /** `Object.groupBy`/`Map.groupBy` walk their source with the array
+   * iterator and store every visited element in its group, so a source that
+   * can hand the iterator a hole or a stored undefined groups a present
+   * undefined under the source's own element key: the group arrays hold it
+   * whatever their element type admits. Non-array sources reject an
+   * undefined value, and a generic source has no key to record. */
+  private scanGroupBy(
+    callee: ts.PropertyAccessExpression,
+    args: readonly ts.Expression[],
+  ): boolean {
+    if (callee.name.text !== "groupBy" || args.length !== 2) return false;
+    const owner = withoutParenthesesTypeWrappers(callee.expression);
+    if (!this.host.isGlobal(owner, "Object") && !this.host.isGlobal(owner, "Map")) return false;
+    if (args.some((arg) => ts.isSpreadElement(arg))) return false;
+    const source = args[0]!;
+    if (!this.mayYieldUndefined(source)) return false;
+    const keys = this.host.arrayKeys(source);
+    if (keys === null || keys.length === 0) return false;
+    return this.addUndefined(keys);
   }
 
   /** A for-of loop over `node`'s iterable can bind `undefined`: a hole

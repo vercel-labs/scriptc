@@ -520,6 +520,85 @@ export function jsFsPathValue(lowerer: Lowerer, node: ts.Expression, value: IrEx
   };
 }
 
+/** The untyped path of a synchronous fs function Node also takes as a
+ * descriptor, lowered for Node's run-time question: a number takes `descriptor`,
+ * any other value the path, both reading the argument's one evaluation from a
+ * hidden local that `stage` fills with the later arguments' one evaluation. */
+export function lowerFsDescriptorDispatch(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  lowerPath: () => IrExpr | null,
+  descriptor: (value: IrExpr) => IrExpr,
+  descriptorBytes?: (value: IrExpr) => IrExpr,
+  stage?: () => { statements: readonly IrStmt[]; restore: () => void },
+): IrExpr | null {
+  if (jsSyncPathParam(lowerer, node)?.descriptor !== true) return null;
+  const kind = lowerer.mapTypeOf(lowerer.typeOf(node))?.kind;
+  if (kind === "string" || kind === "url") return null;
+  const loc = locOf(node);
+  // Kept for the form that takes the call when this one declines: the arm
+  // this probe builds is discarded, and lowering the argument again for the
+  // fallback would repeat a nested read's whole subtree (lowerKeptOperand).
+  const lowered = lowerer.lowerKeptOperand(node);
+  const boxable =
+    lowered.type.kind === "dyn" ||
+    lowered.kind === "unitLit" ||
+    lowered.type.kind === "nullT" ||
+    lowered.type.kind === "undefinedT" ||
+    lowerer.dynConvertible(lowered.type);
+  if (!boxable) return null;
+  const value: IrExpr =
+    lowered.type.kind === "dyn" ? lowered : { kind: "dynFrom", value: lowered, type: DYN, loc };
+  const staged = stage?.();
+  const key = withoutParenthesesTypeWrappers(node);
+  const previous = lowerer.stagedArguments.get(key);
+  const slot = lowerer.declareHiddenLocal("%fsArg", DYN);
+  lowerer.stagedArguments.set(key, { localId: slot.id, type: DYN });
+  let pathArm: IrExpr | null;
+  try {
+    pathArm = lowerPath();
+  } finally {
+    if (previous === undefined) lowerer.stagedArguments.delete(key);
+    else lowerer.stagedArguments.set(key, previous);
+    staged?.restore();
+  }
+  if (pathArm === null) return null;
+  const bytesArm = pathArm.type.kind === "bytes" && pathArm.type.elem === "u8";
+  if (!bytesArm && pathArm.type.kind !== "dyn" && pathArm.type.kind !== "void") return null;
+  if (bytesArm && descriptorBytes === undefined) return null;
+  const read = varRef(slot.id, DYN, loc);
+  const answered = bytesArm ? descriptorBytes!(read) : descriptor(read);
+  const cond: IrExpr = { kind: "dynTest", test: "number", value: read, type: BOOL, loc };
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: slot.id, init: value, loc },
+    ...(staged?.statements ?? []),
+  ];
+  if (pathArm.type.kind === "void")
+    return {
+      kind: "seqExpr",
+      stmts: [
+        ...stmts,
+        {
+          kind: "if",
+          cond,
+          then: [{ kind: "exprStmt", expr: answered, loc }],
+          else_: [{ kind: "exprStmt", expr: pathArm, loc }],
+          loc,
+        },
+      ],
+      result: { kind: "libCall", fn: "console.noop", args: [], type: VOID, loc },
+      type: VOID,
+      loc,
+    };
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: { kind: "ternary", cond, then: answered, else_: pathArm, type: pathArm.type, loc },
+    type: pathArm.type,
+    loc,
+  };
+}
+
 /** A path argument whose static type is not string, in the calls
  * jsFsPathValue serves: lowered once, untyped. A statically typed string
  * path keeps the direct lowering. */

@@ -36,6 +36,7 @@ import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
   emitNativeObject,
   nativeHelperLinks,
+  helperHasFeature,
   partitionNativeObject,
   requireNativeArtifact,
   runNativeHelperLink,
@@ -81,6 +82,9 @@ import { clearFenceEvalCaches } from "../library/fence-eval.js";
 import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
 import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
 import { setIslandBuildHost } from "../node-islands/host.js";
+import { scanModuleSyntax, sourceKindOf } from "../node-islands/tla-syntax.js";
+import { Ts7SourceParser } from "../frontend/ts7/source-parser.js";
+import { createNativeTs7Api } from "../frontend/ts7/native-api.js";
 import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
 import {
@@ -110,20 +114,56 @@ import {
   toolchainEnvironmentCachePolicy,
   toolchainEnvironmentFingerprint,
 } from "../backend/toolchain-environment.js";
-import { inputsWithoutLld, lldLinkerArgs, resolveCommandFile } from "../backend/lld.js";
+import {
+  inputsWithoutLld,
+  lldFailureLine,
+  lldFallbackWarning,
+  lldLinkerArgs,
+  resolveCommandFile,
+} from "../backend/lld.js";
 import {
   hugeTextLinkerArgs,
   hugeTextProgram,
   rewriteHugeTextExecutable,
 } from "../backend/huge-text.js";
+import { WASI_ADAPTER_MANIFEST } from "../backend/wasi-component-core.js";
+import {
+  selectNativeWasiComponentAdapter,
+  wrapNativeWasiComponent,
+} from "../backend/wasi-component-native.js";
 import { openNativeExecutableCache } from "./executable-cache.js";
-import { LinkerJobs } from "./linker-job.js";
+import { LinkerJobs, runEmbeddedLink, traceLinkerJob } from "./linker-job.js";
+
+/** Whether the helper carries lld's ELF driver. A helper that cannot answer
+ * its version probe simply does not link in process; the driver path reports
+ * the failure. */
+function helperReportsEmbeddedLld(
+  toolchain: NativeToolchain,
+  target: NativeTargetSpec,
+  server: string | null,
+): boolean {
+  try {
+    return helperHasFeature(
+      {
+        executable: toolchain.helperExecutable,
+        compilerVersion: toolchain.compilerVersion,
+        target,
+        helper: toolchain.helper,
+        server,
+      },
+      "lld-link",
+    );
+  } catch {
+    return false;
+  }
+}
 import { nativeFileIdentity } from "./file-identity.js";
 import {
   staticExecutableRefusal,
   staticLinkFailureNote,
   staticLinkMapArgs,
   staticLinkRefusal,
+  type NativeTargetSpec,
 } from "../backend/targets.js";
 
 /** The first partition keeps the whole-object key used before partitioning. */
@@ -229,10 +269,19 @@ export class NativeCompiler {
     );
     // Island builds (executable/islands.ts) find the libnode pack installed
     // with this compiler and build their probe host from its runtime sources.
+    // The island top-level-await scan parses package sources with the same
+    // syntax service the frontend uses, so it answers in this compiler too.
+    let syntaxParser: Ts7SourceParser | undefined;
     setIslandBuildHost({
       compilerPackage: (name) => compilerInstalledPackage(toolchain, name),
       runtimeSources: () =>
         toolchain.runtimeSourceRoot === undefined ? null : join(toolchain.runtimeSourceRoot, "src"),
+      moduleSyntax: (path, text) => {
+        syntaxParser ??= new Ts7SourceParser((options) =>
+          createNativeTs7Api({ ...options, executable: toolchain.ts7Executable }),
+        );
+        return scanModuleSyntax(syntaxParser.parse(path, text, sourceKindOf(path)));
+      },
     });
     const evaluator = toolchain.comptimeExecutable;
     const evaluateComptime =
@@ -918,6 +967,7 @@ export class NativeCompiler {
       // The executable cache leaves out --profile-use builds, so this is set
       // whenever the build has a profile to report.
       let profileMatch: NativeProfileMatch | undefined;
+      let wasiAdapterPath: string | null = null;
       if (!restored) {
         // A missing or invalid runtime pack fails before code generation.
         if (outputKind === "exe") selectPack();
@@ -1092,8 +1142,21 @@ export class NativeCompiler {
             ...(profile?.generate === undefined ? {} : { profileGenerate: true }),
             ...(nativeProfileLayout(profile) ? { profileLayout: true } : {}),
           });
+        // A helper that carries lld's ELF driver links in this process: the
+        // driver supplies the job for the helper and never runs a linker
+        // itself. The feature is absent unless the helper was built with it.
+        const embedded =
+          !options.sanitize &&
+          target.platform === "linux" &&
+          process.env["SCRIPTC_LINKER"] === undefined &&
+          helperReportsEmbeddedLld(toolchain, target, this.codegenServer);
         // Linux links with lld when the driver finds it.
-        const lld = options.sanitize ? [] : lldLinkerArgs(target.platform, toolchain.linker);
+        const lld = options.sanitize
+          ? []
+          : lldLinkerArgs(target.platform, toolchain.linker, process.env, toolchain.lld);
+        const lldArgs = embedded
+          ? ["-fuse-ld=lld", `--ld-path=${toolchain.helperExecutable}`]
+          : lld;
         const hugeText =
           !options.sanitize && hugeTextProgram(target, [object, ...programObjects.slice(1)]);
         const zig = process.env["SCRIPTC_LINKER"] === undefined && target.defaultLinker === "zig";
@@ -1101,8 +1164,8 @@ export class NativeCompiler {
         const mapArgs = staticLinkMapArgs(target, options.staticLink === true, linkMap);
         const linkArgsWith = (withLld: boolean): string[] => [
           ...(options.sanitize ? [SANITIZER_FLAG] : toolchain.linkerArgs),
-          ...(withLld ? lld : []),
-          ...hugeTextLinkerArgs(hugeText, (withLld && lld.length !== 0) || zig),
+          ...(withLld ? lldArgs : []),
+          ...hugeTextLinkerArgs(hugeText, (withLld && lldArgs.length !== 0) || zig),
           ...plan.driverFlags,
           ...mapArgs,
           ...(withLld ? plan.inputs : inputsWithoutLld(target, plan.inputs)),
@@ -1110,15 +1173,16 @@ export class NativeCompiler {
           "-o",
           stagedOutput,
         ];
-        const linkArgs = linkArgsWith(lld.length !== 0);
+        const linkArgs = linkArgsWith(embedded || lld.length !== 0);
         // Host Linux links with lld run the linker job the driver would. The
         // job depends only on the driver and its environment, so the
         // compiler-level store keeps it across builds.
         const jobs = LinkerJobs.open(
           this.state ?? this.cache,
           toolchain,
-          lld,
+          lldArgs,
           options.sanitize ?? false,
+          embedded ? { helper: toolchain.helperExecutable } : undefined,
         );
         const job = jobs?.link(
           [...plan.inputs, stagedOutput, ...(mapArgs.length === 0 ? [] : [linkMap])],
@@ -1179,13 +1243,34 @@ export class NativeCompiler {
           if (!cacheable && (job?.run(linkArgs, true) ?? null) === null) {
             const driver = options.sanitize ? sanitizerDriver(toolchain) : toolchain.linker;
             try {
-              try {
-                runNativeTool(driver, linkArgs);
-              } catch (error) {
-                // A failed link with lld runs again with the driver's default
-                // linker, whose error (if any) is the one reported.
-                if (lld.length === 0) throw error;
-                runNativeTool(driver, linkArgsWith(false));
+              if (embedded) {
+                const traced = traceLinkerJob(driver, linkArgs);
+                const attempt =
+                  traced === null ? null : runEmbeddedLink(toolchain.helperExecutable, traced);
+                if (attempt === null || attempt.status !== 0) {
+                  process.stderr.write(
+                    lldFallbackWarning(
+                      `embedded ld.lld failed (${lldFailureLine(
+                        attempt?.output ?? "the driver produced no link job",
+                      )})`,
+                    ),
+                  );
+                  runNativeTool(driver, linkArgsWith(false));
+                }
+              } else {
+                try {
+                  runNativeTool(driver, linkArgs);
+                } catch (error) {
+                  // A failed link with lld runs again with the driver's default
+                  // linker, whose error (if any) is the one reported.
+                  if (lld.length === 0) throw error;
+                  process.stderr.write(
+                    lldFallbackWarning(
+                      `ld.lld failed (${lldFailureLine(error instanceof Error ? error.message : String(error))})`,
+                    ),
+                  );
+                  runNativeTool(driver, linkArgsWith(false));
+                }
               }
             } catch (error) {
               const note = staticLinkFailureNote(target, options.staticLink === true);
@@ -1200,6 +1285,17 @@ export class NativeCompiler {
         if (mapArgs.length !== 0) {
           const refusal = staticExecutableRefusal(target, true, readFileSync(linkMap, "utf8"));
           if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
+        }
+        if (target.wasmComponent === true) {
+          // An early plan skipped the pack selection; the component wrap is the only
+          // consumer left that needs it, so select it here.
+          const wrapPack = pack ?? selectPack();
+          wasiAdapterPath = wrapNativeWasiComponent({
+            packRoot: wrapPack.root,
+            packageName: runtimePackManifest(wrapPack).package,
+            kind: "command",
+            modulePath: stagedOutput,
+          }).path;
         }
         // A host without the Command Line Tools still links; a development
         // build then simply has no .dSYM.
@@ -1272,10 +1368,23 @@ export class NativeCompiler {
           irPath: irPath ?? null,
           beside,
           packInputs: [
-            ...pack.selected.runtime,
-            ...pack.selected.archives,
-            ...(features.intl === true ? (pack.selected.data ?? []) : []),
-          ].map((artifact) => join(pack.root, artifact.path)),
+            ...[
+              ...pack.selected.runtime,
+              ...pack.selected.archives,
+              ...(features.intl === true ? (pack.selected.data ?? []) : []),
+            ].map((artifact) => join(pack.root, artifact.path)),
+            ...(target.wasmComponent === true
+              ? [
+                  join(pack.root, WASI_ADAPTER_MANIFEST),
+                  wasiAdapterPath ??
+                    selectNativeWasiComponentAdapter(
+                      pack.root,
+                      runtimePackManifest(pack).package,
+                      "command",
+                    ).path,
+                ]
+              : []),
+          ],
           ...(profileMatch === undefined ? {} : { profileMatch }),
         });
       }

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/events-emitter-async-resource.ts"
+ ],
+ "diags": []
+}

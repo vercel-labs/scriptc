@@ -1,26 +1,8 @@
-intl-segmenter.ts:4:1 - error SC2020: 'Intl.Segmenter locale negotiation' is part of the standard library types but has no scriptc lowering yet
+intl-segmenter.ts:5:1 - error SC2020: 'Intl.Segmenter.supportedLocalesOf' is part of the standard library types but has no scriptc lowering yet
 
-  3 | // sentence segmentation stay fenced.
-  4 | new Intl.Segmenter(["en-US", "de"]);
-    | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  5 | new Intl.Segmenter(undefined, { granularity: "word", localeMatcher: "best fit" });
+  4 | new Intl.Segmenter(["en-US", "de"], { granularity: "sentence", localeMatcher: "lookup" });
+  5 | Intl.Segmenter.supportedLocalesOf(["en-US"]);
+    | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  6 | // End of the diagnostic fixture.
 
-  hint: omit the locale, pass undefined, or pass one language tag as a string literal
-
-intl-segmenter.ts:5:31 - error SC2020: 'Intl.Segmenter options' is part of the standard library types but has no scriptc lowering yet
-
-  4 | new Intl.Segmenter(["en-US", "de"]);
-  5 | new Intl.Segmenter(undefined, { granularity: "word", localeMatcher: "best fit" });
-    |                               ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  6 | new Intl.Segmenter(undefined, { granularity: "sentence" });
-
-  hint: the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported
-
-intl-segmenter.ts:6:31 - error SC2020: 'Intl.Segmenter options' is part of the standard library types but has no scriptc lowering yet
-
-  5 | new Intl.Segmenter(undefined, { granularity: "word", localeMatcher: "best fit" });
-  6 | new Intl.Segmenter(undefined, { granularity: "sentence" });
-    |                               ^~~~~~~~~~~~~~~~~~~~~~~~~~~
-  7 | // End of the diagnostic fixture.
-
-  hint: the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported
+  hint: collation and the remaining Intl surfaces stay outside the static runtime (the localeCompare stance: code-unit order, no collation) — what lowers: Intl.NumberFormat and Intl.DateTimeFormat objects with format(), the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the default locale, or one string tag validated and negotiated as Node does), Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter over a locale list or options (grapheme, word and sentence granularity, with resolvedOptions()); DateTimeFormat/ListFormat resolvedOptions, supportedLocalesOf and the remaining Intl constructors remain unsupported

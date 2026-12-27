@@ -305,7 +305,12 @@ export class NativeExecutableCache {
         : tracePaths(toolOutput(this.linker, [...args, "-###"]), true, roots).map(identity);
       // On Linux, -v prints the jobs that -### would, while the link runs.
       const traced = [...args, ...(this.linux ? ["-v"] : []), "-Wl,-t"];
-      const direct = this.linux ? (job?.run(traced, false) ?? null) : null;
+      // An embedded job must never fall back to the driver's own link: the
+      // driver would run the helper as its linker. Recording the traced job
+      // runs it with the linker's -t, which names the inputs to check.
+      const embedded = job?.embedded === true;
+      const direct = this.linux ? (job?.run(traced, embedded) ?? null) : null;
+      if (embedded && direct === null) return false;
       const linked = direct?.output ?? toolOutput(this.linker, traced);
       if (this.linux) {
         driverInputs = direct?.driverInputs ?? tracePaths(linked, true, roots).map(identity);

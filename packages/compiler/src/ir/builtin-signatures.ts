@@ -47,6 +47,7 @@ import { http2Signatures } from "./builtin-signatures/http2.js";
 import { httpsSignatures } from "./builtin-signatures/https.js";
 import { icuSignatures } from "./builtin-signatures/icu.js";
 import { inspSignatures } from "./builtin-signatures/insp.js";
+import { intSignatures } from "./builtin-signatures/int.js";
 import { intlSignatures } from "./builtin-signatures/intl.js";
 import { iteratorSignatures } from "./builtin-signatures/iterator.js";
 import { jsSignatures } from "./builtin-signatures/js.js";
@@ -176,6 +177,7 @@ function buildLibFnSignatures() {
     ...icuSignatures,
     ...inspSignatures,
     ...intlSignatures,
+    ...intSignatures,
     ...iteratorSignatures,
     ...jsSignatures,
     ...jsonSignatures,

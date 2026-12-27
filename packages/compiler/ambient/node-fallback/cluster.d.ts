@@ -22,6 +22,10 @@ declare module "cluster" {
     silent?: boolean;
     cwd?: string;
     env?: { [key: string]: string | number | boolean | undefined };
+    /** The user identity a worker starts under; an int32, as POSIX setuid(2). */
+    uid?: number;
+    /** The group identity a worker starts under; an int32, as POSIX setgid(2). */
+    gid?: number;
     [option: string]: unknown;
   }
 

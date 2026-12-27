@@ -43,7 +43,7 @@ export const dcSignatures = defineLibFnSignatures({
    * synchronous publishes). */
   "dc.tcTracePromise": {
     argTypes: [F64, DYN, DYN, DYN, DYN],
-    result: { kind: "promise", inner: DYN },
+    result: DYN,
   },
   /** Channel.bindStore/unbindStore/runStores (scr_dc.c): the
    * AsyncLocalStorage integration — set-semantics bindings per store,
@@ -51,6 +51,8 @@ export const dcSignatures = defineLibFnSignatures({
    * publish and the callback (MAY THROW: transforms, subscribers, and
    * the callback all run). */
   "dc.chanBindStore": { argTypes: [F64, F64, DYN], result: VOID },
+  "dc.chanBindStoreDyn": { argTypes: [F64, DYN, DYN], result: VOID },
   "dc.chanUnbindStore": { argTypes: [F64, F64], result: BOOL },
+  "dc.chanUnbindStoreDyn": { argTypes: [F64, DYN], result: BOOL },
   "dc.chanRunStores": { argTypes: [F64, DYN, DYN, DYN, DYN], result: DYN },
 });

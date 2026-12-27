@@ -40,6 +40,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.reflectGetPrototypeTarget": { argTypes: [DYN], result: VOID },
   "dyn.hasKeyComputed": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.hasOwnComputed": { argTypes: [DYN, DYN], result: BOOL },
+  "dyn.requireOwnMethod": { argTypes: [DYN, STRING, STRING], result: VOID },
   "dyn.propertyIsEnumerableComputed": { argTypes: [DYN, DYN], result: BOOL },
   /** Native own properties on globalThis keyed by symbol identity. */
   "dyn.globalSymbolGet": { argTypes: [SYMBOL_T], result: DYN },
@@ -227,6 +228,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.typeof": { argTypes: [DYN], result: STRING },
   /** Object.prototype.toString.call on a checked-dynamic value. */
   "dyn.objectTag": { argTypes: [DYN], result: STRING },
+  "dyn.tagValue": { argTypes: [DYN], result: STRING },
   // Builtin functions read as values: validateString under Node's argument
   // name, and node:path's value adapters (scr_builtin_values.c).
   "dyn.validateString": { argTypes: [DYN, STRING], result: STRING },
@@ -283,6 +285,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.compare": { argTypes: [DYN, DYN, STRING], result: BOOL },
   "dyn.bitwise": { argTypes: [DYN, DYN, STRING], result: DYN },
   "dyn.proxyNew": { argTypes: [DYN, DYN], result: DYN },
+  "dyn.proxyRevocable": { argTypes: [DYN, DYN], result: DYN },
   /** `key in globalThis`: the host-global check, then the global object's
    * presence answer: the program's own global properties, then the names
    * Node's global object has (lower-global-value.ts

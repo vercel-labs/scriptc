@@ -14,7 +14,11 @@ import {
   type IrType,
 } from "../../ir/ir.js";
 import type { Node, Program, SourceFile, Symbol, Type } from "../ts7/adapter.js";
+import * as ts from "../ts7/adapter.js";
+import { numLit } from "../../ir/build.js";
+import type { ScrDiagnostic } from "../../diagnostics/diagnostic.js";
 import { Lowerer } from "./lowerer.js";
+import { newFnCtx } from "./function-context.js";
 import { UnionRegistry } from "../type-mapper.js";
 import { classMethodValue } from "./class-method-values.js";
 
@@ -729,4 +733,80 @@ test("an overflow plan made under an in-progress assumption does not survive its
     lowerer.coercions.widthPlanDepth = 0;
     lowerer.coercions.widthPlans.clear();
   }
+});
+
+/** The stub Lowerer with one function context open, as a lowering inside a
+ * body has it. */
+function withContext<T>(run: (lowerer: Lowerer) => T): T {
+  const lowerer = context();
+  lowerer.fnStack.push(newFnCtx(false, null, null, VOID));
+  try {
+    return run(lowerer);
+  } finally {
+    lowerer.fnStack.pop();
+  }
+}
+
+/** The value a request for `node` produced, or null when the real lowering
+ * ran on this stand-in node and threw. */
+function loweredAgain(lowerer: Lowerer, node: ts.Expression): unknown {
+  try {
+    return lowerer.lowerExpr(node);
+  } catch {
+    return null;
+  }
+}
+
+/** Counts `report` during one lowering of the stand-in node and answers
+ * whether the next request for it lowered it again. */
+function keptWhen(report: (lowerer: Lowerer) => void): boolean {
+  return withContext((lowerer) => {
+    const frame = lowerer.openOperandFrame();
+    const node = { kind: 0 } as unknown as ts.Expression;
+    const value = numLit(1, loc);
+    const lower = vi.spyOn(lowerer, "lowerExpr").mockImplementation(() => {
+      report(lowerer);
+      return value;
+    });
+    try {
+      expect(lowerer.lowerKeptOperand(node)).toBe(value);
+    } finally {
+      lower.mockRestore();
+    }
+    try {
+      return loweredAgain(lowerer, node) === value;
+    } finally {
+      lowerer.diagSink = null;
+      lowerer.closeOperandFrame(frame);
+    }
+  });
+}
+
+test("a kept operand stands for the forms that follow until something is reported", () => {
+  expect(keptWhen(() => {})).toBe(true);
+});
+
+test("a diagnostic a capture buffer took is not kept with the operand", () => {
+  const kept = keptWhen((lowerer) => {
+    lowerer.diagSink = [];
+    lowerer.diagSink.push({ code: "SC2020", message: "no lowering" } as ScrDiagnostic);
+  });
+  // The capture buffer owns the report: a form that took a value which
+  // reported under it would hold a refusal the buffer may drop, so the next
+  // form lowers the operand again and reports it there.
+  expect(kept).toBe(false);
+});
+
+test("a diagnostic on the build is not kept with the operand", () => {
+  const kept = keptWhen((lowerer) => {
+    lowerer.diags.push({ code: "SC2020", message: "no lowering" } as ScrDiagnostic);
+  });
+  expect(kept).toBe(false);
+});
+
+test("a deferred fence is not kept with the operand", () => {
+  const kept = keptWhen((lowerer) => {
+    lowerer.runtimeFences.push({ code: "SC2020", message: "no lowering" } as never);
+  });
+  expect(kept).toBe(false);
 });

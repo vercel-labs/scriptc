@@ -39,7 +39,7 @@
  * other call may run user code that adds, deletes, defines, freezes or
  * replaces a property, so the default for an unrecognized node is a
  * clobber. */
-import type { IrExpr, IrFunction, IrStmt, IrType } from "./ir.js";
+import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType } from "./ir.js";
 import type { JsIcSites } from "./js-ic.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
 
@@ -401,7 +401,7 @@ const INERT_SOURCES: ReadonlySet<IrType["kind"]> = new Set<IrType["kind"]>([
 /** The jsval conversions of the inert sources: their boxes stay inert. A
  * `js.fromBigInt` box is not inert, since scr_dyn_region_inert does not
  * cover SCR_DYN_BIGINT. */
-const INERT_BOXINGS: ReadonlySet<string> = new Set<string>([
+const INERT_BOXINGS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "js.fromF64",
   "js.fromBool",
   "js.fromStr",

@@ -1535,6 +1535,11 @@ done:
   return out;
 }
 
+static bool sw_key_extractable(const ScrDyn *value) {
+  const SwKey *k = sw_key_of(value);
+  return k != NULL && k->extractable;
+}
+
 static ScrDyn *sw_key_object_from(const ScrDyn *crypto_key) {
   SwKey *k = sw_key_of(crypto_key);
   if (!k) {
@@ -1592,6 +1597,7 @@ static const ScrWcAsymmetric sw_table = {
     .get_public_key = sw_get_public_key,
     .to_crypto_key = sw_to_crypto_key,
     .key_object_from = sw_key_object_from,
+    .extractable = sw_key_extractable,
     .is_key = sw_is_key,
     .key_is_private = sw_key_is_private,
 };

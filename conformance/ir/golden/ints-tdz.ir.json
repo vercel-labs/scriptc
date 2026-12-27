@@ -1,0 +1,228 @@
+{
+  "format": "scriptc-ir",
+  "formatVersion": 1,
+  "irVersion": 17,
+  "runtimeAbi": {
+    "min": 55,
+    "max": 55
+  },
+  "capabilities": [
+    "core-static",
+    "ints"
+  ],
+  "producer": {
+    "name": "scriptc-conformance",
+    "version": "1"
+  },
+  "sources": [
+    {
+      "file": "conformance/ints-tdz.ir.json"
+    }
+  ],
+  "module": {
+    "irVersion": 17,
+    "sourceFile": "conformance/ints-tdz.ir.json",
+    "entry": "__main",
+    "functions": [
+      {
+        "name": "__main",
+        "params": [],
+        "returnType": {
+          "kind": "void"
+        },
+        "locals": [],
+        "body": [
+          {
+            "kind": "exprStmt",
+            "expr": {
+              "kind": "call",
+              "callee": "reassign",
+              "args": [
+                {
+                  "kind": "numLit",
+                  "value": 1,
+                  "spelling": "1",
+                  "type": {
+                    "kind": "i64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints-tdz.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                }
+              ],
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints-tdz.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints-tdz.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          },
+          {
+            "kind": "return",
+            "value": null,
+            "loc": {
+              "file": "conformance/ints-tdz.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints-tdz.ir.json",
+          "start": 0,
+          "end": 1
+        }
+      },
+      {
+        "name": "reassign",
+        "params": [
+          {
+            "localId": "a",
+            "name": "a",
+            "type": {
+              "kind": "i64"
+            }
+          }
+        ],
+        "returnType": {
+          "kind": "i64"
+        },
+        "locals": [
+          {
+            "id": "a",
+            "name": "a",
+            "type": {
+              "kind": "i64"
+            },
+            "mutable": false
+          },
+          {
+            "id": "x",
+            "name": "x",
+            "type": {
+              "kind": "i64"
+            },
+            "mutable": true,
+            "boxed": true,
+            "tdz": true
+          }
+        ],
+        "body": [
+          {
+            "kind": "varDecl",
+            "localId": "x",
+            "init": null,
+            "loc": {
+              "file": "conformance/ints-tdz.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          },
+          {
+            "kind": "assign",
+            "localId": "x",
+            "value": {
+              "kind": "varRef",
+              "localId": "a",
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints-tdz.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "initializes": true,
+            "loc": {
+              "file": "conformance/ints-tdz.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          },
+          {
+            "kind": "assign",
+            "localId": "x",
+            "value": {
+              "kind": "bin",
+              "op": "+",
+              "left": {
+                "kind": "varRef",
+                "localId": "a",
+                "type": {
+                  "kind": "i64"
+                },
+                "loc": {
+                  "file": "conformance/ints-tdz.ir.json",
+                  "start": 0,
+                  "end": 1
+                }
+              },
+              "right": {
+                "kind": "numLit",
+                "value": 3,
+                "spelling": "3",
+                "type": {
+                  "kind": "i64"
+                },
+                "loc": {
+                  "file": "conformance/ints-tdz.ir.json",
+                  "start": 0,
+                  "end": 1
+                }
+              },
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints-tdz.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints-tdz.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          },
+          {
+            "kind": "return",
+            "value": {
+              "kind": "varRef",
+              "localId": "x",
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints-tdz.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints-tdz.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints-tdz.ir.json",
+          "start": 0,
+          "end": 1
+        }
+      }
+    ]
+  }
+}

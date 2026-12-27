@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-expando-frozen-instance.ts"
+ ],
+ "diags": []
+}

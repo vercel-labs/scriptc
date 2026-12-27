@@ -10,6 +10,7 @@
  * order, the object protocol, error messages) is therefore the dyn
  * operator's own. */
 #include "scr_js.h"
+#include "scr_closure.h"
 
 /* ── reference counting ──────────────────────────────────────────────── */
 
@@ -261,6 +262,36 @@ ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right) {
   if (scr_exc_pending()) return left;
   scr_js_release(left);
   return out;
+}
+
+ScrDyn *scr_js_box_add(struct ScrBox *box, ScrJsVal right) {
+  ScrDyn *head;
+  memcpy(&head, &box->slot, sizeof head);
+#if SCR_JS_IMMEDIATES
+  /* A string the box alone holds, in a cell the box alone holds, with a
+   * suffix whose ToString runs no user code: nothing else can observe the
+   * text, so it takes the suffix in its own block (scr_str_concat_move) and
+   * an append loop through a captured binding is linear. */
+  if (head && head->kind == SCR_DYN_STR && head->rc == 1 && head->v.str->rc == 1) {
+    ScrStr *rs = scr_js_primitive_string(right);
+    if (rs) {
+      head->v.str = scr_str_concat_move(head->v.str, rs);
+      scr_str_release(rs);
+      return scr_dyn_retain(head);
+    }
+  }
+#endif
+  /* The general case is the snapshot, add and store the compiler emits
+   * otherwise: the left value is read before a conversion can run user
+   * code that rebinds the box. */
+  ScrDyn *cell = head ? head : scr_dyn_undefined();
+  ScrJsVal left = scr_js_of_cell(scr_dyn_retain(cell));
+  ScrJsVal out = scr_js_add(left, right);
+  scr_js_release(left);
+  if (scr_exc_pending()) return scr_dyn_undefined();
+  ScrDyn *value = scr_js_to_dyn(out);
+  scr_box_set_ref(box, scr_dyn_retain(value));
+  return value;
 }
 
 /* The number case of scr_dyn_arithmetic: the compiler inlines - * / %, so

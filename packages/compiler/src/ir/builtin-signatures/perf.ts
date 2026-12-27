@@ -33,6 +33,8 @@ export const perfSignatures = defineLibFnSignatures({
   "perf.timerify": { argTypes: [DYN], result: DYN },
   "perf.resourceClear": { argTypes: [DYN], result: VOID },
   "perf.resourceBufferSize": { argTypes: [DYN], result: VOID },
+  "perf.addListener": { argTypes: [DYN], result: VOID },
+  "perf.onHandlerSet": { argTypes: [DYN], result: VOID },
   "perf.entryResourceNum": { argTypes: [F64, F64], result: F64 },
   "perf.entryResourceHas": { argTypes: [F64, F64], result: F64 },
   "perf.entryResourceStr": { argTypes: [F64, F64], result: STRING },

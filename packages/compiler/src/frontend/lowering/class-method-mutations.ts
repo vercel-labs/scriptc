@@ -259,13 +259,16 @@ export function collectClassMethodMutations(
   };
   const functionFreeDictionary = (value: ts.Expression): boolean => {
     const type = lowerer.typeOf(value);
-    if (lowerer.classImplementedProtocol(type)) return false;
-    return lowerer.checker
+    // A type with no string index holds no method name, so the protocol
+    // answer cannot change this one. Ask the index first: reading a type's
+    // members for the protocol query costs far more than its index infos,
+    // and most receivers of a computed write have no string index.
+    const stringIndexes = lowerer.checker
       .getIndexInfosOfType(type)
-      .some(
-        (index) =>
-          (index.keyType.flags & ts.TypeFlags.StringLike) !== 0 && functionFree(index.type),
-      );
+      .filter((index) => (index.keyType.flags & ts.TypeFlags.StringLike) !== 0);
+    if (stringIndexes.length === 0) return false;
+    if (lowerer.classImplementedProtocol(type)) return false;
+    return stringIndexes.some((index) => functionFree(index.type));
   };
   const literalLoopKeys = (key: ts.Expression): (string | number)[] | null => {
     if (!ts.isIdentifier(key)) return null;

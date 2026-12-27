@@ -167,6 +167,7 @@ typedef struct ScCipher {
   bool wrap_decrypt_block; /* key wrap: the AES key schedule decrypts */
   ScrStr *decoder; /* the StringDecoder encoding once string output starts */
   double pending;  /* the decoder's carried bytes */
+  ScrDyn *props;
   /* The Transform of a cipher used as a stream (+1) and its release
    * (scr_stream.c). Its steps hold the cipher, so the cipher is a
    * collector-headered object behind a traced handle, and the pair is
@@ -183,11 +184,23 @@ static void *sc_retain(void *h) {
 static void sc_trace(void *h, ScrTraceVisit visit, void *ctx) {
   ScCipher *c = h;
   if (c->stream) visit(c->stream, ctx);
+  if (c->props) visit(c->props, ctx);
+}
+
+/* ScrDynHandleOps.adopt_props: the table (+1) is the cipher's now. */
+static void sc_adopt_props(void *h, ScrDyn *props) { ((ScCipher *)h)->props = props; }
+
+/* Drops a freed handle's own-property slot; NULL in a link without the table. */
+extern void scr_dyn_handle_props_released(const void *handle) __attribute__((weak));
+
+static void sc_notify_released(const void *handle) {
+  if (scr_dyn_handle_props_released) scr_dyn_handle_props_released(handle);
 }
 
 /* The collector frees the stream itself; the rest is released here. */
 static void sc_gcfree(void *h) {
   ScCipher *c = h;
+  sc_notify_released(c);
   mbedtls_aes_free(&c->aes);
   mbedtls_des3_free(&c->des3);
   mbedtls_gcm_free(&c->gcm);
@@ -201,8 +214,11 @@ static void sc_gcfree(void *h) {
 
 static void sc_destroy(void *h) {
   ScCipher *c = h;
+  ScrDyn *props = c->props;
+  c->props = NULL;
   void *stream = c->stream;
   c->stream = NULL;
+  if (props) scr_dyn_release(props);
   if (stream) c->stream_release(stream);
   sc_gcfree(c);
 }
@@ -827,7 +843,9 @@ static ScrDyn *sc_cipher_new(bool decrypt, ScrDyn *cipher, ScrDyn *key, ScrDyn *
     goto done;
   }
   ScrDynHandleTag tag = decrypt ? SCR_DYNH_DECIPHER : SCR_DYNH_CIPHER;
-  scr_dyn_handle_install(tag, decrypt ? &sc_ops_decipher : &sc_ops_cipher);
+  scr_dyn_handle_share_methods(SCR_DYNH_DECIPHER, SCR_DYNH_CIPHER);
+  scr_dyn_handle_install(SCR_DYNH_CIPHER, &sc_ops_cipher);
+  scr_dyn_handle_install(SCR_DYNH_DECIPHER, &sc_ops_decipher);
   result = scr_dyn_new_handle(c, tag); /* retains */
   sc_release(c);
 done:
@@ -1854,6 +1872,7 @@ static const ScrDynHandleTransform sc_transform_ops = {
   sc_stream_get, sc_stream_set, sc_stream_update, sc_stream_final, sc_trace,
 };
 
+static const ScrDynHandleName sc_no_attributes[] = {{NULL, 0}};
 static ScrDynHandleOps sc_ops_cipher;
 static ScrDynHandleOps sc_ops_decipher;
 
@@ -1938,28 +1957,32 @@ static ScrDyn *sc_get(void *h, const char *key, size_t key_len) {
     ScrDyn *value = scr_handle_stream_hooks->get(sc_ops_of(h), h, key, key_len);
     if (value || scr_exc_pending()) return value;
   }
-  static const char message[] =
-    "Cipheriv and Decipheriv property reads have no lowering other than the stream properties; call "
-    "update(), final(), setAAD(), setAutoPadding(), getAuthTag() or setAuthTag()";
-  static const char streamless[] =
-    "Cipheriv and Decipheriv property reads through an untyped value have no lowering in a program "
-    "that uses no streams";
-  if (scr_handle_stream_hooks) scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  else scr_throw_error_msg_code(SCR_ERR_ERROR, streamless, sizeof streamless - 1, "SC2020");
   return NULL;
 }
 
 static bool sc_set(void *h, const char *key, size_t key_len, const ScrDyn *value) {
   (void)h; (void)key; (void)key_len; (void)value;
-  static const char message[] = "Writing Cipheriv and Decipheriv properties has no lowering";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return true;
+  return false;
 }
 
+static const ScrDynHandleMethod sc_cipher_methods[] = {
+    {"update", 3, false}, {"final", 1, false}, {"setAAD", 2, false},
+    {"setAutoPadding", 1, false}, {"getAuthTag", 0, false}, {NULL, 0, false}};
+static const ScrDynHandleMethod sc_decipher_methods[] = {
+    {"update", 3, false}, {"final", 1, false}, {"setAAD", 2, false},
+    {"setAuthTag", 2, false}, {"setAutoPadding", 1, false}, {NULL, 0, false}};
 static ScrDynHandleOps sc_ops_cipher = {"Cipheriv", sc_retain, sc_release, sc_invoke, sc_get, sc_set, NULL, NULL, NULL,
-                                       .transform = &sc_transform_ops};
+                                       .transform = &sc_transform_ops,
+                                       .methods = sc_cipher_methods,
+                                       .attributes = sc_no_attributes,
+                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                       .adopt_props = &sc_adopt_props};
 static ScrDynHandleOps sc_ops_decipher = {"Decipheriv", sc_retain, sc_release, sc_invoke, sc_get, sc_set, NULL, NULL, NULL,
-                                         .transform = &sc_transform_ops};
+                                         .transform = &sc_transform_ops,
+                                       .methods = sc_decipher_methods,
+                                       .attributes = sc_no_attributes,
+                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                       .adopt_props = &sc_adopt_props};
 
 /* ── the typed Cipheriv/Decipheriv methods ──────────────────────────── */
 

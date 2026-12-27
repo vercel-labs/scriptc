@@ -78,6 +78,7 @@ export function executableLinkFeatures(
     fetch: features.fetch,
     ...(features.eventTarget || features.fsWebStream ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    ...(features.wasmStreaming ? { wasmStreaming: true } : {}),
     ...(features.wasmJspi ? { wasmJspi: true } : {}),
     // A program that loads a Node-API addon: links scr_napi.c and exports
     // the napi_* ABI from the executable's dynamic symbol table.
@@ -87,11 +88,13 @@ export function executableLinkFeatures(
     ...(jsObjectModel ? { jsObjectModel: true } : {}),
     mutableBuffers: features.mutableBuffers,
     ...(features.fsFlags ? { fsFlags: true } : {}),
+    ...(features.inspPromise ? { inspPromise: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
     ...(features.fsBytesWrites ? { fsBytesWrites: true } : {}),
+    ...(features.fspAsync ? { fspAsync: true } : {}),
     ...(features.strdecDyn ? { strdecDyn: true } : {}),
     ...(features.processExtras ? { processExtras: true } : {}),
     ...(features.streamWriteErrors ? { streamWriteErrors: true } : {}),
@@ -114,6 +117,7 @@ export function executableLinkFeatures(
     assert: features.assert,
     inspect: features.inspect,
     dynInvoke: features.dynInvoke || features.fsWebStream || features.fsOpenAsBlob || jsObjectModel,
+    ...(features.nativeProxy ? { nativeProxy: true } : {}),
     dc: features.dc,
     dynAsync: features.dynAsync,
     ...(features.promiseGeneric ? { promiseGeneric: true } : {}),
@@ -153,6 +157,7 @@ export function executableLinkFeatures(
       : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
+    ...(features.ints ? { ints: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
     ...(features.tracebacks ? { tracebacks: true } : {}),
     ...(features.floatDigits ? { floatDigits: true } : {}),
@@ -191,7 +196,8 @@ export function executableLinkFeatures(
       features.symbol ||
       features.fsWebStream ||
       features.inspectFunctionValue === true ||
-      features.utilPromisify === true,
+      features.utilPromisify === true ||
+      features.http2,
     ...(features.fsOpenAsBlob ? { fsOpenAsBlob: true } : {}),
     bigint: features.bigint,
     ...(features.bigstats || features.fsOpenAsBlob ? { bigstats: true } : {}),
@@ -229,6 +235,12 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    // The Proxy runtime's descriptor and set unit (scr_dyn_proxy_ops.c): the
+    // emitted start-up installs its table, and the object model's object
+    // spread and own-key enumeration reach a Proxy through it. A program that
+    // compiles Proxy natively links the table too, whose entries are the same
+    // native entry points the object model calls directly.
+    ...(features.proxy ? { proxy: true } : {}),
     ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),

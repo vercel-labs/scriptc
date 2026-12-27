@@ -17,7 +17,7 @@ const names = (targets as { name: string; kind: string }[]).map((target) => targ
 
 test("the driver's targets are the fuzz program's subcommands", () => {
   const program = readFileSync(join(fuzz, "main.ts"), "utf8");
-  const subcommands = [...program.matchAll(/target === "([a-z-]+)"/g)].map((match) => match[1]);
+  const subcommands = [...program.matchAll(/target === "([a-z0-9-]+)"/g)].map((match) => match[1]);
   expect(subcommands.toSorted()).toEqual(names.toSorted());
 });
 

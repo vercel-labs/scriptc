@@ -21,6 +21,7 @@
  */
 #include "scr_runtime.h"
 #include "scr_worker.h"
+#include "scr_dyn_proxy_ops.h"
 
 #include <assert.h>
 #include <sched.h>
@@ -389,6 +390,9 @@ static void run_limits_before_stdout_case(void) {
 int main(void) {
   scr_init();
   scr_lib_init(0, NULL);
+  /* The proxy case builds a Proxy, so the fixture installs the table a
+   * program that can create one installs (scr_dyn_proxy_ops.h). */
+  scr_dyn_proxy_install();
   run_argv_property_case();
   run_throwing_getter_case();
   run_stack_getter_case();

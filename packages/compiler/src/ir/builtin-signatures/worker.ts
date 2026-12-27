@@ -37,4 +37,8 @@ export const workerSignatures = defineLibFnSignatures({
   /** new BroadcastChannel(...args) (scr_worker_events.c; may throw), after
    * event.broadcastInstall, which installs its EventTarget side. */
   "worker.broadcastChannel": { argTypes: [DYN], result: DYN },
+  "worker.postMessageToThread": {
+    argTypes: [DYN, DYN, DYN, DYN],
+    result: { kind: "promise", inner: VOID },
+  },
 });

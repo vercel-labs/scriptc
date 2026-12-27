@@ -141,6 +141,7 @@ _Static_assert(offsetof(ScrJsonBuf, data) == 0 && offsetof(ScrJsonBuf, len) == s
                "LLVM backend expects ScrJsonBuf to start with { data, len, cap }");
 
 void scr_jb_init(ScrJsonBuf *b);
+void scr_ds_put_value(ScrJsonBuf *b, const ScrDyn *value);
 /* String conversion of a class instance whose ToString is
  * Object.prototype.toString and whose class has a Symbol.toStringTag
  * getter: appends "[object Tag]" and answers true, also with the getter's

@@ -10,4 +10,8 @@ export const disposableSignatures = defineLibFnSignatures({
   "disposable.stackNew": { argTypes: [], result: DYN },
   "disposable.stackIs": { argTypes: [DYN], result: BOOL },
   "disposable.stackUseCallback": { argTypes: [DYN, DYN, DYN], result: BOOL },
+  "disposable.asyncStackNew": { argTypes: [], result: DYN },
+  "disposable.asyncStackIs": { argTypes: [DYN], result: BOOL },
+  "disposable.asyncStackUseCallback": { argTypes: [DYN, DYN, DYN], result: BOOL },
+  "disposable.asyncStackUseFallback": { argTypes: [DYN, DYN, DYN], result: BOOL },
 });

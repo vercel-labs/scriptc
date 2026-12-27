@@ -29,6 +29,7 @@ import {
   fenceSpeculativeWasiFunctions,
   moduleWasiUnavailableSurface,
   targetRefusalDiag,
+  wasiTargetName,
 } from "../backend/target-diagnostics.js";
 import type { LowerResult, LowerStats } from "../frontend/lowering/lowerer.js";
 import type { Frontend, FrontendFactory } from "../frontend/pipeline.js";
@@ -673,6 +674,7 @@ function prepareRound(
       lowered = fe.lower(
         {
           ...(islandDecision !== null ? { nodeIslands: islandDecision } : {}),
+          ...(opts.strict === true ? { strict: true } : {}),
           // The lowering stops as soon as one pass's failure implies a retry
           // (decideRetry above). A round that would not retry runs the full
           // pipeline, so a failing build still reports from the pass that
@@ -777,7 +779,7 @@ function prepareRound(
     if (buildPlatform === "wasi") {
       const entryLoc: SrcLoc = { file: entryPath, start: 0, end: 0 };
       if (opts.sanitize) {
-        return fail([targetRefusalDiag("wasm32-wasi", "--sanitize", entryLoc)]);
+        return fail([targetRefusalDiag(wasiTargetName(), "--sanitize", entryLoc)]);
       }
       if (ffi !== null && (ffi.systemLibraries.length > 0 || (ffi.frameworks?.length ?? 0) > 0)) {
         // A wasm32-wasi module links its C dependencies as wasm objects and
@@ -785,7 +787,7 @@ function prepareRound(
         // names against and no Darwin framework loader.
         return fail([
           targetRefusalDiag(
-            "wasm32-wasi",
+            wasiTargetName(),
             "system libraries or frameworks in an FFI manifest (link the code into a wasm archive under 'libraries' instead)",
             entryLoc,
           ),
@@ -794,7 +796,7 @@ function prepareRound(
       fenceSpeculativeWasiFunctions(lowered.module);
       const unavailable = moduleWasiUnavailableSurface(lowered.module);
       if (unavailable !== null) {
-        return fail([targetRefusalDiag("wasm32-wasi", unavailable.surface, unavailable.loc)]);
+        return fail([targetRefusalDiag(wasiTargetName(), unavailable.surface, unavailable.loc)]);
       }
     }
     sourceTexts = fe.sourceTexts();

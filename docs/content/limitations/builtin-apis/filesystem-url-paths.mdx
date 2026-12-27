@@ -2,6 +2,9 @@
   A URL path with options that are not literals is refused where Node checks those options before it converts the URL, except a `readFileSync` encoding.
   `fs.promises` functions also refuse a string path before a URL path; pass `fileURLToPath(url)` instead.
   In JavaScript, an untyped path of a synchronous `fs` function is checked as Node.js checks it: a string, a `file:` URL or a `Uint8Array` is the path, and any other value throws Node's `ERR_INVALID_ARG_TYPE`.
-  `readFileSync`, `writeFileSync` and `appendFileSync` take a file descriptor only as a statically typed number; a number passed through an untyped value throws `SC2020`.
-  A `Uint8Array` path must hold UTF-8 text; other bytes, which Node.js hands to the system unchanged, throw `SC2020`.
+  `readFileSync`, `writeFileSync` and `appendFileSync` take a file descriptor either as a statically typed number or through an untyped value, which reads or writes the caller's descriptor and leaves it open.
+  A descriptor passed through an untyped value reads with its options record validated as Node.js does, checking the encoding and the signal and ignoring the flag, while a statically typed number accepts a string encoding or an `{ encoding }` / `{ encoding, flag }` record and refuses a record without an encoding, such as `{ flag: "r" }` alone, or with an unsupported option such as `signal`, with `SC2020`.
+  `writeFileSync` and `appendFileSync` take a descriptor with no options or a `"utf8"` encoding, and refuse every other options argument with `SC2020`.
+  A `Uint8Array` path is handed to the system as the bytes it holds, so a name that is not UTF-8 text names the same file Node.js names.
+  An error that reports a path whose bytes are not UTF-8 text decodes them lossily, one replacement character (`U+FFFD`) per maximal subpart, so a statically typed string path holding a lone surrogate reports three where Node.js reports one.
   `existsSync`, `realpathSync`, `truncateSync`, the callback functions and `fs.promises` report an untyped path that is not a string with a `TypeError` that has no `code`.

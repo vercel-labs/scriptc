@@ -37,6 +37,7 @@ import {
   type IrLocal,
   type IrType,
   STRING,
+  SYMBOL_T,
   type SrcLoc,
   UNDEFINED_T,
   arrayOf,
@@ -1039,6 +1040,9 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       if (bi.module === "events" && bi.member === "captureRejectionSymbol") {
         return captureRejectionSymbolValue(loc);
       }
+      if (bi.module === "http2" && bi.member === "sensitiveHeaders") {
+        return { kind: "libCall", fn: "http2.sensitiveSymbol", args: [], type: SYMBOL_T, loc };
+      }
       // node:cluster: a named import reads the same runtime values the
       // namespace member does (isPrimary/isWorker/isMaster, the policy,
       // settings/workers/worker).
@@ -1481,7 +1485,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
           "Proxy constructor values have no native lowering; use a direct new Proxy with checked-native plain objects",
         Reflect:
           "reflective property access has no static lowering — read and call members directly",
-        Intl: "native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format(), Intl.NumberFormat's resolvedOptions() (the default locale or a string locale tag, negotiated as Node does), the toLocaleString() forms that construct them, and Intl.Segmenter with grapheme or word granularity; locale lists, DateTimeFormat/ListFormat resolvedOptions, and the other Intl constructors remain unsupported",
+        Intl: "native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format(), Intl.NumberFormat's resolvedOptions() (the default locale or a string locale tag, negotiated as Node does), the toLocaleString() forms that construct them, and Intl.Segmenter over a locale list or options with grapheme, word or sentence granularity and its resolvedOptions(); supportedLocalesOf, DateTimeFormat/ListFormat resolvedOptions, and the other Intl constructors remain unsupported",
         SharedArrayBuffer: "use direct new SharedArrayBuffer(length) for fixed shared storage",
         ArrayBuffer:
           "ArrayBuffer constructor values have no native lowering; use new ArrayBuffer(length) for fixed-length shared storage",

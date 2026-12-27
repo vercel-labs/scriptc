@@ -46,6 +46,7 @@ const SOURCES = [
   "scr_url.c",
   "scr_url_params.c",
   "scr_json.c",
+  "scr_dyn_proxy_ops.c",
   "scr_node_builtin.c",
   "scr_async.c",
   "scr_async_dyn.c",

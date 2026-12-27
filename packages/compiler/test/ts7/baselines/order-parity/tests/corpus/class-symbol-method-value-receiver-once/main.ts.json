@@ -1,4 +1,6 @@
 {
- "order": ["<repo>/tests/corpus/class-symbol-method-value-receiver-once/main.ts"],
+ "order": [
+  "<repo>/tests/corpus/class-symbol-method-value-receiver-once/main.ts"
+ ],
  "diags": []
 }

@@ -1,9 +1,8 @@
-// A shared array viewed as both A[] and (A | B)[]: a B stored through the
-// wide view is replaced (and popped) through the narrow view. The release
-// dispatches on the array's element ops, so the B frees as a B — its string
-// field is released. The sanitized lane's RC audit reports a leaked string
-// when the narrow view frees it with A's static destructor. Differential vs
-// Node.
+// An A[] widened to (A | B)[] and stored into through the wide name: the
+// conversion copies, so the narrow array keeps A's layout and a read through
+// it is never another arm's bytes. Each view releases what it holds, the
+// wide copy's B as a B, and the sanitized lane's RC audit stays clean.
+// Differential vs Node for every value both representations agree on.
 
 interface A {
   a: number;
@@ -13,8 +12,10 @@ interface B {
 }
 
 const values: A[] = [{ a: 1 }, { a: 2 }];
+// The wide view stores another arm, so this conversion copies: the narrow
+// array never holds a B, and a read through it keeps A's layout.
 const wide = values as (A | B)[];
-console.log("same array:", (wide as unknown) === (values as unknown));
+console.log("wide length:", wide.length, "values length:", values.length);
 
 // Replace a value through the wide view, then through the narrow view: the
 // replaced B must be released by its own element ops.

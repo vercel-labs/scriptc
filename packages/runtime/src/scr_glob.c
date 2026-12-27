@@ -17,13 +17,18 @@
  * Every allocation of one call comes from an arena released at the end,
  * so the port can keep the original's immutable-string style. */
 #include "scr_runtime.h"
+#include "scr_system_errors.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 /* ── arena ───────────────────────────────────────────────────────────── */
 
@@ -2281,6 +2286,7 @@ typedef struct {
 typedef struct {
   ScrStr *path;
   GwPats pats;
+  bool first;
 } GwItem;
 
 struct ScrFsGlob {
@@ -2296,18 +2302,21 @@ typedef struct {
   GwPool pool;
   Ctx ctx; /* the include patterns' case mode, for segment tests */
   ScrStr *root;
+  ScrStr *first_root;
   bool follow;
   bool with_types;
   bool async_types; /* fs/promises Dirents carry resolved parent paths */
   ScrDyn *exclude_fn;
   Matcher *exclude;
   size_t nexclude;
+  bool exclude_array;
   GwPat **patterns;
   size_t npatterns;
   GwMap stats, follow_stats, readdirs, realpaths, seen, subpatterns;
   GwMap result_set;
   ScrStr **results;
-  size_t nresults, capresults;
+  ScrStr **fulls;
+  size_t nresults, capresults, capfulls;
   GwItem *queue;
   size_t nqueue, capqueue;
 } Gw;
@@ -2491,6 +2500,54 @@ static bool gw_is_globstar(const Pat *p) { return p && p->kind == PAT_GLOBSTAR; 
 static bool gw_is_string(const Pat *p) { return p && p->kind == PAT_STRING; }
 static bool gw_is_str(const Pat *p, const char *c) { return gw_is_string(p) && s_eq_c(p->str, c); }
 
+/* process.cwd() as path.resolve reads it; NULL with `err` set when the
+ * directory is gone. */
+static ScrStr *gw_cwd(Gw *w, int *err) {
+#ifdef _WIN32
+  (void)err;
+  return gw_keep(w, scr_process_cwd());
+#else
+  char buf[4096];
+  if (!getcwd(buf, sizeof buf)) {
+    *err = errno;
+    return NULL;
+  }
+  return gw_keep(w, scr_str_new(buf, strlen(buf)));
+#endif
+}
+
+/* The error Node's process.cwd() raises for a removed working directory. */
+static void gw_cwd_error(int e) {
+  const char *name = e == ERANGE ? "ERANGE" : "ENOENT";
+  const char *text = e == ERANGE ? "result too large" : "no such file or directory";
+  char message[256];
+  int length = snprintf(message, sizeof message, "%s: process.cwd failed with error %s%s, uv_cwd", name, text,
+                        e == ERANGE ? ""
+                                    : ", the current working directory was likely removed without changing the "
+                                      "working directory");
+  ScrStr *body = scr_str_new(message, (size_t)length);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, body);
+  scr_str_release(body);
+  scr_error_set_code(error, name);
+  error->system_errno = e == ERANGE ? SCR_NODE_UV__ERANGE : SCR_NODE_UV__ENOENT;
+  error->system_call = scr_str_new("uv_cwd", 6);
+  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+/* Node's resolve(root, value): every step reads a relative root against the
+ * live cwd, so a chdir from an exclude callback moves the root the next
+ * pattern walks. NULL with the uv_cwd error pending. */
+static ScrStr *gw_resolve_root(Gw *w, ScrStr *root, ScrStr *value) {
+  if (gw_is_absolute(value) || gw_is_absolute(root)) return gw_resolve(w, root, value);
+  int err = 0;
+  ScrStr *cwd = gw_cwd(w, &err);
+  if (!cwd) {
+    gw_cwd_error(err);
+    return NULL;
+  }
+  return gw_resolve(w, gw_resolve(w, cwd, root), value);
+}
+
 static bool gw_has_seen_symlinks(const GwPat *p) {
   for (size_t k = 0; k < p->indexes.n; k++)
     if (!gw_idx_has(&p->symlinks, p->indexes.v[k])) return true;
@@ -2531,6 +2588,18 @@ static unsigned char gw_kind_of_mode(unsigned mode) {
   if (S_ISDIR(mode)) return 2;
 #ifdef S_ISLNK
   if (S_ISLNK(mode)) return 3;
+#endif
+#ifdef S_ISFIFO
+  if (S_ISFIFO(mode)) return 4;
+#endif
+#ifdef S_ISSOCK
+  if (S_ISSOCK(mode)) return 5;
+#endif
+#ifdef S_ISCHR
+  if (S_ISCHR(mode)) return 6;
+#endif
+#ifdef S_ISBLK
+  if (S_ISBLK(mode)) return 7;
 #endif
   return 0;
 }
@@ -2638,10 +2707,7 @@ static bool gw_is_excluded(Gw *w, ScrStr *value) {
   return false;
 }
 
-/* The exclude callback on a path or entry name; false when it threw (the
- * exception stays pending and ends the walk). */
-static bool gw_exclude_call(Gw *w, ScrStr *value) {
-  ScrDyn *arg = scr_dyn_new_str(value);
+static bool gw_exclude_answer(Gw *w, ScrDyn *arg) {
   ScrDyn *out = scr_dyn_call(w->exclude_fn, &arg, 1, "options.exclude");
   scr_dyn_release(arg);
   if (!out) return false;
@@ -2650,12 +2716,26 @@ static bool gw_exclude_call(Gw *w, ScrStr *value) {
   return yes;
 }
 
-/* ResultSet#add. */
-static void gw_result(Gw *w, ScrStr *value) {
-  if (gw_is_excluded(w, gw_resolve(w, w->root, value))) return;
+static bool gw_exclude_call(Gw *w, ScrStr *value) {
+  return gw_exclude_answer(w, scr_dyn_new_str(value));
+}
+
+static bool gw_exclude_entry(Gw *w, ScrStr *name, ScrStr *parent, double kind) {
+  return gw_exclude_answer(w, scr_dirent_dyn(name, parent, kind));
+}
+
+/* ResultSet#add. `full` is the result's path as the walk resolved it; the
+ * exclusion compares against the options cwd only for exclude patterns, as
+ * Node sets the result set's root up. */
+static void gw_result(Gw *w, ScrStr *value, ScrStr *full) {
+  ScrStr *root = w->exclude_array ? w->root : gw_cstr(w, ".");
+  ScrStr *absolute = gw_resolve_root(w, root, value);
+  if (!absolute || gw_is_excluded(w, absolute)) return;
   if (gw_get(&w->result_set, value)) return;
   gw_put(&w->result_set, value, (void *)1);
   w->results = gw_grow(w->results, &w->capresults, w->nresults + 1, sizeof *w->results);
+  w->fulls = gw_grow(w->fulls, &w->capfulls, w->nresults + 1, sizeof *w->fulls);
+  w->fulls[w->nresults] = full;
   w->results[w->nresults++] = value;
 }
 
@@ -2684,14 +2764,18 @@ static void gw_sub(Gw *w, ScrStr *path, GwPat *p, bool replace) {
 /* #addSubpattern. */
 static void gw_add_subpattern(Gw *w, ScrStr *path, GwPat *p) {
   if (gw_is_excluded(w, path)) return;
-  ScrStr *fullpath = gw_resolve(w, w->root, path);
+  ScrStr *fullpath = gw_resolve_root(w, w->root, path);
+  if (!fullpath) return;
   if (w->nexclude) {
     ScrStr *slash = gw_keep(w, scr_str_concat(fullpath, gw_cstr(w, "/")));
     GwStat *st = gw_is_excluded(w, slash) ? gw_stat(w, fullpath) : NULL;
     if (st && st->kind == 2) return;
   }
   if (w->exclude_fn) {
-    bool skip = gw_exclude_call(w, path);
+    GwStat *entry = w->with_types ? gw_stat(w, path) : NULL;
+    bool skip = !w->with_types ? gw_exclude_call(w, path)
+              : entry          ? gw_exclude_entry(w, entry->name, gw_dirname(w, path), entry->kind)
+                               : false;
     if (scr_exc_pending() || skip) return;
   }
   gw_sub(w, path, p, false);
@@ -2728,9 +2812,10 @@ static bool gw_is_cyclic(Gw *w, ScrStr *path, bool is_directory, const GwPat *p)
 static ScrStr *gw_str_of(Gw *w, S s) { return gw_keep(w, s_to_str(s)); }
 
 /* #addSubpatterns. */
-static void gw_add_subpatterns(Gw *w, ScrStr *path, GwPat *p) {
+static void gw_add_subpatterns(Gw *w, ScrStr *path, GwPat *p, ScrStr *root_full) {
   if (gw_seen_add(w, path, p)) return;
-  ScrStr *fullpath = gw_resolve(w, w->root, path);
+  ScrStr *fullpath = root_full ? root_full : gw_resolve_root(w, w->root, path);
+  if (!fullpath) return;
   GwStat *st = gw_stat(w, fullpath);
   long last = p->last;
   bool is_directory = gw_is_directory(w, fullpath, st, p);
@@ -2761,12 +2846,13 @@ static void gw_add_subpatterns(Gw *w, ScrStr *path, GwPat *p) {
 
   if (is_last && gw_is_string(gw_at(p, -1))) {
     ScrStr *tail = gw_str_of(w, gw_at(p, -1)->str);
-    GwStat *found = gw_stat(w, gw_join(w, fullpath, tail));
-    if (found && (tail->len || is_directory)) gw_result(w, gw_join(w, path, tail));
+    ScrStr *full = gw_join(w, fullpath, tail);
+    GwStat *found = gw_stat(w, full);
+    if (found && (tail->len || is_directory)) gw_result(w, gw_join(w, path, tail), full);
     if (p->indexes.n == 1 && gw_idx_has(&p->indexes, (size_t)last)) return;
   } else if (is_last && gw_is_globstar(gw_at(p, -1)) &&
              (!gw_eq_c(path, ".") || gw_is_str(gw_at(p, 0), ".") || (last == 0 && st))) {
-    gw_result(w, path);
+    gw_result(w, path, fullpath);
   }
   if (scr_exc_pending()) return;
 
@@ -2814,13 +2900,14 @@ static void gw_add_subpatterns(Gw *w, ScrStr *path, GwPat *p) {
         bool matches_dot = is_dot && gw_test(w, p, next_non_glob, entry->name);
         if (is_dot && !matches_dot) continue;
         if (w->exclude_fn) {
-          bool skip = gw_exclude_call(w, entry->name);
+          bool skip = w->with_types ? gw_exclude_entry(w, entry->name, fullpath, entry->kind)
+                                    : gw_exclude_call(w, entry->name);
           if (scr_exc_pending()) return;
           if (skip) continue;
         }
         if (!from_symlink && entry_dir) gw_idx_add(w, &sub, index);
-        else if (!from_symlink && (long)index == last) gw_result(w, entry_path);
-        if (next_matches && (long)next_index == last && !is_last) gw_result(w, entry_path);
+        else if (!from_symlink && (long)index == last) gw_result(w, entry_path, entry_full);
+        if (next_matches && (long)next_index == last && !is_last) gw_result(w, entry_path, entry_full);
         else if (next_matches && entry_dir) gw_idx_add(w, &sub, index + 2);
         if ((next_matches || gw_is_str(gw_at(p, 0), ".")) && entry_dir && !from_symlink) gw_idx_add(w, &sub, next_index);
         if (!w->follow && entry->kind == 3) gw_idx_add(w, &nsym, index);
@@ -2834,11 +2921,11 @@ static void gw_add_subpatterns(Gw *w, ScrStr *path, GwPat *p) {
           } else {
             if (!gw_seen(w, path, p, next_index)) {
               gw_seen_add(w, path, gw_pat_child(w, p, gw_idx_one(w, next_index), (GwIdx){ 0 }, p->realpaths));
-              gw_result(w, path);
+              gw_result(w, path, fullpath);
             }
             if (!gw_seen(w, path, p, next_index) || !gw_seen(w, parent, p, next_index)) {
               gw_seen_add(w, parent, gw_pat_child(w, p, gw_idx_one(w, next_index), (GwIdx){ 0 }, p->realpaths));
-              gw_result(w, parent);
+              gw_result(w, parent, gw_join(w, w->root, parent));
             }
           }
         }
@@ -2847,12 +2934,12 @@ static void gw_add_subpatterns(Gw *w, ScrStr *path, GwPat *p) {
         if (gw_test(w, p, index, entry->name) && (long)index != last) {
           gw_idx_add(w, &sub, next_index);
         } else if (gw_is_str(current, ".") && gw_test(w, p, next_index, entry->name)) {
-          if ((long)next_index == last) gw_result(w, entry_path);
+          if ((long)next_index == last) gw_result(w, entry_path, entry_full);
           else gw_idx_add(w, &sub, next_index + 1);
         }
       }
       if (current && current->kind == PAT_REGEX && gw_test(w, p, index, entry->name)) {
-        if ((long)index == last) gw_result(w, entry_path);
+        if ((long)index == last) gw_result(w, entry_path, entry_full);
         else if (entry_dir) gw_idx_add(w, &sub, next_index);
       }
       if (scr_exc_pending()) return;
@@ -2862,24 +2949,25 @@ static void gw_add_subpatterns(Gw *w, ScrStr *path, GwPat *p) {
   }
 }
 
-static void gw_queue_push(Gw *w, ScrStr *path, GwPats pats) {
+static void gw_queue_push(Gw *w, ScrStr *path, GwPats pats, bool first) {
   w->queue = gw_grow(w->queue, &w->capqueue, w->nqueue + 1, sizeof *w->queue);
-  w->queue[w->nqueue++] = (GwItem){ path, pats };
+  w->queue[w->nqueue++] = (GwItem){ path, pats, first };
 }
 
 /* Glob#globSync's loop. */
 static void gw_run(Gw *w) {
   GwPats all = { NULL, 0, 0 };
   for (size_t i = 0; i < w->npatterns; i++) gw_pats_push(&all, w->patterns[i]);
-  gw_queue_push(w, gw_cstr(w, "."), all);
+  gw_queue_push(w, gw_cstr(w, "."), all, true);
   while (w->nqueue && !scr_exc_pending()) {
     GwItem item = w->queue[--w->nqueue];
-    for (size_t i = 0; i < item.pats.n && !scr_exc_pending(); i++) gw_add_subpatterns(w, item.path, item.pats.v[i]);
+    for (size_t i = 0; i < item.pats.n && !scr_exc_pending(); i++)
+      gw_add_subpatterns(w, item.path, item.pats.v[i], item.first && i == 0 ? w->first_root : NULL);
     free(item.pats.v);
     for (size_t i = 0; i < w->subpatterns.on; i++) {
       ScrStr *key = w->subpatterns.order[i];
       GwPats *l = *gw_get(&w->subpatterns, key);
-      gw_queue_push(w, key, *l); /* the queue item owns the list now */
+      gw_queue_push(w, key, *l, false); /* the queue item owns the list now */
     }
     gw_map_clear(&w->subpatterns);
   }
@@ -2935,6 +3023,7 @@ static void gw_free(Gw *w) {
   for (size_t i = 0; i < w->pool.n; i++) scr_str_release(w->pool.v[i]);
   free(w->pool.v);
   free(w->results);
+  free(w->fulls);
   free(w->queue);
   scr_dyn_release(w->exclude_fn);
   ar_free(&w->a);
@@ -2996,11 +3085,12 @@ static bool gw_begin(Gw *w, const ScrDyn *pattern, const ScrDyn *options, ScrDyn
         ok = false;
       }
       if (ok) {
+        w->exclude_array = true;
         w->nexclude = list->v.arr.len;
         w->exclude = ar_alloc(&w->a, (w->nexclude ? w->nexclude : 1) * sizeof *w->exclude);
         for (size_t i = 0; ok && i < w->nexclude; i++) {
-          ScrStr *abs = gw_resolve(w, w->root, list->v.arr.items[i]->v.str);
-          ok = glob_compile(&w->a, s_from_str(&w->a, abs), GW_WINDOWS, scr_glob_host_nocase(), false, &w->exclude[i]);
+          ScrStr *abs = gw_resolve_root(w, w->root, list->v.arr.items[i]->v.str);
+          ok = abs != NULL && glob_compile(&w->a, s_from_str(&w->a, abs), GW_WINDOWS, scr_glob_host_nocase(), false, &w->exclude[i]);
         }
       }
       scr_dyn_release(list);
@@ -3071,7 +3161,7 @@ static bool gw_begin(Gw *w, const ScrDyn *pattern, const ScrDyn *options, ScrDyn
 }
 
 /* The walk and its result snapshot. mode bit 0: Dirent rows; bit 1: the
- * fs/promises form (Dirents carry resolved parent paths). */
+ * fs/promises form (Dirents carry the walk's resolved paths). */
 static ScrFsGlob *gw_snapshot(Gw *w, bool types, bool resolved_parents) {
   ScrFsGlob *g = calloc(1, sizeof *g);
   if (!g) gw_oom();
@@ -3088,7 +3178,7 @@ static ScrFsGlob *gw_snapshot(Gw *w, bool types, bool resolved_parents) {
     ScrStr *path = w->results[i];
     g->paths[i] = scr_str_retain(path);
     if (!types) continue;
-    ScrStr *full = resolved_parents ? gw_resolve(w, w->root, path)
+    ScrStr *full = resolved_parents ? w->fulls[i]
                    : gw_is_absolute(path) ? path
                                           : gw_join(w, w->root, path);
     GwStat *st = gw_stat(w, full);
@@ -3111,9 +3201,6 @@ ScrFsGlob *scr_fs_glob(const ScrDyn *pattern, const ScrDyn *options, double mode
       scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
     } else if (!w.root) {
       scr_dyn_arg_type_fail("paths[0]", "of type string", bad_cwd);
-    } else if (types && w.exclude_fn) {
-      static const char message[] = "fs.glob exclude functions with withFileTypes have no native lowering";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
     } else {
       gw_run(&w);
       bool async_form = ((unsigned)mode & 2) != 0;
@@ -3180,6 +3267,116 @@ ScrArr *scr_fs_glob_strings(const ScrDyn *pattern, const ScrDyn *options) {
   return arr;
 }
 
+typedef struct {
+  size_t rc;
+  Gw w;
+#ifndef SCR_LIB
+  ScrAlsCtx *als;
+#endif
+  ScrDyn *cwd_error;
+  ScrDyn *error;
+  ScrDyn *result;
+  ScrDyn *callback;
+} ScrFsGlobJob;
+
+static void scr_fs_glob_job_destroy(ScrFsGlobJob *job) {
+  gw_free(&job->w);
+#ifndef SCR_LIB
+  scr_als_ctx_release(job->als);
+#endif
+  scr_dyn_release(job->cwd_error);
+  scr_dyn_release(job->error);
+  scr_dyn_release(job->result);
+  scr_dyn_release(job->callback);
+  free(job);
+}
+
+static void *scr_fs_glob_job_retain_v(void *p) {
+  ScrFsGlobJob *job = p;
+  job->rc++;
+  return job;
+}
+
+static void scr_fs_glob_job_release_v(void *p) {
+  ScrFsGlobJob *job = p;
+  if (--job->rc) return;
+  scr_fs_glob_job_destroy(job);
+}
+
+static ScrFsGlobJob *scr_fs_glob_job_new(const ScrDyn *callback) {
+  ScrFsGlobJob *job = calloc(1, sizeof *job);
+  if (!job) gw_oom();
+  job->rc = 1;
+  job->callback = scr_dyn_retain((ScrDyn *)callback);
+  return job;
+}
+
+#ifndef SCR_LIB
+static void scr_fs_glob_job_call(ScrFsGlobJob *job) {
+  ScrDyn *arguments = scr_dyn_new_arr();
+  if (job->error) {
+    scr_dyn_arr_push(arguments, job->error);
+    job->error = NULL;
+  } else {
+    scr_dyn_arr_push(arguments, scr_dyn_new_null());
+    if (job->result) scr_dyn_arr_push(arguments, job->result);
+    job->result = NULL;
+  }
+  scr_dyn_release(scr_dyn_apply(job->callback, arguments, "the filesystem callback"));
+  scr_dyn_release(arguments);
+}
+#endif
+
+#ifndef SCR_LIB
+static void scr_fs_glob_job_run(ScrFsGlobJob *job);
+
+static void scr_fs_glob_job_thunk(ScrClosure *closure) {
+  ScrFsGlobJob *job = scr_box_get_ref(closure->caps[0]);
+  ScrAlsCtx *prev = scr_als_dispatch_enter(job->als);
+  scr_fs_glob_job_run(job);
+  scr_als_dispatch_leave(prev);
+  scr_fs_glob_job_release_v(job);
+}
+
+static void scr_fs_glob_job_done_thunk(ScrClosure *closure) {
+  ScrFsGlobJob *job = scr_box_get_ref(closure->caps[0]);
+  ScrAlsCtx *prev = scr_als_dispatch_enter(job->als);
+  scr_fs_glob_job_call(job);
+  scr_als_dispatch_leave(prev);
+  scr_fs_glob_job_release_v(job);
+}
+
+static ScrClosure *scr_fs_glob_job_closure(ScrFsGlobJob *job, void *thunk) {
+  ScrClosure *closure = scr_closure_new(thunk, 1);
+  closure->caps[0] = scr_box_new_obj(scr_fs_glob_job_retain_v, scr_fs_glob_job_release_v, NULL);
+  scr_box_set_ref(closure->caps[0], scr_fs_glob_job_retain_v(job));
+  return closure;
+}
+
+static void scr_fs_glob_job_run(ScrFsGlobJob *job) {
+  if (job->error == NULL) gw_run(&job->w);
+  if (job->error == NULL) {
+    if (scr_exc_pending()) {
+      ScrCaught *caught = scr_exc_take();
+      job->error = scr_caught_to_dyn(caught);
+      scr_caught_release(caught);
+    } else {
+      job->result = scr_dyn_new_arr();
+      if (job->w.with_types) {
+        ScrFsGlob *rows = gw_snapshot(&job->w, true, true);
+        for (size_t i = 0; i < rows->n; i++)
+          scr_dyn_arr_push(job->result, scr_dirent_dyn(rows->names[i], rows->parents[i], rows->kinds[i]));
+        scr_fs_glob_free(rows);
+      } else {
+        for (size_t i = 0; i < job->w.nresults; i++)
+          scr_dyn_arr_push(job->result, scr_dyn_new_str(job->w.results[i]));
+      }
+    }
+  }
+  scr_loop_defer(scr_fs_glob_job_closure(job, (void *)scr_fs_glob_job_done_thunk));
+}
+#endif
+
 /* fs.glob(pattern[, options], callback): Node checks the callback, then
  * runs the constructor's validation synchronously; the walk's result or
  * error reaches the callback later. `args` is the argument vector. */
@@ -3197,32 +3394,32 @@ void scr_fs_glob_callback(ScrDyn *args) {
     scr_dyn_arg_type_fail("cb", "of type function", callback);
     return;
   }
-  Gw w;
-  memset(&w, 0, sizeof w);
-  ScrDyn *bad_cwd = NULL;
-  if (!gw_begin(&w, pattern, options, &bad_cwd)) {
-    scr_dyn_release(bad_cwd);
-    gw_free(&w);
+  ScrFsGlobJob *job = scr_fs_glob_job_new(callback);
+  if (!gw_begin(&job->w, pattern, options, &job->cwd_error)) {
+    scr_fs_glob_job_release_v(job);
     return;
   }
-  if (w.with_types) {
-    static const char message[] = "fs.glob callback Dirent results have no native lowering; use fs.globSync or fs/promises glob";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    scr_dyn_release(bad_cwd);
-    gw_free(&w);
-    return;
-  }
-  ScrDyn *result = NULL;
-  if (!w.root) {
-    scr_dyn_arg_type_fail("paths[0]", "of type string", bad_cwd);
-  } else {
-    gw_run(&w);
-    if (!scr_exc_pending()) {
-      result = scr_dyn_new_arr();
-      for (size_t i = 0; i < w.nresults; i++) scr_dyn_arr_push(result, scr_dyn_new_str(w.results[i]));
+#ifdef SCR_LIB
+  scr_fs_cb_schedule(job->callback, NULL, NULL);
+  scr_fs_glob_job_release_v(job);
+#else
+  if (!job->w.root) {
+    scr_dyn_arg_type_fail("paths[0]", "of type string", job->cwd_error);
+    ScrCaught *caught = scr_exc_take();
+    job->error = scr_caught_to_dyn(caught);
+    scr_caught_release(caught);
+  } else if (job->w.npatterns) {
+    job->w.first_root = gw_resolve_root(&job->w, job->w.root, gw_cstr(&job->w, "."));
+    if (!job->w.first_root) {
+      ScrCaught *caught = scr_exc_take();
+      job->error = scr_caught_to_dyn(caught);
+      scr_caught_release(caught);
     }
   }
-  scr_dyn_release(bad_cwd);
-  gw_free(&w);
-  scr_fs_cb_schedule(callback, result, NULL);
+  job->als = scr_als_capture();
+  scr_loop_defer(scr_fs_glob_job_closure(job, (void *)scr_fs_glob_job_thunk));
+  scr_fs_glob_job_release_v(job);
+#endif
 }
+
+void (*scr_fs_glob_callback_hook)(ScrDyn *args) = scr_fs_glob_callback;

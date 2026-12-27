@@ -7,6 +7,7 @@ import {
   VOID,
   type IrExpr,
   type IrFunction,
+  type IrType,
   type IrStmt,
 } from "../../ir/ir.js";
 import {
@@ -63,6 +64,23 @@ function context() {
     reflectsDynamicPrototypes: () => false,
     isSubclassOf: () => false,
     nodeAtLoc: () => null,
+    // The accessor-table emit calls the builder through these (the class
+    // fixture has one getter, so the walk is the fixture's own chain).
+    findMethodOn: (info: ClassInfo | null, name: string) => {
+      for (let current = info; current; current = current.base) {
+        const sig = current.methods.get(name);
+        if (sig) return { declarer: current, sig };
+      }
+      return null;
+    },
+    coerceToExpected: (expr: IrExpr) => expr,
+    upcastTo: (expr: IrExpr) => expr,
+    overrideBelow: () => true,
+    noteVirtualEdge: () => {},
+    noteEdge: () => {},
+    noteCoercedValue: () => {},
+    pushDiag: () => {},
+    classCanBeConstructed: () => true,
   } as unknown as Lowerer;
   const boxed = fn("box", [
     statement({
@@ -1243,4 +1261,92 @@ test("the checked-view accessor check rejects malformed tables", () => {
   expect(() =>
     checkViewAccessorTable("StyleView", true, [{ member: "set:color", helper: "a" }], () => true),
   ).toThrow(/not a getter/);
+});
+
+test("an array-typed dispatch receiver keeps class branches", () => {
+  const { lowerer } = context();
+  const dispatch = new ClassDynamicDispatch();
+  const receives = (
+    dispatch as unknown as {
+      dispatchReceivesClass(
+        lowerer: Lowerer,
+        dispatch: { receiverTypes: Map<string, IrExpr["type"]>; receiverOpen: boolean },
+        className: string,
+      ): boolean;
+    }
+  ).dispatchReceivesClass.bind(dispatch);
+  const arrayReceiver: { receiverTypes: Map<string, IrType>; receiverOpen: boolean } = {
+    receiverTypes: new Map<string, IrType>([["array", { kind: "array", elem: F64 }]]),
+    receiverOpen: false,
+  };
+  // An Array subclass instance has the array static type; its class
+  // branches answer the subclass's getters.
+  expect(receives(lowerer, arrayReceiver, "Widget")).toBe(true);
+  const objectReceiver: { receiverTypes: Map<string, IrType>; receiverOpen: boolean } = {
+    receiverTypes: new Map<string, IrType>([
+      ["object:Other", { kind: "object", className: "Other" }],
+    ]),
+    receiverOpen: false,
+  };
+  expect(receives(lowerer, objectReceiver, "Widget")).toBe(false);
+});
+
+/** A class with a `toJSON` getter and nothing else: the shape the demand walk
+ * and the accessor emit read. */
+function demandClass(name: string, base: ClassInfo | null): ClassInfo {
+  return {
+    def: { name, fields: [] } as unknown as ClassInfo["def"],
+    fields: new Map(),
+    methods: new Map([["get:toJSON", { params: [], ret: STRING }]]),
+    base,
+    subclasses: [],
+  } as unknown as ClassInfo;
+}
+
+/** A dynamic value of class `className` handed to a no-replacer
+ * JSON.stringify: the call site that demands only the class's `toJSON`. */
+function jsonConsumer(className: string): IrFunction {
+  const instance: IrExpr = {
+    kind: "varRef",
+    localId: "value",
+    type: { kind: "object", className },
+    loc,
+  };
+  return fn("consumer", [
+    statement({
+      kind: "libCall",
+      fn: "json.stringifyValue",
+      args: [
+        { kind: "dynFrom", value: instance, type: DYN, loc },
+        {
+          kind: "dynFrom",
+          value: { kind: "unitLit", unit: "undefined", type: DYN, loc },
+          type: DYN,
+          loc,
+        },
+      ],
+      type: STRING,
+      loc,
+    }),
+  ]);
+}
+
+test("a subclass lowered after the demand walk still gets its base's toJSON demand", () => {
+  // The walk caches what it visited and the subclass graph it built. A
+  // generic specialization lowered in a later wave (the wave that lowers the
+  // getter body instantiating it) joined neither, so its `toJSON` accessor was
+  // never emitted even though its base's was demanded.
+  const { lowerer } = context();
+  const base = demandClass("Table", null);
+  lowerer.classes.set("Table", base);
+  const consumer = jsonConsumer("Table");
+  const dispatch = new ClassDynamicDispatch();
+  dispatch.process(lowerer, [consumer]);
+  expect(base.def.viewAccessors?.map((entry) => entry.member) ?? []).toContain("get:toJSON");
+  // The next wave lowers code that instantiates a specialization of the base.
+  const derived = demandClass("TableString", base);
+  lowerer.classes.set("TableString", derived);
+  base.subclasses.push(derived);
+  dispatch.process(lowerer, [consumer]);
+  expect(derived.def.viewAccessors?.map((entry) => entry.member) ?? []).toContain("get:toJSON");
 });

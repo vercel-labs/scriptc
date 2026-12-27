@@ -56,7 +56,7 @@ describe("the link features of a program", () => {
       // also links the HTTP body async-iterator bridge (dynAsync) and the
       // event-loop timing source (perfLoop).
       expect(moduleRuntimeFeatures(mod).http).toBe(false);
-      expect(on(mod)).toEqual(["dynAsync", "net", "http", "http2", "perfLoop"]);
+      expect(on(mod)).toEqual(["dynAsync", "symbol", "net", "http", "http2", "perfLoop"]);
     },
   );
 

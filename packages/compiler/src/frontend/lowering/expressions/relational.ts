@@ -46,9 +46,11 @@ import {
 import { lowerWebAssemblyInstanceof, refuseWebAssemblyUse } from "../builtins/webassembly.js";
 import { lowerSocketInstanceOf, lowerTlsServerInstanceOf } from "../lower-server.js";
 import { lowerDgramSocketInstanceOf } from "../lower-dgram.js";
+import { lowerFsStatsInstanceOf } from "../builtins/filesystem.js";
 import { lowerDnsResolverInstanceOf } from "../lower-dgram.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { lowerZlibInstanceOf } from "../builtins/compression.js";
+import { lowerFsStreamInstanceOf } from "../builtins/filesystem.js";
 import { builtinModuleHasMember } from "../builtin-module-members.js";
 import {
   builtinNamespaceMemberTest,
@@ -651,6 +653,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // h2 compat 'connect' narrowing (lower-server.ts): a union tag test.
   const sockTest = lowerSocketInstanceOf(lowerer, expr, loc);
   if (sockTest !== null) return sockTest;
+  const statsTest = lowerFsStatsInstanceOf(lowerer, expr, loc);
+  if (statsTest !== null) return statsTest;
   // `x instanceof dgram.Socket`: the native socket handle (an always-true
   // answer for a statically-typed socket, the handle tag for an untyped
   // value).
@@ -665,6 +669,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   if (tlsServerTest !== null) return tlsServerTest;
   const rightClass = builtinClassRefOf(lowerer, expr.right);
   if (rightClass?.kind === "zlib") return lowerZlibInstanceOf(lowerer, expr, rightClass.mode, loc);
+  if (rightClass?.kind === "fsStream")
+    return lowerFsStreamInstanceOf(lowerer, expr, rightClass.readable, loc);
 
   if (rightClass?.kind === "collection") {
     const collection = rightClass.which === "Map" ? "map" : "set";
@@ -1454,6 +1460,20 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const builtinClass =
       stdlibGlobalNameOf(lowerer, expr.right) ??
       (rhsBuiltin ? `${rhsBuiltin.module}.${rhsBuiltin.member}` : null);
+    if (builtinClass === "Array") {
+      // A checked-dynamic value's `instanceof Array` is OrdinaryHasInstance
+      // over the real prototype chain (a Proxy answers its getPrototypeOf
+      // trap), not IsArray.
+      const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
+      const callee: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.arrayConstructor",
+        args: [],
+        type: DYN,
+        loc,
+      };
+      return checkedClassInstanceOf(lowerer, value, callee, "", loc);
+    }
     if (builtinClass !== null) {
       lowerer.unsupported(
         "SC1090",
@@ -3080,10 +3100,7 @@ export function lowerInExpression(
         result: {
           kind: "libCall",
           fn: "dyn.in",
-          args: [
-            lowerer.coerceToExpected(lowerer.lowerExpr(receiver), DYN),
-            varRef(key.id, STRING, loc),
-          ],
+          args: [lowerer.coerceToExpected(receiver.value, DYN), varRef(key.id, STRING, loc)],
           type: BOOL,
           loc,
         },

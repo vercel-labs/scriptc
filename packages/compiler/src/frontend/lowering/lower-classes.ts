@@ -7,6 +7,7 @@ import { lowerWrapperNew } from "./primitive-wrappers.js";
 import {
   lowerAsyncLocalStorageOptions,
   lowerAsyncResourceConstruction,
+  lowerEventEmitterAsyncResourceConstruction,
 } from "./builtins/async-context.js";
 import { shapeOverlayAnnotated } from "../shape-inference/index.js";
 import {
@@ -210,7 +211,6 @@ import {
   lowerWorkerNew,
 } from "./builtins/workers.js";
 import {
-  noLoweringDiag,
   unsupportedPackageValueDiag,
   unsupportedDiag,
   type ScrDiagnostic,
@@ -245,6 +245,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
+  isInspectCustomAccess,
   symbolFieldDisplayName,
   type ClassSymbolIdentity,
 } from "./symbol-fields.js";
@@ -316,6 +317,11 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
+import {
+  staticFieldReadValue,
+  staticOwnOwners,
+  staticOwnUpdatesBelow,
+} from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -1494,6 +1500,19 @@ const ERROR_CLASS_VALUES: ReadonlySet<string> = new Set([
   "%URIError",
 ]);
 
+/** A builtin error class's value-constructor parameters: the (message?,
+ * options?) pair Error takes, or AssertionError's single options record. */
+function errorValueCtorParams(irName: string): { valueCtorParams?: ParamShape[] } {
+  if (irName === "%AssertionError") return { valueCtorParams: [{ type: DYN, mode: "omittable" }] };
+  if (!ERROR_CLASS_VALUES.has(irName)) return {};
+  return {
+    valueCtorParams: [
+      { type: DYN, mode: "omittable" },
+      { type: DYN, mode: "omittable" },
+    ],
+  };
+}
+
 /**
  * `RUNTIME_ERROR_PREFIX_FIELDS` mirrors scr_error.h's `ScrError` field for
  * field (after its `rc` and `vt` header), because a subclass's struct puts
@@ -1523,6 +1542,8 @@ export const RUNTIME_ERROR_PREFIX_FIELDS: readonly { name: string; type: IrType 
   // layout must mirror the header exactly: a subclass's first field lands
   // on this byte, so a bool field would otherwise set it.
   { name: "%errnoUndefined", type: BOOL },
+  { name: "%urlInput", type: STRING },
+  { name: "%urlBase", type: STRING },
 ];
 
 /** The builtin Error hierarchy
@@ -1586,14 +1607,7 @@ export function registerBuiltinErrorClasses(lowerer: Lowerer): void {
       // The ECMAScript error constructors take (message?, options?);
       // DOMException, AggregateError, AssertionError and SuppressedError
       // have their own construction and are not values.
-      ...(ERROR_CLASS_VALUES.has(irName)
-        ? {
-            valueCtorParams: [
-              { type: DYN, mode: "omittable" as const },
-              { type: DYN, mode: "omittable" as const },
-            ],
-          }
-        : {}),
+      ...errorValueCtorParams(irName),
       base,
       subclasses: [],
       throwingSetters: [],
@@ -2114,18 +2128,30 @@ export function builtinEmitterInfoOf(
     return null;
   }
   if (ts.symbolName(symbol) !== "EventEmitter") return null;
-  const declared = symbol.declarations.some((d) => {
-    if (!ts.isClassDeclaration(d) && !ts.isInterfaceDeclaration(d)) return false;
-    let node: ts.Node | undefined = d.parent;
-    while (node) {
-      if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
-        return node.name.text === "events" || node.name.text === "node:events";
-      }
-      node = node.parent;
-    }
-    return false;
-  });
+  const declared = symbol.declarations.some(
+    (d) => (ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) && declaredInEventsModule(d),
+  );
   return declared ? (lowerer.classes.get(RUNTIME_EMITTER_CLASS) ?? null) : null;
+}
+
+function declaredInEventsModule(declaration: ts.Declaration): boolean {
+  let node: ts.Node | undefined = declaration.parent;
+  while (node) {
+    if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      return node.name.text === "events" || node.name.text === "node:events";
+    }
+    node = node.parent;
+  }
+  return false;
+}
+
+export function isEventEmitterAsyncResourceSymbol(
+  lowerer: Lowerer,
+  symbol: ts.Symbol | null | undefined,
+): boolean {
+  if (!symbol || !lowerer.isStdlibSymbol(symbol)) return false;
+  if (ts.symbolName(symbol) !== "EventEmitterAsyncResource") return false;
+  return symbol.declarations.some((d) => ts.isClassDeclaration(d) && declaredInEventsModule(d));
 }
 
 /** The builtin error ClassInfo a VALUE symbol refers to (`new Error`,
@@ -3140,6 +3166,12 @@ export function collectClassShapeInner(
           base = globalError;
           continue;
         }
+        if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+          lowerer.unsupported(
+            "SC1090",
+            t,
+            "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+          );
         const emitterBase = lowerer.builtinEmitterInfoOf(resolved);
         const streamBaseNs = builtinStreamInfoOf(lowerer, resolved);
         if (emitterBase || streamBaseNs) {
@@ -3390,6 +3422,12 @@ export function collectClassShapeInner(
           "extending SuppressedError (extend Error and keep error and suppressed in fields)",
         );
       }
+      if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+        lowerer.unsupported(
+          "SC1090",
+          t,
+          "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+        );
       const named =
         (symbol && lowerer.classBySymbol.get(symbol)) ??
         lowerer.builtinErrorInfoOf(symbol) ??
@@ -8434,7 +8472,13 @@ export function lowerStaticSuperRead(
   }
   const found = accessor ? null : findStaticOn(lowerer, context.base, name);
   if (found?.field !== undefined)
-    return { kind: "varRef", localId: found.field.globalId, type: found.field.type, loc };
+    return staticFieldReadValue(
+      lowerer,
+      context.base,
+      name,
+      { declarer: found.declarer, field: found.field },
+      loc,
+    );
   lowerer.unsupported(
     "SC1090",
     expr,
@@ -8790,7 +8834,8 @@ function runtimeClassConstruct(info: ClassInfo): IrFunction {
   const ids = params.map((_, i) => `a${i}.0`);
   const args = ids.map((id) => varRef(id, DYN, loc));
   let fn: IrLibFn = "error.newOptions";
-  if (info.builtinEmitter) fn = "emitter.new";
+  if (info.def.name === "%AssertionError") fn = "assert.errorNew";
+  else if (info.builtinEmitter) fn = "emitter.new";
   else if (info.builtinStream !== undefined) {
     fn = `${streamCtorShape(info.def.name).fn}.newDyn` as IrLibFn;
     args.push(dynUndefinedExpr(loc));
@@ -8994,12 +9039,13 @@ export function lowerClassStaticRead(
     if (viaGetter) return viaGetter;
   }
   if (found?.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      name,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     // A widened field holds the value the program wrote, which the
     // annotation does not describe; narrowing to the annotation would
     // convert it back.
@@ -10776,12 +10822,42 @@ export function lowerClassValueProperty(
   // values all carry a complete table qualifies — everywhere else the
   // checks below keep their diagnostics rather than answer `undefined` for
   // a member the table does not hold.
+  const anyTyped =
+    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  const staticClassName = ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword;
+  if (
+    info &&
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    (staticOwnUpdatesBelow(lowerer, info, member) ||
+      (!staticClassName &&
+        staticOwnOwners(lowerer, info, storedMember.declarer, member).length > 0))
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+    );
+  }
   if (
     info &&
     !privateName &&
-    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
-    classStaticsSubtreeReadable(lowerer, info)
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    !staticShadowBelow(info, member) &&
+    staticClassName
   )
+    return lowerer.coerceToExpected(
+      staticFieldReadValue(
+        lowerer,
+        info,
+        member,
+        { declarer: storedMember.declarer, field: storedMember.field },
+        loc,
+      ),
+      DYN,
+    );
+  if (info && !privateName && anyTyped && classStaticsSubtreeReadable(lowerer, info))
     return {
       kind: "dynKeyGet",
       value: lowerer.lowerExprExpecting(expr.expression, DYN),
@@ -10896,12 +10972,20 @@ export function lowerClassValueProperty(
     );
   }
   if (found.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    if (staticOwnUpdatesBelow(lowerer, info, member)) {
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+      );
+    }
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      member,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     return found.field.runtimeOptional ? value : lowerer.maybeNarrow(value, expr);
   }
   return staticMethodValue(lowerer, found.declarer, member, found.method, expr, loc);
@@ -11171,7 +11255,7 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
  * `get:x` and `set:x`). A call on `base`'s class then dispatches on the
  * receiver; devirtualization turns it back into a direct call when no such
  * override is reachable. */
-function localOverrideBelow(
+export function localOverrideBelow(
   lowerer: Lowerer,
   base: ts.Node,
   name: string,
@@ -11195,8 +11279,9 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          (name === INSPECT_CUSTOM_MEMBER
+            ? ts.isComputedPropertyName(m.name) && isInspectCustomAccess(lowerer, m.name.expression)
+            : (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) && m.name.text === member) &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
   );
@@ -14939,113 +15024,32 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     lowerer.isStdlibGlobal(expr.expression.expression, "Intl")
   ) {
     const args = expr.arguments?.nodes ?? [];
-    // An argument whose value IS undefined: exactly undefined, or void. A
-    // union that merely includes undefined may hold a locale or an options
-    // object at run time, and the constructor cannot inspect either — such
-    // an argument is refused below rather than silently read as the default
-    // locale or the default options.
-    const undefinedArg = (arg: ts.Expression): boolean => {
-      const flags = lowerer.typeOf(arg).flags;
-      return flags === ts.TypeFlags.Undefined || flags === ts.TypeFlags.Void;
-    };
-    // A literal language tag: Unicode grapheme clusters have no locale
-    // tailoring. Only tags of the form language[-script][-region] are
-    // accepted; each is well-formed, so Node constructs the segmenter
-    // without the RangeError a malformed tag throws.
-    const literalLocale = (arg: ts.Expression): boolean =>
-      ts.isStringLiteralLike(arg) &&
-      /^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?$/.test(arg.text);
-    if (args.length > 2 || (args[0] && !undefinedArg(args[0]) && !literalLocale(args[0]))) {
-      lowerer.noLowering(
-        "Intl.Segmenter locale negotiation",
-        expr,
-        "omit the locale, pass undefined, or pass one language tag as a string literal",
-      );
-    }
-    // Word segmentation lowers through ICU (scr_intl.c). Sentence
-    // segmentation does not: JavaScript dependencies may construct sentence
-    // segmenters they use only on some paths, so the construction compiles
-    // and their segment() throws SC2020; TypeScript sources keep the
-    // build-time refusal.
-    const granularities = isJsSourceFile(ts.getSourceFileOfNode(expr))
-      ? ["grapheme", "word", "sentence"]
-      : ["grapheme", "word"];
-    const options = args[1];
-    let granularity = "grapheme";
-    if (options && !undefinedArg(options)) {
-      // An object literal of `granularity` entries (none: the default; a
-      // repeated key: the last one, as in JavaScript).
-      if (!ts.isObjectLiteralExpression(options))
-        lowerer.noLowering(
-          "Intl.Segmenter options",
-          options,
-          'the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported',
+    if (args.length > 2) lowerer.noLowering(`Intl.Segmenter with ${args.length} arguments`, expr);
+    const dynArg = (arg: ts.Expression | undefined): IrExpr => {
+      if (arg === undefined)
+        return lowerer.coerceToExpected(
+          { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+          DYN,
         );
-      for (const property of options.properties.nodes) {
-        if (
-          !ts.isPropertyAssignment(property) ||
-          !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) ||
-          property.name.text !== "granularity" ||
-          !ts.isStringLiteral(property.initializer) ||
-          !granularities.includes(property.initializer.text)
-        ) {
-          lowerer.noLowering(
-            "Intl.Segmenter options",
-            options,
-            'the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported',
-          );
-        }
-        granularity = property.initializer.text;
-      }
-    }
-    // Explicit undefined expressions can carry effects; retain argument order.
-    const stmts: IrStmt[] = args.map((arg) => {
-      const value = lowerer.lowerExpr(arg);
-      return {
-        kind: "exprStmt",
-        expr: value.type.kind === "void" ? value : lowerer.coerceInto(arg, value, DYN),
-        loc: locOf(arg),
-      };
-    });
+      if (ts.isSpreadElement(arg))
+        lowerer.noLowering("Intl.Segmenter options as a spread argument", arg);
+      const value = lowerer.lowerExprExpecting(arg, DYN);
+      if (value.type.kind === "dyn") return value;
+      if (value.type.kind === "void") lowerer.badType(arg, lowerer.typeOf(arg));
+      return lowerer.coerceInto(arg, value, DYN);
+    };
     // Grapheme segmentation is the engine-free table-driven segmenter
     // (scr_grapheme.c). NOTE: once ICU is established everywhere, this fast
     // path is deleted in favor of ICU's character iterator (design I4).
-    let result: IrExpr = { kind: "libCall", fn: "intl.segmenterNew", args: [], type: DYN, loc };
-    if (granularity === "word") {
-      // ICU's word iterator at the requested locale; a literal language tag
-      // is the locale, and the empty string means the default locale (what
-      // Node negotiates when the argument is absent or undefined).
-      const tag = args[0] !== undefined && ts.isStringLiteralLike(args[0]) ? args[0].text : "";
-      result = {
-        kind: "libCall",
-        fn: "icu.segmenterWord",
-        args: [strLit(tag, loc)],
-        type: DYN,
-        loc,
-      };
-    }
-    // A sentence segmenter carries its segment() refusal, which coverage
-    // lists as deferred to runtime.
-    if (granularity === "sentence") {
-      const surface = `Intl.Segmenter segmentation with granularity '${granularity}'`;
-      lowerer.runtimeFences.push(
-        noLoweringDiag(
-          surface,
-          loc,
-          "only grapheme and word segmenters segment; sentence segmenters construct",
-        ),
-      );
-      const line = ts.getLineAndCharacterOfPosition(ts.getSourceFileOfNode(expr), loc.start).line;
-      const refusal = `${surface} is not supported yet [SC2020 at ${loc.file}:${line + 1}]`;
-      result = {
-        kind: "libCall",
-        fn: "intl.segmenterRefusing",
-        args: [strLit(refusal, loc)],
-        type: DYN,
-        loc,
-      };
-    }
-    return stmts.length ? { kind: "seqExpr", stmts, result, type: DYN, loc } : result;
+    if (args.length === 0)
+      return { kind: "libCall", fn: "intl.segmenterNew", args: [], type: DYN, loc };
+    return {
+      kind: "libCall",
+      fn: "icu.segmenterNew",
+      args: [dynArg(args[0]), dynArg(args[1])],
+      type: DYN,
+      loc,
+    };
   }
   // `new XRWebGLLayer(...)` where the callee names a global only a
   // types-only package declares: Node throws the ReferenceError at the
@@ -15089,6 +15093,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
       memberSym && memberSym.flags & ts.SymbolFlags.Alias
         ? lowerer.checker.getAliasedSymbol(memberSym)
         : memberSym;
+    if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(resolved);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {
@@ -15474,6 +15480,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     // `new EventEmitter()`: the runtime-provided emitter constructs
     // through one libCall. Zero arguments — the options bag
     // (@types/node's captureRejections) has no lowering.
+    if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(symbol);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {

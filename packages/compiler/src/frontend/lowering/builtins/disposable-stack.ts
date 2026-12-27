@@ -7,17 +7,22 @@ import { BOOL, DYN, VOID, type IrExpr, type IrType } from "../../../ir/ir.js";
 import { varRef } from "../../../ir/build.js";
 
 /** Whether `node`'s static type is the standard library's DisposableStack. */
-function isStdlibDisposableStack(lowerer: Lowerer, node: ts.Expression): boolean {
+function isStdlibStack(lowerer: Lowerer, node: ts.Expression, name: string): boolean {
   const type = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(node));
   for (const symbol of [type.getSymbol(), type.getAliasSymbol()]) {
-    if (
-      symbol !== undefined &&
-      ts.symbolName(symbol) === "DisposableStack" &&
-      lowerer.isStdlibSymbol(symbol)
-    )
+    if (symbol !== undefined && ts.symbolName(symbol) === name && lowerer.isStdlibSymbol(symbol))
       return true;
   }
   return false;
+}
+
+function stdlibStackOf(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): "DisposableStack" | "AsyncDisposableStack" | null {
+  if (isStdlibStack(lowerer, node, "AsyncDisposableStack")) return "AsyncDisposableStack";
+  if (isStdlibStack(lowerer, node, "DisposableStack")) return "DisposableStack";
+  return null;
 }
 
 /** `new DisposableStack()`: a native stack handle (scr_symbol.c). Its
@@ -25,11 +30,19 @@ function isStdlibDisposableStack(lowerer: Lowerer, node: ts.Expression): boolean
  * the checked-dynamic method and property paths. Null for other
  * constructors. */
 export function lowerDisposableStackNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr | null {
-  if (!ts.isIdentifier(expr.expression) || expr.expression.text !== "DisposableStack") return null;
+  if (!ts.isIdentifier(expr.expression)) return null;
+  const async = expr.expression.text === "AsyncDisposableStack";
+  if (!async && expr.expression.text !== "DisposableStack") return null;
   const symbol = lowerer.resolveValueSymbol(expr.expression);
   if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
   if ((expr.arguments?.nodes ?? []).length !== 0) return null;
-  return { kind: "libCall", fn: "disposable.stackNew", args: [], type: DYN, loc: locOf(expr) };
+  return {
+    kind: "libCall",
+    fn: async ? "disposable.asyncStackNew" : "disposable.stackNew",
+    args: [],
+    type: DYN,
+    loc: locOf(expr),
+  };
 }
 
 /** `x instanceof DisposableStack`, or null when the right side is not the
@@ -38,9 +51,12 @@ export function lowerDisposableStackInstanceOf(
   lowerer: Lowerer,
   expr: ts.BinaryExpression,
 ): IrExpr | null {
-  if (!lowerer.isStdlibGlobal(expr.right, "DisposableStack")) return null;
+  let fn: "disposable.stackIs" | "disposable.asyncStackIs";
+  if (lowerer.isStdlibGlobal(expr.right, "AsyncDisposableStack")) fn = "disposable.asyncStackIs";
+  else if (lowerer.isStdlibGlobal(expr.right, "DisposableStack")) fn = "disposable.stackIs";
+  else return null;
   const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
-  return { kind: "libCall", fn: "disposable.stackIs", args: [value], type: BOOL, loc: locOf(expr) };
+  return { kind: "libCall", fn, args: [value], type: BOOL, loc: locOf(expr) };
 }
 
 /** `stack.use(value)` where `value` is a class instance. The dyn view of a
@@ -58,7 +74,9 @@ export function lowerDisposableStackUseCall(
   if (access.name.text !== "use" || call.arguments.nodes.length !== 1) return null;
   const argNode = call.arguments.nodes[0]!;
   if (ts.isSpreadElement(argNode)) return null;
-  if (!isStdlibDisposableStack(lowerer, access.expression)) return null;
+  const stack = stdlibStackOf(lowerer, access.expression);
+  if (stack === null) return null;
+  const async = stack === "AsyncDisposableStack";
   const valueT = lowerer.mapTypeOf(lowerer.typeOf(argNode));
   if (valueT?.kind === "union") {
     const arms = lowerer.unions.get(valueT.unionId)?.arms ?? [];
@@ -74,35 +92,51 @@ export function lowerDisposableStackUseCall(
   const loc = locOf(call);
   const className = valueT.className;
   const info = lowerer.classes.get(className) ?? lowerer.flushDeferredClass(className);
-  const found = info ? lowerer.findMethodOn(info, "sym:dispose") : null;
-  if (!found) return null;
+  const asyncFound = async && info ? lowerer.findMethodOn(info, "sym:asyncDispose") : null;
+  const syncFound = info ? lowerer.findMethodOn(info, "sym:dispose") : null;
+  const member = asyncFound ? "sym:asyncDispose" : syncFound ? "sym:dispose" : null;
+  const found = asyncFound ?? syncFound;
+  if (!member || !found) return null;
   if (found.sig.params.length !== 0) {
-    lowerer.unsupported("SC1090", argNode, "[Symbol.dispose] methods with parameters");
+    lowerer.unsupported(
+      "SC1090",
+      argNode,
+      `${member === "sym:asyncDispose" ? "[Symbol.asyncDispose]" : "[Symbol.dispose]"} methods with parameters`,
+    );
   }
-  const stack = lowerer.lowerExpr(access.expression);
+  const awaits = asyncFound !== null;
+  if (
+    awaits &&
+    !(found.sig.ret.kind === "promise" && found.sig.ret.inner.kind === "void") &&
+    found.sig.ret.kind !== "dyn"
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      argNode,
+      "[Symbol.asyncDispose] methods whose result is not Promise<void> or PromiseLike<void>",
+    );
+  }
+  const stackValue = lowerer.lowerExpr(access.expression);
   const value = lowerer.lowerExpr(argNode);
-  const key = `disposableStack.use:${className}`;
+  const key = `disposableStack.use:${className}:${member}`;
   let helper = lowerer.valueHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, "%disposableStack.use", key);
     lowerer.valueHelpers.set(key, helper);
-    const context = newFnCtx(false, null, null, VOID);
+    const context = newFnCtx(false, null, null, awaits ? found.sig.ret : VOID);
     lowerer.fnStack.push(context);
     try {
       const param = lowerer.declareHiddenLocal("value", valueT);
       const self = varRef(param.id, valueT, loc);
+      const disposal = lowerer.accessorCall(className, member, self, [], found.sig.ret, loc);
       lowerer.liftedFns.push({
         name: helper,
         params: [{ localId: param.id, name: "value", type: valueT }],
-        returnType: VOID,
+        returnType: awaits ? found.sig.ret : VOID,
         locals: context.locals,
-        body: [
-          {
-            kind: "exprStmt",
-            expr: lowerer.accessorCall(className, "sym:dispose", self, [], found.sig.ret, loc),
-            loc,
-          },
-        ],
+        body: awaits
+          ? [{ kind: "return", value: disposal, loc }]
+          : [{ kind: "exprStmt", expr: disposal, loc }],
         loc,
       });
     } finally {
@@ -111,18 +145,22 @@ export function lowerDisposableStackUseCall(
   }
   const stackLocal = lowerer.declareHiddenLocal("%disposableStack", DYN);
   const valueLocal = lowerer.declareHiddenLocal("%disposableValue", valueT);
-  const fnT: IrType = { kind: "func", params: [valueT], ret: VOID };
+  const fnT: IrType = { kind: "func", params: [valueT], ret: awaits ? found.sig.ret : VOID };
   const dispose: IrExpr = { kind: "closure", fnName: helper, captures: [], type: fnT, loc };
   return {
     kind: "seqExpr",
     stmts: [
-      { kind: "varDecl", localId: stackLocal.id, init: stack, loc },
+      { kind: "varDecl", localId: stackLocal.id, init: stackValue, loc },
       { kind: "varDecl", localId: valueLocal.id, init: value, loc },
       {
         kind: "exprStmt",
         expr: {
           kind: "libCall",
-          fn: "disposable.stackUseCallback",
+          fn: !async
+            ? "disposable.stackUseCallback"
+            : asyncFound
+              ? "disposable.asyncStackUseCallback"
+              : "disposable.asyncStackUseFallback",
           args: [
             varRef(stackLocal.id, DYN, loc),
             lowerer.coerceToExpected(varRef(valueLocal.id, valueT, loc), DYN),

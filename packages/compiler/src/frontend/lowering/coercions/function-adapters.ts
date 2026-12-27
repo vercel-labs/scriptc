@@ -2,7 +2,7 @@ import { keyedHelperName } from "../stable-names.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../../ir/build.js";
 import { buildDynCallingAdapter, buildFunctionAdapter } from "./builders.js";
 import { InternalCompilerError } from "../../../errors.js";
-import type { IrExpr, IrParam, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js";
+import type { IrExpr, IrLocal, IrParam, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js";
 import {
   BOOL,
   canAdaptDynFuncTo,
@@ -120,8 +120,12 @@ export function namespacePromiseFnAdapter(
     type: fromT.ret,
     loc,
   };
+  // The adapter impl is the function the value becomes the body of, so the
+  // slots the identity-sharing wrapper declares belong to it.
+  const locals: IrLocal[] = [];
   const mapped = lowerer.moduleNamespacePromiseDynValue(
     called as IrExpr & { type: IrType & { kind: "promise" } },
+    locals,
   );
   if (mapped === null) return null;
   const name = keyedHelperName(lowerer, "%fn.nsPromise", typeKey(fromT));
@@ -133,7 +137,7 @@ export function namespacePromiseFnAdapter(
       fromT,
       target,
       params,
-      [],
+      locals,
       [{ kind: "return", value: mapped, loc }],
       loc,
     ),

@@ -3000,7 +3000,13 @@ static bool ws_readable_disturbed(const ScrDyn *stream) {
   return s && s->disturbed;
 }
 
-static const ScrWebStreamBridge ws_fetch_bridge = {ws_reader_read_into, ws_readable_unusable, ws_readable_disturbed};
+static bool ws_readable_reader_locked(const ScrDyn *stream) {
+  WsReadable *s = ws_stream_of(stream);
+  return s && ws_readable_locked(s);
+}
+
+static const ScrWebStreamBridge ws_fetch_bridge = {
+    ws_reader_read_into, ws_readable_unusable, ws_readable_disturbed, ws_readable_reader_locked};
 
 /* ── WritableStream (lib/internal/webstreams/writablestream.js) ──── */
 

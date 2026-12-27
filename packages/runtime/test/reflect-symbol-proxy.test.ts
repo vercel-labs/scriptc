@@ -15,6 +15,7 @@ const bin = join(testDir, "build", "test_reflect_symbol_proxy");
 // globals install.
 const SOURCES = [
   "scr_json.c",
+  "scr_dyn_proxy_ops.c",
   "scr_dyn_class_test.c",
   "scr_bigint.c",
   "scr_string.c",
@@ -58,11 +59,14 @@ beforeAll(async () => {
     flags: [
       "-std=c11",
       "-O1",
+      "-ffunction-sections",
       "-Wall",
       "-Wextra",
       "-fsanitize=address",
       "-DSCR_RC_AUDIT",
-      ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+      ...(process.platform === "linux"
+        ? ["-D_GNU_SOURCE", "-Wl,--gc-sections"]
+        : ["-Wl,-dead_strip"]),
       "-I",
       srcDir,
     ],

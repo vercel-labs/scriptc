@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/namespace-object-unread-keys/codec.mjs",
+  "<repo>/tests/corpus/namespace-object-unread-keys/main.mjs"
+ ],
+ "diags": []
+}

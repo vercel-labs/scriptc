@@ -263,10 +263,10 @@ declare module "stream" {
     /* A web ReadableStream over this readable's chunks: a byte chunk arrives
      * as a Uint8Array and an encoded stream's chunk as its string. The
      * options have no lowering yet. */
-    static toWeb(readable: Readable, options?: {}): ReadableStream<Uint8Array>;
+    static toWeb(readable: Readable, options?: {}): ReadableStream<any>;
     /* A Readable over a web ReadableStream's reader. */
     static fromWeb(
-      readableStream: globalThis.ReadableStream,
+      readableStream: ReadableStream<any>,
       options?: {
         encoding?: string;
         highWaterMark?: number;
@@ -368,12 +368,12 @@ declare module "stream" {
     /* A Writable over a web WritableStream's writer: a write completes when
      * the writer's write() settles, end() closes the writer and destroy()
      * aborts it. The options have no lowering yet. */
-    static fromWeb(writableStream: WritableStream<Uint8Array>, options?: {}): Writable;
+    static fromWeb(writableStream: WritableStream<any>, options?: {}): Writable;
     /* A web WritableStream over this writable: a writer's write() completes
      * when the writable accepts the chunk (at its 'drain' when the write was
      * backpressured) and rejects with the stream's error when that write
      * fails; close() ends the writable and abort() destroys it. */
-    static toWeb(writable: Writable): WritableStream<Uint8Array>;
+    static toWeb(writable: Writable): WritableStream<any>;
     /* The underscore-method surface (see Readable). */
     _write(chunk: any, encoding: string, callback: (error?: Error | null) => void): void;
     _writev(

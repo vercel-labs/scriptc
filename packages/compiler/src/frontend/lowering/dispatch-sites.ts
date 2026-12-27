@@ -3,6 +3,7 @@ import {
   isClassOwnEnumerableFieldName,
   isDynTypedRefType,
   typeKey,
+  type IrExpr,
   type IrFunction,
   type IrStmt,
   type IrType,
@@ -11,6 +12,7 @@ import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { toPrimitiveHint } from "./class-dynamic-dispatch.js";
 import { GENERATOR_STEP_METHODS, HELPER_METHODS } from "./generator-dynamic-dispatch.js";
+import { readsAccessorView } from "./dynamic-member-reachability.js";
 
 /** Runtime entry points that step a checked-dynamic iterable's iterator:
  * destructuring rest, the collection constructors' and Object.fromEntries'
@@ -19,6 +21,7 @@ const RUNTIME_STEP_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   // The Promise statics' generic algorithms walk the iterable in the
   // runtime, a compiled generator among the values they step.
   "promise.genericStatic",
+  "abort.any",
   "dyn.destructureRest",
   "dyn.mathFold",
   "dyn.nativeSetNew",
@@ -79,7 +82,41 @@ export interface FunctionSites {
   thrown: string[];
   /** `caughtToDyn` conversions. */
   caughtValues: boolean;
+  /** Argument types of runtime consumers that may read a named property off
+   * a materialized class view, once per type key. A class reached this way
+   * needs its `viewAccessors`. */
+  viewReadArgs: IrType[];
+  /** A consumer argument whose static type cannot say which class it may
+   * hold (a dynamic or untyped JavaScript value). */
+  viewReadOpen: boolean;
+  /** Argument types of prototype-reflection calls (`Object.getPrototypeOf`
+   * and `Reflect.getPrototypeOf`), once per type key. */
+  reflectArgs: IrType[];
+  /** A reflection call's argument cannot name the class it holds. */
+  reflectOpen: boolean;
+  /** JSON.stringify value arguments whose call has no replacer: only the
+   * class's `toJSON` accessor is observed (the hook is looked up on the
+   * instance before any field is read), not every accessor. */
+  toJsonArgs: IrType[];
+  /** Such an argument's static type cannot name the class it holds. */
+  toJsonOpen: boolean;
+  /** A `JSON.stringify` call whose replacer may be a function: its answers
+   * can carry classes the root's type never names. Derived from the IR, so
+   * a reused unit's call still counts in an incremental rebuild. */
+  jsonReplacer: boolean;
 }
+
+/** Calls that ask a dynamic value for its prototype; a class reached this
+ * way needs its reflected `%prototype.data`. */
+const REFLECT_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "dyn.getPrototype",
+  "dyn.reflectGetPrototypeTarget",
+]);
+
+/** Intrinsics that inspect or copy their arguments: they may read a named
+ * property off a materialized class view. `console.*` formats values,
+ * `threads.publish` and the `par.*` family hand values to another thread. */
+const VIEW_READ_INTRINSIC = /^(?:console|threads|par)\./;
 
 /** The `libCall`s the class dispatch rewrite can change. */
 const DISPATCH_LIB_CALLS = new Set<IrLibFn>([
@@ -169,8 +206,84 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     basePrototypes: false,
     thrown: [],
     caughtValues: false,
+    viewReadArgs: [],
+    viewReadOpen: false,
+    reflectArgs: [],
+    reflectOpen: false,
+    toJsonArgs: [],
+    toJsonOpen: false,
+    jsonReplacer: false,
   };
   const valueKeys = new Set<string>();
+  const viewReadKeys = new Set<string>();
+  /** The static type an open consumer sees through the `dynFrom` boundary it
+   * necessarily crosses: a class instance handed to a builtin is wrapped in
+   * `dynFrom`, whose DYNAMIC type says nothing about the class inside it. */
+  const staticTypeOf = (expr: IrExpr): IrType => {
+    let value = expr;
+    for (let steps = 0; steps < 8; steps++) {
+      if (value.kind === "dynFrom") value = value.value;
+      else if (value.kind === "seqExpr") value = value.result;
+      else break;
+    }
+    return value.type;
+  };
+  const noteViewReadArg = (expr: IrExpr): void => {
+    const type = staticTypeOf(expr);
+    if (type.kind === "dyn" || type.kind === "jsval") {
+      sites.viewReadOpen = true;
+      return;
+    }
+    const key = typeKey(type);
+    if (viewReadKeys.has(key)) return;
+    viewReadKeys.add(key);
+    sites.viewReadArgs.push(type);
+  };
+  const reflectKeys = new Set<string>();
+  const noteReflectArg = (expr: IrExpr): void => {
+    const type = staticTypeOf(expr);
+    if (type.kind === "dyn" || type.kind === "jsval") {
+      sites.reflectOpen = true;
+      return;
+    }
+    const key = typeKey(type);
+    if (reflectKeys.has(key)) return;
+    reflectKeys.add(key);
+    sites.reflectArgs.push(type);
+  };
+  const isDynUndefined = (expr: IrExpr | undefined): boolean =>
+    expr?.kind === "dynFrom" && expr.value.kind === "unitLit" && expr.value.unit === "undefined";
+  const toJsonKeys = new Set<string>();
+  const noteToJsonArg = (expr: IrExpr): void => {
+    const type = staticTypeOf(expr);
+    if (type.kind === "dyn" || type.kind === "jsval") {
+      sites.toJsonOpen = true;
+      return;
+    }
+    const key = typeKey(type);
+    if (toJsonKeys.has(key)) return;
+    toJsonKeys.add(key);
+    sites.toJsonArgs.push(type);
+  };
+  /** The arguments an open consumer may read named properties off. A
+   * `JSON.stringify` without a replacer copies own enumerable fields only
+   * and looks the object's `toJSON` hook up before that, so it observes the
+   * class's `toJSON` accessor rather than every accessor. A property-list
+   * (array) replacer Gets the named keys on the value, a class's prototype
+   * getters included, so it demands every accessor. */
+  const openConsumerArgs = (expr: IrExpr): readonly IrExpr[] | null => {
+    if (expr.kind === "intrinsic") return VIEW_READ_INTRINSIC.test(expr.name) ? expr.args : null;
+    if (expr.kind !== "libCall") return null;
+    if (
+      expr.fn === "json.stringifyValue" ||
+      expr.fn === "json.stringifyReplacer" ||
+      expr.fn === "json.stringifyArrayReplacer"
+    ) {
+      if (isDynUndefined(expr.args[1])) return null;
+      return [expr.args[0]!];
+    }
+    return readsAccessorView(expr.fn) ? expr.args : null;
+  };
   const boxingKeys = new Set<string>();
   const thrown = new Set<string>();
   const box = (type: IrType, fieldClass?: string): void => {
@@ -195,10 +308,37 @@ function scanSites(statements: IrStmt[]): FunctionSites {
       return true;
     },
     expr: (expr) => {
+      for (const arg of openConsumerArgs(expr) ?? []) noteViewReadArg(arg);
+      if (
+        expr.kind === "libCall" &&
+        (expr.fn === "json.stringifyValue" ||
+          expr.fn === "json.stringifyReplacer" ||
+          expr.fn === "json.stringifyArrayReplacer") &&
+        expr.args[0] !== undefined
+      ) {
+        noteToJsonArg(expr.args[0]);
+        // A replacer's answers are serialized like the root's: the classes
+        // reachable from the root keep their hooks either way. A replacer
+        // that may be a function can answer classes of its own, which no
+        // static type names.
+        const replacer = expr.args[1];
+        if (
+          expr.fn !== "json.stringifyArrayReplacer" &&
+          replacer !== undefined &&
+          !isDynUndefined(replacer)
+        )
+          sites.jsonReplacer = true;
+      }
+      // The static-tier serializer walks the value's type: the classes it
+      // meets (and any foreign element a dynamic alias stored in an array
+      // it walks) keep their `toJSON` hook.
+      if (expr.kind === "jsonStringify") noteToJsonArg(expr.value);
       if (
         expr.kind === "jsonStringify" ||
         (expr.kind === "libCall" &&
-          (expr.fn === "json.stringifyValue" || expr.fn === "json.stringifyReplacer"))
+          (expr.fn === "json.stringifyValue" ||
+            expr.fn === "json.stringifyReplacer" ||
+            expr.fn === "json.stringifyArrayReplacer"))
       )
         sites.serializes = true;
       if (
@@ -273,6 +413,7 @@ function scanSites(statements: IrStmt[]): FunctionSites {
         case "libCall":
           if (expr.fn === "dyn.classBasePrototype") sites.basePrototypes = true;
           if (DISPATCH_LIB_CALLS.has(expr.fn)) sites.dispatches = true;
+          if (REFLECT_LIB_FNS.has(expr.fn)) for (const arg of expr.args) noteReflectArg(arg);
           break;
       }
       return true;
@@ -300,6 +441,13 @@ function sameSites(left: FunctionSites, right: FunctionSites): boolean {
     left.generatorSteps === right.generatorSteps &&
     left.runtimeSteps === right.runtimeSteps &&
     left.basePrototypes === right.basePrototypes &&
-    left.caughtValues === right.caughtValues
+    left.caughtValues === right.caughtValues &&
+    left.viewReadOpen === right.viewReadOpen &&
+    sameList(left.viewReadArgs, right.viewReadArgs, (a, b) => a === b) &&
+    left.reflectOpen === right.reflectOpen &&
+    sameList(left.reflectArgs, right.reflectArgs, (a, b) => a === b) &&
+    left.toJsonOpen === right.toJsonOpen &&
+    left.jsonReplacer === right.jsonReplacer &&
+    sameList(left.toJsonArgs, right.toJsonArgs, (a, b) => a === b)
   );
 }

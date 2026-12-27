@@ -1825,10 +1825,11 @@ export function buildSidecar(input: SidecarBuildInput): SidecarBuildResult {
       // is a symbol list carrying no TypeRefs).
       integer_slots: config.integerSlots.map((e) => ({ slot: e.slot, class: e.cls })),
       deterministic: input.deterministic,
-      // Structural in library mode: the SC4005 gate refused any graph
-      // reaching async/timer/event-loop surface before emission, so a
-      // sidecar exists only for async_free graphs.
-      async_free: true,
+      // A format-1/2 library is async_free by construction (the SC4005
+      // gate refused any graph reaching the loop). A format-3 profile with
+      // `host_loop` links the pump and admits async/timer surface, so the
+      // attestation follows the profile's shape rather than the format.
+      async_free: profile.hostLoop === null,
     };
     return {
       ok: true,

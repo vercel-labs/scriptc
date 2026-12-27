@@ -19,6 +19,7 @@
  * that came out, so a later read or a replaced error shows up as a difference.
  */
 #include "scr_runtime.h"
+#include "scr_dyn_proxy_ops.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -683,6 +684,7 @@ static void apply_changeset_on_conflict_throws(void) {
 }
 
 int main(void) {
+  scr_dyn_proxy_install();
   constructor_open_throws();
   constructor_non_boolean();
   constructor_late_throw();

@@ -24,6 +24,7 @@ const omittedSources = new Set([
   "scr_http2.c", // included by scr_http2.test.c
   "scr_net.c", // included by scr_http2.test.c
   "scr_abort.c", // compiles scr_fetch.c's abort surface with it
+  "scr_dyn_proxy.c",
   "scr_brotli.c",
   "scr_zstd.c",
   "scr_zlib.c",

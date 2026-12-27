@@ -79,7 +79,9 @@ ScrDyn *scr_dc_tc_trace_callback(double h, ScrDyn *fn, double position, ScrDyn *
  * around traceSync/traceCallback/tracePromise bodies and the asyncStart
  * channel's around traceCallback's wrapped callback. */
 void scr_dc_chan_bind_store(double handle, double als_id, ScrDyn *transform);
+void scr_dc_chan_bind_store_dyn(double handle, ScrDyn *store, ScrDyn *transform);
 bool scr_dc_chan_unbind_store(double handle, double als_id);
+bool scr_dc_chan_unbind_store_dyn(double handle, ScrDyn *store);
 ScrDyn *scr_dc_chan_run_stores(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *this_arg,
                                ScrDyn *args);
 /* tracePromise: publishes start, runs fn (throw → error + end + rethrow,
@@ -89,7 +91,7 @@ ScrDyn *scr_dc_chan_run_stores(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *
  * asyncStart/asyncEnd (plus error first on rejection), and settles the
  * result with the passed-through outcome. No-subscriber calls skip the
  * choreography (Node's early exit) but still answer a promise. */
-ScrPromise *scr_dc_tc_trace_promise(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg,
-                                     ScrDyn *args);
+ScrDyn *scr_dc_tc_trace_promise(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg,
+                                ScrDyn *args);
 
 #endif /* SCR_DC_H */

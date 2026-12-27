@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-stringify-array-replacer-circular.ts"
+ ],
+ "diags": []
+}

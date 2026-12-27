@@ -14,13 +14,6 @@ print-function-fences.ts:21:14 - error SC1090: string conversions of unions with
      |              ^~~~~
   22 | }
 
-print-function-fences.ts:34:15 - error SC1090: console.log of 'typeof Counted' values ('typeof Counted' values have no inspect lowering (class 'Counted' has static fields, which Node prints after the class tag)) are not supported yet
-
-  33 | function shown(value: typeof Counted): void {
-  34 |   console.log(value);
-     |               ^~~~~
-  35 | }
-
 print-function-fences.ts:39:23 - error SC2020: 'util.format %s of 'typeof Plain' values' is part of the standard library types but has no scriptc lowering yet
 
   38 | function classText(value: typeof Plain): string {

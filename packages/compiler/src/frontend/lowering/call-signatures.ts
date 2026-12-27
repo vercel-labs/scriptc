@@ -9,6 +9,7 @@ import { InternalCompilerError } from "../../errors.js";
 import * as ts from "../ts7/adapter.js";
 import { argumentsAliasingUnobservable, bodyReadsArguments } from "../arguments-usage.js";
 import type { Lowerer } from "./lowerer.js";
+import { isRevocablePairType, proxyTaintedAssignmentSymbols } from "./expressions/proxy-sources.js";
 import {
   canBoxFuncIntoDyn,
   DYN,
@@ -295,6 +296,63 @@ export function documentedParameter(param: ts.ParameterDeclaration): boolean {
       .getSourceFileOfNode(param)
       .text.slice(owner?.pos ?? param.parent?.pos ?? param.pos, ts.tokenStartOfNode(param)),
   );
+}
+
+/** The node whose JSDoc documents `param`: the function or method that
+ * declares it, or the statement that initializes an arrow or function
+ * expression. */
+function parameterJsDocOwner(param: ts.ParameterDeclaration): ts.Node | undefined {
+  let owner: ts.Node | undefined = param.parent;
+  while (owner !== undefined && (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)))
+    owner = owner.parent;
+  if (owner !== undefined && ts.isVariableDeclaration(owner)) owner = owner.parent?.parent ?? owner;
+  return owner;
+}
+
+/** The `@param` tags the checker reads for `param`: the tags of the LAST
+ * JSDoc comment attached to the declaration (an earlier comment documents an
+ * overload), whether that comment sits on the function or method itself or
+ * above the statement that initializes an arrow or function expression. The
+ * parsed tags carry `@arg` and `@argument` aliases, Unicode names and types
+ * with braces in string literals exactly as the parser saw them. */
+function parameterJsDocTags(param: ts.ParameterDeclaration): readonly ts.JSDocParameterTag[] {
+  for (const candidate of [param.parent, parameterJsDocOwner(param)]) {
+    if (candidate === undefined) continue;
+    const docs = candidate.jsDoc;
+    const doc = docs?.[docs.length - 1];
+    if (doc === undefined) continue;
+    const tags: ts.JSDocParameterTag[] = [];
+    for (const tag of doc.tags?.nodes ?? []) {
+      if (ts.isJSDocParameterTag(tag)) tags.push(tag);
+    }
+    return tags;
+  }
+  return [];
+}
+
+/** A destructured JavaScript parameter that a qualified JSDoc tag documents
+ * (`@param {string} options.value`, with no tag for the parameter itself).
+ * The checker attributes a pattern parameter's tag by POSITION (an
+ * identifier parameter's by name), so the tag at this parameter's index says
+ * whether one of its properties, not the parameter, is documented. Node
+ * hands the callee the object the caller passed: an unchecked file keeps
+ * that object in the slot and reads the pattern's properties from it,
+ * whatever type the property tag names. Checked files keep their existing
+ * rejection of the same tags. */
+function jsPropertyTaggedPatternParameter(
+  lowerer: Lowerer,
+  param: ts.ParameterDeclaration,
+): boolean {
+  if (!ts.isObjectBindingPattern(param.name)) return false;
+  const source = ts.getSourceFileOfNode(param);
+  if (!isJsSourceFile(source) || lowerer.checkedJsFile(source)) return false;
+  const fn = param.parent;
+  const parameters = fn?.parameters;
+  if (parameters === undefined) return false;
+  const index = parameters.nodes.indexOf(param);
+  if (index < 0) return false;
+  const tag = parameterJsDocTags(param)[index];
+  return tag !== undefined && ts.isQualifiedName(tag.name);
 }
 
 /** A documented parameter in a JavaScript file TypeScript checks. */
@@ -666,10 +724,18 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
       // default when the argument was omitted or undefined, then the
       // pattern destructures the picked value (declareParams).
       const raw = lowerer.irTypeOf(param.name);
-      return defaultParameterShape(lowerer, param, raw);
+      return defaultParameterShape(
+        lowerer,
+        param,
+        jsPropertyTaggedPatternParameter(lowerer, param) ? DYN : raw,
+      );
     }
+    const raw = lowerer.irTypeOf(param.name);
+    // The slot keeps the caller's object when a qualified JSDoc tag
+    // documents the pattern's properties (jsPropertyTaggedPatternParameter).
+    const tagged = jsPropertyTaggedPatternParameter(lowerer, param) ? DYN : raw;
     return {
-      type: lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name)),
+      type: lowerer.runtimeOptionalBindingType(param.name, tagged),
       mode: "required",
     };
   }
@@ -834,6 +900,28 @@ export function restTupleShapes(
 }
 
 /** ParamShapes for a whole parameter list. */
+/** A parameter assigned a Proxy-tainted value keeps checked-dynamic
+ * storage: the value is a live Proxy identity (or the record
+ * `Proxy.revocable` returned), and converting it into the declared
+ * interface/record slot would copy the target. The parameter's ABI changes
+ * with it, for the declaration and its call sites alike. */
+function proxyTaintedParameter(lowerer: Lowerer, param: ts.ParameterDeclaration): boolean {
+  if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return false;
+  // A class-typed parameter keeps its nominal brand check: widening its ABI
+  // for one Proxy call would remove the conversion that rejects a forged
+  // plain object for every caller.
+  if (lowerer.mapTypeOf(lowerer.typeOf(param.name))?.kind === "object") return false;
+  // A parameter DECLARED as a revocable pair carries the live `proxy`
+  // member itself: a typed record copy would materialize it at the call.
+  if (isRevocablePairType(lowerer, lowerer.typeOf(param.name))) return true;
+  const symbol = lowerer.checker.getSymbolAtLocation(param.name);
+  if (symbol === undefined) return false;
+  return (
+    lowerer.proxyTaintedSymbols.has(symbol) ||
+    proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(param)).has(symbol)
+  );
+}
+
 export function paramShapes(
   lowerer: Lowerer,
   params: readonly ts.ParameterDeclaration[],
@@ -846,7 +934,14 @@ export function paramShapes(
       if (isThisParameter(param)) continue;
       const flattened = restTupleShapes(lowerer, param);
       if (flattened) out.push(...flattened);
-      else out.push(lowerer.paramShape(param));
+      else {
+        const shape = lowerer.paramShape(param);
+        out.push(
+          proxyTaintedParameter(lowerer, param) && shape.mode !== "rest" && shape.mode !== "dynRest"
+            ? { ...shape, type: DYN }
+            : shape,
+        );
+      }
     }
     return out;
   }
@@ -907,6 +1002,13 @@ export function paramShapes(
       lowerer.shapes,
       lowerer.unions,
     );
+    // A parameter a Proxy-tainted value is written to holds the live
+    // identity, not a checked copy of the target.
+    // The JSDoc documents the pattern's properties, not a value the
+    // parameter holds (jsPropertyTaggedPatternParameter): the instantiated
+    // slot keeps the object the call passes.
+    if (jsPropertyTaggedPatternParameter(lowerer, declParam)) mapped = DYN;
+    if (proxyTaintedParameter(lowerer, declParam)) mapped = DYN;
     // An instantiation with a literal `undefined` argument (`id(undefined)`
     // binds T = undefined): standalone undefined maps to VOID (the return
     // convention), and a parameter is a value position, so it takes the
@@ -1711,6 +1813,7 @@ export function lambdaSignature(
             ? { type: DYN, mode: "omittable", bodyType: DYN }
             : { type: DYN, mode: param.questionToken ? "omittable" : "required" },
       );
+    appendArgumentsParameter(lowerer, node, shapes, "arguments");
     const isAsync = node.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
     const ret = isAsync ? lowerer.declaredReturnType(node, node) : VOID;
     return { shapes, funcType: funcTypeFromParamShapes(shapes, ret) };

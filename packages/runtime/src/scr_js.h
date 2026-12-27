@@ -184,6 +184,13 @@ ScrJsVal scr_js_add(ScrJsVal left, ScrJsVal right);
  * add throws, left itself comes back (still owned) for the caller's
  * pending check to unwind past. */
 ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right);
+/* `binding = binding + right` on a boxed (closure-captured) untyped binding
+ * whose payload is a dyn, with right borrowed and evaluated already. The
+ * box takes the result and the call returns it +1; a string only the box
+ * holds is appended to in place. When the add throws, the box keeps its
+ * value and the result is the immortal undefined. */
+struct ScrBox;
+ScrDyn *scr_js_box_add(struct ScrBox *box, ScrJsVal right);
 ScrJsVal scr_js_arithmetic(ScrJsVal left, ScrJsVal right, const ScrStr *operation);
 ScrJsVal scr_js_bitwise(ScrJsVal left, ScrJsVal right, const ScrStr *operation);
 bool scr_js_compare(ScrJsVal left, ScrJsVal right, const ScrStr *operation);

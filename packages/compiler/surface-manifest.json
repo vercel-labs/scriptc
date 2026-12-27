@@ -1365,6 +1365,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.dirDescriptors",
+      "kind": "node-builtin",
+      "name": "@scriptc/fs-dir descriptor operations",
+      "status": "static",
+      "note": "descriptor-relative open, child open, name listing and entry-kind read"
+    },
+    {
       "id": "node-builtin.fs.existsSync",
       "kind": "node-builtin",
       "name": "fs.existsSync",
@@ -1668,6 +1675,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.promisesOptions",
+      "kind": "node-builtin",
+      "name": "fs/promises option and flag forms",
+      "status": "static",
+      "note": "the option-bearing and deferred fs/promises spellings: open, watch, glob, chmod and truncate ladders, mkdir modes, realpath with a resolver, and the stat/lstat option forms"
+    },
+    {
       "id": "node-builtin.fs.readFileSync",
       "kind": "node-builtin",
       "name": "fs.readFileSync",
@@ -1750,6 +1764,13 @@
       "kind": "node-builtin",
       "name": "fs.statfsSync",
       "status": "static"
+    },
+    {
+      "id": "node-builtin.fs.streamTest",
+      "kind": "node-builtin",
+      "name": "fs stream class tests",
+      "status": "static",
+      "note": "instanceof and class tests over the runtime's stdio and file stream handles"
     },
     {
       "id": "node-builtin.fs.symlinkSync",
@@ -2504,7 +2525,7 @@
       "kind": "node-builtin",
       "name": "perf_hooks.performance.markResourceTiming",
       "status": "static",
-      "note": "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize; the resource fields and toJSON"
+      "note": "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize, and the resourcetimingbufferfull event with the listeners addEventListener and onresourcetimingbufferfull give it; the resource fields and toJSON"
     },
     {
       "id": "node-builtin.perf_hooks.performance.measure",
@@ -2625,6 +2646,12 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.process.execve",
+      "kind": "node-builtin",
+      "name": "process.execve",
+      "status": "static"
+    },
+    {
       "id": "node-builtin.process.exit",
       "kind": "node-builtin",
       "name": "process.exit",
@@ -2643,7 +2670,7 @@
       "kind": "node-builtin",
       "name": "process.features",
       "status": "static",
-      "note": "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node"
+      "note": "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node"
     },
     {
       "id": "node-builtin.process.finalization",
@@ -2736,6 +2763,13 @@
       "name": "process.memoryUsage",
       "status": "static",
       "note": "the record and memoryUsage.rss() read live memory state; external and arrayBuffers are 0"
+    },
+    {
+      "id": "node-builtin.process.nextTickScheduling",
+      "kind": "node-builtin",
+      "name": "process.nextTick (scheduling)",
+      "status": "static",
+      "note": "process.nextTick resumption"
     },
     {
       "id": "node-builtin.process.pid",
@@ -3091,11 +3125,25 @@
       "note": "recognized module (bare and node:-prefixed specifiers)"
     },
     {
+      "id": "node-builtin.timers.hostClock",
+      "kind": "node-builtin",
+      "name": "timers (host-clock scheduling)",
+      "status": "static",
+      "note": "the node:timers surface the host loop owns: timeout and interval registration, clearing, ref/unref, disposal and the immediate handles"
+    },
+    {
       "id": "node-builtin.timers.promises",
       "kind": "node-builtin",
       "name": "timers/promises",
       "status": "static",
       "note": "recognized module (bare and node:-prefixed specifiers)"
+    },
+    {
+      "id": "node-builtin.timers.promises.hostClock",
+      "kind": "node-builtin",
+      "name": "timers/promises (host-clock scheduling)",
+      "status": "static",
+      "note": "the node:timers/promises surface: delay-only setTimeout, setImmediate and scheduler.wait/yield, with their value and signal forms"
     },
     {
       "id": "node-builtin.timers.promises.scheduler.wait",
@@ -6588,7 +6636,7 @@
       "kind": "stdlib",
       "name": "globalThis.WebAssembly",
       "status": "static",
-      "note": "compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, instanceof, the error classes, exports, imports and Module transfer to workers, over the modules translated at build time; the rest refuses with SC2020 (the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations))"
+      "note": "compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, instanceof, the error classes, exports, imports and Module transfer to workers, over the modules translated at build time; the rest refuses with SC2020 (the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations))"
     },
     {
       "id": "stdlib.webcrypto.CryptoKey",

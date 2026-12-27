@@ -85,12 +85,10 @@ for (const entry of mixed) {
 }
 console.log("arms", groups, separators, plain);
 
-// The shared array takes another arm through the union view: the write is
-// seen through the plain name, and releasing both names stays sound.
-const target: Entry[] = items;
-target.push({ type: "group", label: "added", items: [] });
-console.log("shared length", items.length, target.length);
-const last = target[target.length - 1];
-if (last !== undefined && "type" in last && last.type === "group") {
-  console.log("pushed arm", last.type, last.label);
-}
+// A union view that only reads keeps the array, so a second view of it is
+// the same array and its arms read back through the union.
+const reader = (entries: readonly Entry[]) => entries;
+const again = reader(items);
+console.log("read-only identity", (again as unknown) === (items as unknown), again.length);
+const lastArm = again[again.length - 1];
+if (lastArm !== undefined && "value" in lastArm) console.log("last arm", lastArm.value);

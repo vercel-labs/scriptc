@@ -666,6 +666,36 @@ export function installsGlobalValues(lowerer: Lowerer, sf: ts.SourceFile): boole
   );
 }
 
+/** Whether a JavaScript source of the program references the global URLPattern
+ * class. The global object answers URLPattern by a computed name only then,
+ * so a program without URLPattern does not link scr_urlpattern.c and scr_url.c
+ * for its other computed global reads. */
+function programNamesUrlPattern(lowerer: Lowerer): boolean {
+  if (lowerer.namesUrlPattern !== undefined) return lowerer.namesUrlPattern;
+  let found = false;
+  for (const file of lowerer.program.getSourceFiles()) {
+    if (file.isDeclarationFile || !isJsSourceFile(file)) continue;
+    ts.walkPreorder(file, (node) => {
+      if (
+        (ts.isIdentifier(node) &&
+          node.text === "URLPattern" &&
+          stdlibGlobalNameOf(lowerer, node) === "URLPattern") ||
+        (ts.isPropertyAccessExpression(node) &&
+          node.name.text === "URLPattern" &&
+          stdlibGlobalNameOf(lowerer, node) === "URLPattern") ||
+        (ts.isStringLiteralLike(node) && node.text === "URLPattern")
+      ) {
+        found = true;
+        return "stop";
+      }
+      return undefined;
+    });
+    if (found) break;
+  }
+  lowerer.namesUrlPattern = found;
+  return found;
+}
+
 /** The statement that installs the program's lookup, built on first use
  * from the names it answers (lookupNames). `at` is the module that
  * installs it, which a value's refusal names. */
@@ -683,9 +713,11 @@ export function globalValuesInstall(lowerer: Lowerer, loc: SrcLoc, at: ts.Node):
           ? programNamesWebStreamClass(lowerer)
             ? webStreamClassValue(webStream, loc)
             : null
-          : NODE_GLOBALS_WITHOUT_NATIVE.has(global)
-            ? hostGlobalValue(lowerer, global, at)
-            : jsGlobalValueByName(lowerer, global, loc, false);
+          : global === "URLPattern" && !programNamesUrlPattern(lowerer) && !stored.has("URLPattern")
+            ? null
+            : NODE_GLOBALS_WITHOUT_NATIVE.has(global)
+              ? hostGlobalValue(lowerer, global, at)
+              : jsGlobalValueByName(lowerer, global, loc, false);
       // A global no lowering has a value for reads what its bare spelling
       // reads (node-value-reads.ts): the refusing function value for a
       // function or class, the object the census describes for `process`

@@ -7,15 +7,6 @@ assert-fences.ts:20:1 - error SC2020: 'assert.strictEqual of '{ n: number }' and
 
   hint: strictEqual on objects is reference equality — deepStrictEqual compares structure
 
-assert-fences.ts:24:1 - error SC2020: 'assert.strictEqual of '{ n: number } | undefined' and '{ n: number }' values' is part of the standard library types but has no scriptc lowering yet
-
-  23 | if ("x".length === 0) maybe = undefined;
-  24 | assert.strictEqual(maybe, box); // union operand with an object arm — narrow first
-     | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  25 | 
-
-  hint: union-typed comparisons need one arm (narrow first: check a discriminant field, or compare with '!== undefined'/'!== null' for unit arms)
-
 assert-fences.ts:27:25 - error SC2020: 'assert.strictEqual of 'unknown' and '{ n: number }' values' is part of the standard library types but has no scriptc lowering yet
 
   26 | const unk: unknown = JSON.parse("{}");
@@ -91,42 +82,42 @@ assert-fences.ts:47:16 - error SC2020: 'assert.ifError over 'Uint8Array' values'
   46 | void assert.doesNotReject(async () => {}, { name: "TypeError" }); // Node's own TypeError (function or RegExp only)
   47 | assert.ifError(new Uint8Array(1)); // no honest ifError rendering for a typed array (its brand would not survive the copy)
      |                ^~~~~~~~~~~~~~~~~
-  48 | 
+  48 | const doesNotMatchFn = assert.doesNotMatch;
 
   hint: numbers, strings, booleans, Errors, null/undefined, and unions of those are the lowered forms
 
-assert-fences.ts:49:18 - error SC2020: 'assert.throws' is part of the standard library types but has no scriptc lowering yet
+assert-fences.ts:48:24 - error SC2020: 'assert.doesNotMatch' is part of the standard library types but has no scriptc lowering yet
 
-  48 | 
-  49 | const throwsFn = assert.throws; // assert.throws as a value: it takes the function to run
-     |                  ^~~~~~~~~~~~~
-  50 | throwsFn(() => {});
+  47 | assert.ifError(new Uint8Array(1)); // no honest ifError rendering for a typed array (its brand would not survive the copy)
+  48 | const doesNotMatchFn = assert.doesNotMatch;
+     |                        ^~~~~~~~~~~~~~~~~~~
+  49 | void doesNotMatchFn;
 
   hint: the type checker sees the full standard library, but only the supported surface compiles (https://scriptc.dev/limitations)
 
-assert-fences.ts:54:18 - error SC2020: 'assert.deepEqual of '{ kids: ...[]; label: string }' values' is part of the standard library types but has no scriptc lowering yet
+assert-fences.ts:53:18 - error SC2020: 'assert.deepEqual of '{ kids: ...[]; label: string }' values' is part of the standard library types but has no scriptc lowering yet
 
-  53 | const tree: Tree = { label: "t", kids: [] };
-  54 | assert.deepEqual(tree, tree); // recursive type: the failure message needs a deep copy
+  52 | const tree: Tree = { label: "t", kids: [] };
+  53 | assert.deepEqual(tree, tree); // recursive type: the failure message needs a deep copy
      |                  ^~~~
-  55 | const handler = { run: () => 1 };
+  54 | const handler = { run: () => 1 };
 
   hint: recursive types have no loose deep comparison — deepStrictEqual compares them
 
-assert-fences.ts:56:18 - error SC2020: 'assert.deepEqual of '{ run: () => number }' values' is part of the standard library types but has no scriptc lowering yet
+assert-fences.ts:55:18 - error SC2020: 'assert.deepEqual of '{ run: () => number }' values' is part of the standard library types but has no scriptc lowering yet
 
-  55 | const handler = { run: () => 1 };
-  56 | assert.deepEqual(handler, handler); // functions inside a structure: the boxes carry no source names
+  54 | const handler = { run: () => 1 };
+  55 | assert.deepEqual(handler, handler); // functions inside a structure: the boxes carry no source names
      |                  ^~~~~~~
-  57 | assert.partialDeepStrictEqual(tree, { label: "t" }); // recursive type: the failure message needs a deep copy
+  56 | assert.partialDeepStrictEqual(tree, { label: "t" }); // recursive type: the failure message needs a deep copy
 
   hint: structures holding functions have no loose deep comparison — compare the functions with strictEqual
 
-assert-fences.ts:57:31 - error SC2020: 'assert.partialDeepStrictEqual of '{ kids: ...[]; label: string }' values' is part of the standard library types but has no scriptc lowering yet
+assert-fences.ts:56:31 - error SC2020: 'assert.partialDeepStrictEqual of '{ kids: ...[]; label: string }' values' is part of the standard library types but has no scriptc lowering yet
 
-  56 | assert.deepEqual(handler, handler); // functions inside a structure: the boxes carry no source names
-  57 | assert.partialDeepStrictEqual(tree, { label: "t" }); // recursive type: the failure message needs a deep copy
+  55 | assert.deepEqual(handler, handler); // functions inside a structure: the boxes carry no source names
+  56 | assert.partialDeepStrictEqual(tree, { label: "t" }); // recursive type: the failure message needs a deep copy
      |                               ^~~~
-  58 | 
+  57 | export {};
 
   hint: recursive types have no partial deep comparison — deepStrictEqual compares them

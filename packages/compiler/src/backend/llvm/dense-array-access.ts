@@ -286,13 +286,19 @@ export function denseSlotWidth(host: LlvmEmitterContext, element: IrType): numbe
 
 /** The runtime accessor family of an access: int32 arrays answer through
  * the double-valued entry points, which convert their slots. */
-export function runtimeAccess(acc: ArrayAccess): "f64" | "bool" | "ref" {
+export function runtimeAccess(acc: ArrayAccess): "f64" | "bool" | "ref" | "i64" {
   return acc === "i32" ? "f64" : acc;
 }
 
 /** The LLVM type of an access's values at the emitter's interface. */
-function valueType(acc: ArrayAccess): "double" | "i1" | "ptr" {
-  return acc === "f64" || acc === "i32" ? "double" : acc === "bool" ? "i1" : "ptr";
+function valueType(acc: ArrayAccess): "double" | "i1" | "i64" | "ptr" {
+  return acc === "f64" || acc === "i32"
+    ? "double"
+    : acc === "bool"
+      ? "i1"
+      : acc === "i64"
+        ? "i64"
+        : "ptr";
 }
 
 function valuePointer(
@@ -325,7 +331,7 @@ export const SCR_ELEM_I32 = 7;
 /** How a dense array's slots are read and written: doubles, booleans,
  * references, or the int32 slots of SCR_ELEM_I32 arrays (ir/int32-arrays.ts),
  * whose values are doubles at the emitter's interface. */
-export type ArrayAccess = "f64" | "bool" | "ref" | "i32";
+export type ArrayAccess = "f64" | "bool" | "ref" | "i32" | "i64";
 
 /** Before a self-append (`a[i] = a[i] + suffix`) replaces a reference
  * element: when `index` lies in the hole-free prefix and the slot still
@@ -413,6 +419,7 @@ export function emitDenseArrayRead(
   if (acc === "ref" && retain && !isRefCounted(element)) {
     const t = B.tmp();
     B.line(`${t} = call ${ty} @${getter}(ptr ${array}, double ${index.name})`);
+    host.guardRetargetedElem(t, element);
     return { value: t, int32: null };
   }
   const slow = B.newLabel("arr.get.slow"),
@@ -445,10 +452,13 @@ export function emitDenseArrayRead(
   const ptr = valuePointer(host, guard, kind);
   let fast: string;
   let fastInt: string | null = null;
-  const fastLabel = valueLabel;
+  let fastLabel = valueLabel;
   if (acc === "f64") {
     fast = B.tmp();
     B.line(`${fast} = load double, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+  } else if (acc === "i64") {
+    fast = B.tmp();
+    B.line(`${fast} = load i64, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
   } else if (acc === "i32") {
     fastInt = B.tmp();
     fast = B.tmp();
@@ -469,7 +479,11 @@ export function emitDenseArrayRead(
     } else {
       B.line(`${raw} = load ptr, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
     }
+    // A slot of an array a union view shares (arrayRetype) may hold another
+    // arm or NULL: checked before the element type's retain runs on it.
+    host.guardRetargetedElem(raw, element);
     fast = retain ? host.retainFrame(raw, element) : raw;
+    fastLabel = B.currentLabel();
   }
   B.br(join);
   B.startBlock(slow);
@@ -480,8 +494,11 @@ export function emitDenseArrayRead(
       ? " cold"
       : READ_FALLBACK;
   B.line(`${slowValue} = call ${ty} @${getter}(ptr ${array}, double ${index.name})${attrs}`);
+  // The getter retains through the array's own element ops, which serve
+  // every arm; the value is checked before it becomes the narrow type.
+  if (acc === "ref") host.guardRetargetedElem(slowValue, element);
   let slowInt: string | null = null;
-  let slowLabel = slow;
+  let slowLabel = B.currentLabel();
   if (fastInt !== null && inexact !== undefined) {
     // An int32 that is not -0, or the inexact branch.
     host.declare("declare i32 @llvm.fptosi.sat.i32.f64(double)");
@@ -667,6 +684,8 @@ export function emitDenseArraySet(
   const storeValue = (valuePtr: string): void => {
     if (acc === "f64") {
       B.line(`store double ${value}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
+    } else if (acc === "i64") {
+      B.line(`store i64 ${value}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
     } else if (acc === "i32") {
       B.line(`store i32 ${int32Value}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
     } else if (acc === "bool") {
@@ -972,6 +991,8 @@ export function emitDenseArrayPush(
   const valuePtr = valuePointer(host, { offset: len, data }, kind);
   if (acc === "f64") {
     B.line(`store double ${value}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
+  } else if (acc === "i64") {
+    B.line(`store i64 ${value}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
   } else if (acc === "i32") {
     const int32 = B.tmp();
     B.line(`${int32} = fptosi double ${value} to i32`);

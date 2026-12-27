@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/package-exports-directory-import/main.mjs"
+ ],
+ "diags": []
+}

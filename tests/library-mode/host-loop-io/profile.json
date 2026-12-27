@@ -1,0 +1,139 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-io",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "hio_",
+    "init_symbol": "hio_init",
+    "sink_register_symbol": "hio_set_panic_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null
+  },
+  "host_loop": {
+    "init_symbol": "hio_loop_init",
+    "step_symbol": "hio_loop_step",
+    "next_deadline_symbol": "hio_loop_next_deadline",
+    "poll_fds_symbol": "hio_loop_poll_fds",
+    "wait_handles_symbol": null,
+    "shutdown_symbol": "hio_loop_shutdown"
+  },
+  "exports": [
+    {
+      "export": "io",
+      "symbol": "hio_io",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "bigRead",
+      "symbol": "hio_big_read",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "drain",
+      "symbol": "hio_drain",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "readFifo",
+      "symbol": "hio_read_fifo",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "errors",
+      "symbol": "hio_errors",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "fire",
+      "symbol": "hio_fire",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "renameCall",
+      "symbol": "hio_rename_call",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "mutateWrite",
+      "symbol": "hio_mutate_write",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "mkdirSymlink",
+      "symbol": "hio_mkdir_symlink",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "modeZero",
+      "symbol": "hio_mode_zero",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "surrogateWrite",
+      "symbol": "hio_surrogate_write",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "emptyMkdir",
+      "symbol": "hio_empty_mkdir",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "copyModes",
+      "symbol": "hio_copy_modes",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "copyLarge",
+      "symbol": "hio_copy_large",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "cloneForce",
+      "symbol": "hio_clone_force",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    }
+  ]
+}

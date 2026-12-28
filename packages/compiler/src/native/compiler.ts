@@ -105,6 +105,7 @@ import {
   inputsWithoutLld,
   lldFailureLine,
   lldFallbackWarning,
+  lldLayoutFailure,
   lldLinkerArgs,
 } from "../backend/lld.js";
 import {
@@ -948,6 +949,10 @@ export class NativeCompiler {
           ? buildSanitizedRuntime(toolchain, pack, join(stage, "runtime"), "executable", this.cache)
           : stageNativeRuntimeSelection(pack, join(stage, "runtime"), this.runtimePackStore());
         timing("runtime-stage");
+        // A link that carries the profile's function layout applies it through
+        // lld only: a fallback would lay the code out differently from the
+        // profile, so a failed lld there stops the link instead.
+        const layoutLink = nativeProfileLayout(profile);
         const plan = executableLinkInputs({
           target,
           programObject: programObjects[0] ?? object,
@@ -966,7 +971,7 @@ export class NativeCompiler {
             ? {}
             : { windowsSubsystem: options.windowsSubsystem }),
           ...(profile?.generate === undefined ? {} : { profileGenerate: true }),
-          ...(nativeProfileLayout(profile) ? { profileLayout: true } : {}),
+          ...(layoutLink ? { profileLayout: true } : {}),
         });
         // A helper that carries lld's ELF driver links in this process: the
         // driver supplies the job for the helper and never runs a linker
@@ -1026,13 +1031,12 @@ export class NativeCompiler {
               const attempt =
                 traced === null ? null : runEmbeddedLink(toolchain.helperExecutable, traced);
               if (attempt === null || attempt.status !== 0) {
-                process.stderr.write(
-                  lldFallbackWarning(
-                    `embedded ld.lld failed (${lldFailureLine(
-                      attempt?.output ?? "the driver produced no link job",
-                    )})`,
-                  ),
-                );
+                const reason = `embedded ld.lld failed (${lldFailureLine(
+                  attempt?.output ?? "the driver produced no link job",
+                )})`;
+                const layoutFailure = lldLayoutFailure(reason, layoutLink);
+                if (layoutFailure !== null) throw new Error(layoutFailure);
+                process.stderr.write(lldFallbackWarning(reason));
                 runNativeTool(driver, linkArgsWith(false));
               }
             } else {

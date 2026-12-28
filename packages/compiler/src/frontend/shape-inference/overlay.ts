@@ -811,6 +811,11 @@ export function planShapeOverlay(
       });
     };
 
+    /** Whether a printed type is an array whose elements may be undefined,
+     * the shape a returned literal of present undefines has. */
+    const arrayOfOptionalElements = (text: string): boolean =>
+      /^Array<[^>]*\|\s*undefined>$/.test(text) || /^Array<undefined\b/.test(text);
+
     const paramTags = (fn: ts.FunctionLikeDeclaration): string | null => {
       const tags: string[] = [];
       // The package's JSDoc declares types: the overlay adds none where it
@@ -843,7 +848,15 @@ export function planShapeOverlay(
           process.stderr.write(
             `[shape-overlay-why] ${fn.name.text}: ${[...ret].map((a) => `${a.kind}:${a.label}${analysis.escaped.has(a) ? "(escaped)" : ""}`).join(" | ")}\n`,
           );
-        if (t !== null) tags.push(`@returns {${t}}`);
+        if (t !== null && !arrayOfOptionalElements(t)) tags.push(`@returns {${t}}`);
+        // A returned array whose element type admits undefined (`Array<number
+        // | undefined>`, from a destructuring default beside a present
+        // undefined) leaves the lowering to convert each element to the
+        // element type. A checked-dynamic element that holds that undefined is
+        // then reported as a contradicted inferred fact at run time
+        // ("expected number at $, got undefined"), where Node keeps the
+        // present undefined, so the return stays untyped instead: the array
+        // keeps its dynamic element slots, which admit it.
         // The checker types an unannotated method's result from its own
         // body, which an override in the program's own files may not match
         // (`method(value = 1)` overridden by one returning a string): a

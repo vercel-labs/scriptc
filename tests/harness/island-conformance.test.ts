@@ -290,6 +290,17 @@ async function defaultFailure(
   return { failure: { ...failure, autoIslands }, native: false };
 }
 
+/** True when the build refused the forced island because the package has no
+ * island form: scriptc compiles it from its own implementation, so no build
+ * ever runs the installed package in Node. */
+function hasNoIslandForm(built: Built, name: string): boolean {
+  return (
+    !built.ok &&
+    built.text.includes(`--node-island=${name} cannot run '${name}' in a Node island`) &&
+    built.text.includes("compiles this package from its own implementation")
+  );
+}
+
 /** null with `skipped` when the default build already runs the package in
  * an island: the default way is that island's test. */
 async function islandFailure(
@@ -303,6 +314,10 @@ async function islandFailure(
     // The same refusal as the default build's is not the island's.
     if (!base.built.ok && base.built.codes.join(",") === built.codes.join(","))
       return { failure: null, skipped: false };
+    // A package scriptc compiles from its own implementation has no island
+    // form: the build refuses the flag before compiling, so this way does not
+    // exist for the program and there is nothing to compare with Node.
+    if (hasNoIslandForm(built, name)) return { failure: null, skipped: true };
     return { failure: { category: "build", signature: built.codes.join(",") }, skipped: false };
   }
   if (!built.islands.includes(name))

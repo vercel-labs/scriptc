@@ -97,6 +97,13 @@ size_t scr_ffi_call_get_len(const ScrFfiCall *call, size_t index);
 void scr_ffi_install(void);
 void scr_ffi_stop(void);
 void scr_ffi_teardown_foreign(ScrFfiTable *table);
+/* The compiled-callback boundary (scr_ffi.c): an emitted import brackets its
+ * native call with enter/leave, and a callback that returns to native code
+ * settles a pending exception through this pair — true when the adapter must
+ * hand back its native dummy instead of the callback's result. */
+void scr_ffi_call_enter(void);
+void scr_ffi_call_leave(void);
+bool scr_ffi_callback_settle(void);
 void scr_loop_set_ffi(bool (*pending)(void), bool (*dispatch)(void),
                       int (*pollfd)(void), void (*stop)(void));
 

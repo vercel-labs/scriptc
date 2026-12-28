@@ -101,6 +101,7 @@ export function executableLinkFeatures(
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
     ...(httpBodyIter ? { httpBodyIter: true } : {}),
     ...(assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
+    ...(features.inspectRuntimeOptions ? { inspectRuntimeOptions: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -263,5 +264,13 @@ export function executableLinkFeatures(
       linked.dnsResolve === true)
   )
     linked.events = true;
-  return linked;
+  // COFF keeps scr_perf.c's event-target callers as well: the timeline's
+  // listener registration and its resource-timing tick call scr_et_*, and the
+  // perf unit rides the async unit, so a program that links the async unit
+  // for another reason (util's text styling links it for the styled
+  // renderer) needs the event-target unit and the units it requires.
+  if (coff && linked.dynAsync === true) linked.eventTarget = true;
+  // The rules above add a unit after the requirement table ran, so it runs
+  // once more over what they added.
+  return withRequiredLinkFeatures(linked);
 }

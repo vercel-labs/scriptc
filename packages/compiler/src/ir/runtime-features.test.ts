@@ -1,8 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { IR_VERSION } from "./serialize.js";
+import { dynUndefinedExpr } from "./build.js";
 import {
   BOOL,
   DYN,
+  F64,
   STRING,
   VOID,
   arrayOf,
@@ -112,6 +114,52 @@ describe("runtime feature snapshots", () => {
     const mod = module();
     mod.functions[0]!.body.push(call("bigint.inspect"));
     expect(moduleRuntimeFeatures(mod)).toMatchObject({ bigint: true, inspect: true });
+  });
+
+  test("a call through inspect as a value keeps the run-time options build", () => {
+    // The direct call names `insp.inspectValue`; a call through the value is a
+    // dynamic invocation of the function object `insp.inspectFunction` builds,
+    // and its options reach the same reader, so the callbacks build must be
+    // linked for it too.
+    const direct = module();
+    direct.functions[0]!.body.push(call("insp.inspectValue"));
+    expect(moduleRuntimeFeatures(direct)).toMatchObject({ inspectRuntimeOptions: true });
+
+    const through = module();
+    through.functions[0]!.body.push(call("insp.inspectFunction"));
+    expect(moduleRuntimeFeatures(through)).toMatchObject({ inspectRuntimeOptions: true });
+  });
+
+  test("a Console built with run-time inspectOptions keeps the callbacks build", () => {
+    // A member read off the instance (`const log = styled.log`) is a dynamic
+    // key, so the call names no option-aware reader: the construction with
+    // run-time options is what keeps the build its options' callbacks need.
+    const build = (options: IrExpr): IrStmt => ({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "console.new",
+        args: [
+          { kind: "numLit", value: 1, type: F64, loc },
+          { kind: "numLit", value: 2, type: F64, loc },
+          { kind: "boolLit", value: true, type: BOOL, loc },
+          dynUndefinedExpr(loc),
+          options,
+          dynUndefinedExpr(loc),
+        ],
+        type: DYN,
+        loc,
+      },
+    });
+    const options: IrExpr = { kind: "varRef", localId: "%options", type: DYN, loc };
+    const withOptions = module();
+    withOptions.functions[0]!.body.push(build(options));
+    expect(moduleRuntimeFeatures(withOptions)).toMatchObject({ inspectRuntimeOptions: true });
+
+    const plain = module();
+    plain.functions[0]!.body.push(build(dynUndefinedExpr(loc)));
+    expect(moduleRuntimeFeatures(plain)).toMatchObject({ inspectRuntimeOptions: false });
   });
 
   test("gates the BigIntStats unit on its member reads, not on bigint", () => {

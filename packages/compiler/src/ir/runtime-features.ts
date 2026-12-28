@@ -2405,6 +2405,47 @@ const RUNTIME_FEATURE_RULES = {
    * Symbol.for('nodejs.util.inspect.custom') as `custom`, so the program
    * installs the symbol unit's Symbol.for for it. */
   inspectFunctionValue: rule({ fns: ["insp.inspectFunction"] }),
+  /** Inspection over an options value the program passes at run time: every
+   * entry that reads an options object (util.inspect's own arguments,
+   * console.dir, util.formatWithOptions). The reader takes the options'
+   * members from the checked-dynamic value, so the callbacks they can carry
+   * (a stylize callback, a sorted comparator) are the SCR_INSPECT_CALLBACKS
+   * build of scr_inspect.c, the only build whose option calls reach the
+   * dynamic tier. Literal options lower to the typed inspect primitives, so
+   * a program with those keeps the default inspect object. */
+  inspectRuntimeOptions: rule({
+    // A call through the function value (`const f = inspect; f(value, opts)`)
+    // is a dynamic invocation of the function object `insp.inspectFunction`
+    // builds, so the options reach the reader without a call site to name:
+    // a program that reads inspect as a value keeps the callbacks build, or
+    // its run-time options would fence where the direct call does not.
+    fns: [
+      "insp.inspect",
+      "insp.inspectDir",
+      "insp.inspectValue",
+      "insp.formatWithOptions",
+      "insp.inspectFunction",
+      // A Console built with `inspectOptions` renders through the same
+      // options reader, so the callbacks those options carry at run time
+      // belong to the callbacks build too.
+      "console.instWriteArgs",
+      "console.instDirArgs",
+      "console.instDirxmlArgs",
+      "console.instTraceArgs",
+      "console.instAssertArgs",
+      "console.instGroupArgs",
+      "console.instTable",
+      "console.table",
+    ],
+    // A Console built with run-time inspectOptions formats through that
+    // options reader whether its methods are called directly or read as
+    // values first (`const log = styled.log; log(value)`). A member read is a
+    // dynamic key of the instance, so no call site names the reader, and only
+    // the callbacks build answers a stylize callback or a sorted comparator
+    // the options carry.
+    libCall: (node) =>
+      node.fn === "console.new" && node.args.length > 4 && !isDynUndefined(node.args[4]!),
+  }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */
   computedRequire: rule({
@@ -3458,6 +3499,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
+    inspectRuntimeOptions: false,
     fsPathValue: false,
     builtinValues: false,
     computedRequire: false,

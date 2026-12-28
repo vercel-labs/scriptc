@@ -1147,42 +1147,48 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
   if (recv.type.kind !== "dyn") return null;
   const loc = locOf(call);
   if (member === "get") {
+    const name = headersStringArg(lowerer, args[0]!);
+    if (name === null) return null;
     const raw: IrExpr = {
       kind: "libCall",
       fn: "fetch.headersGetStr",
-      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
+      args: [recv, name],
       type: DYN,
       loc,
     };
     return lowerer.coerceInto(call, raw, lowerer.irTypeOf(call));
   }
   if (member === "has") {
+    const name = headersStringArg(lowerer, args[0]!);
+    if (name === null) return null;
     return {
       kind: "libCall",
       fn: "fetch.headersHasStr",
-      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
+      args: [recv, name],
       type: BOOL,
       loc,
     };
   }
   if (member === "delete") {
+    const name = headersStringArg(lowerer, args[0]!);
+    if (name === null) return null;
     return {
       kind: "libCall",
       fn: "fetch.headersDeleteStr",
-      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
+      args: [recv, name],
       type: VOID,
       loc,
     };
   }
   if (member === "set" || member === "append") {
+    const name = headersStringArg(lowerer, args[0]!);
+    if (name === null) return null;
+    const value = headersStringArg(lowerer, args[1]!);
+    if (value === null) return null;
     return {
       kind: "libCall",
       fn: member === "set" ? "fetch.headersSetStr" : "fetch.headersAppendStr",
-      args: [
-        recv,
-        lowerer.lowerExprExpecting(args[0]!, STRING),
-        lowerer.lowerExprExpecting(args[1]!, STRING),
-      ],
+      args: [recv, name, value],
       type: VOID,
       loc,
     };
@@ -1209,6 +1215,16 @@ function headersStringArgs(
 ): boolean {
   const values = member === "set" || member === "append" ? args.slice(0, 2) : args.slice(0, 1);
   return values.every((argument) => lowerer.irTypeOf(argument).kind === "string");
+}
+
+/** One argument of a `Headers` call as the string the static entry takes, or
+ * null when the value that reaches the slot is not a string. A cast can name
+ * a type the value does not have (`42 as unknown as string`), and the typed
+ * entry would then hand the runtime a slot it cannot read: the call keeps the
+ * checked-dynamic path, whose WebIDL conversion is Node's. */
+function headersStringArg(lowerer: Lowerer, argument: ts.Expression): IrExpr | null {
+  const value = lowerer.lowerExpr(argument);
+  return value.type.kind === "string" ? value : null;
 }
 
 function staticResponseMemberName(lowerer: Lowerer, access: StaticResponseAccess): string | null {

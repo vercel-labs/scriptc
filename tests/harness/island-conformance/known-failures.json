@@ -129,12 +129,6 @@
       "signature": "SC8006"
     }
   },
-  "corpus/fs-extra-package": {
-    "island:fs-extra": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "corpus/graceful-fs-alias": {
     "island:graceful-fs": {
       "category": "build",
@@ -195,18 +189,6 @@
       "signature": "L0 template \"plain {bold bold} {red.underline both} , 0\""
     }
   },
-  "npm/chalk5": {
-    "island:chalk": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/chalk5-builder": {
-    "island:chalk": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/cjs-exports-accessor-twice": {
     "island:marker": {
       "category": "stdout",
@@ -239,12 +221,6 @@
       "signature": "exit 1, Node 0: Uncaught Error: for-in over this checked-dynamic kind is not supported yet [SC1090]"
     }
   },
-  "npm/hono-node-server": {
-    "island:@hono/node-server": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/hono-zod-default-hook": {
     "island:@hono/zod-validator": {
       "category": "stdout",
@@ -263,30 +239,6 @@
     "island:hono": {
       "category": "exit",
       "signature": "exit 1, Node 0: Error: for-in over this checked-dynamic kind is not supported yet"
-    }
-  },
-  "npm/hot-shots-buffered": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-send-error": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-tcp": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-udp": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
     }
   },
   "npm/import-refusal": {
@@ -336,24 +288,6 @@
     "island:tscenumreverse": {
       "category": "exit",
       "signature": "exit 1, Node 0: Uncaught TypeError: expected string at $, got undefined"
-    }
-  },
-  "npm/undici5": {
-    "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/undici7": {
-    "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/undici8": {
-    "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
     }
   },
   "npm/workspace-dynamic-import-deps": {

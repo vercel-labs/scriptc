@@ -961,11 +961,90 @@ static void stream_case(const char *path) {
   check("WriteStream guard", 1, "threw", 0, "option getter threw", "kept", path, got);
 }
 
+
+#ifdef SCR_ASAN_CASES
+/* The four ownership cases the sanitizer build proves: the cached flag value
+ * must have one owner, and every early return between caching it and the
+ * release point must give it back. Each drives the sync write entry the way a
+ * program does — scr_fs_cb_invoke dispatches the sync members first — and the
+ * options object outlives the call, so a shared owner is a use-after-free and
+ * a skipped release is a leak. */
+
+static void asan_sync_call(const char *path, const char *data, ScrDyn *options, const char *member) {
+  /* The items own their references, so the caller's options object stays
+   * alive for the check after the call. */
+  ScrDyn *items[3] = { path_value(path), text_value(data), scr_dyn_retain(options) };
+  (void)call(member, items, 3);
+  for (size_t i = 0; i < 3; i++) scr_dyn_release(items[i]);
+}
+
+/* A heap flag string, the options object alive after the call: two owners
+ * free the same value and ASan aborts. */
+static void asan_flag_owner_case(const char *path) {
+  write_text(path, "original");
+  reset();
+  static const ScriptStep steps[] = { { SCRIPT_STR, "a", 0 }, { SCRIPT_STR, "w", 0 } };
+  ScrDyn *options = object_with_script_getter("flag", steps, 2);
+  asan_sync_call(path, "+more", options, "writeFileSync");
+  ScrDyn *again = scr_fs_option_get(options, "flag"); /* the object still owns it */
+  scr_dyn_release(again);
+  scr_dyn_release(options);
+}
+
+/* The flush read throws: the call returns before the open, and the cached
+ * flag value must already be back. */
+static void asan_flush_bail_case(const char *path) {
+  write_text(path, "original");
+  reset();
+  static const ScriptStep steps[] = { { SCRIPT_THROW, "", 0 } };
+  ScrDyn *options = object_with_script_getter("flush", steps, 1);
+  asan_sync_call(path, "+more", options, "writeFileSync");
+  scr_dyn_release(options);
+}
+
+/* An int32 path is a descriptor: the call never enters the open branch, so
+ * the cached value has to be released on that path too. */
+static void asan_descriptor_case(const char *path) {
+  write_text(path, "original");
+  reset();
+  static const ScriptStep steps[] = { { SCRIPT_STR, "w", 0 } };
+  ScrDyn *options = object_with_script_getter("flag", steps, 1);
+  ScrDyn *fd = scr_dyn_new_num(1); /* stdout: the write is harmless */
+  ScrDyn *items[3] = { fd, text_value(""), scr_dyn_retain(options) };
+  (void)call("writeFileSync", items, 3);
+  for (size_t i = 0; i < 3; i++) scr_dyn_release(items[i]);
+  scr_dyn_release(options);
+}
+
+/* An invalid flag fails the open validation: the return the reviewer named
+ * must release the cached value before it leaves. */
+static void asan_invalid_flag_case(const char *path) {
+  write_text(path, "original");
+  reset();
+  static const ScriptStep steps[] = { { SCRIPT_STR, "nope", 0 } };
+  ScrDyn *options = object_with_script_getter("flag", steps, 1);
+  asan_sync_call(path, "+more", options, "writeFileSync");
+  scr_dyn_release(options);
+}
+#endif
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s <dir>\n", argv[0]);
     return 2;
   }
+#ifdef SCR_ASAN_CASES
+  {
+    char asan_dir[4096];
+    snprintf(asan_dir, sizeof asan_dir, "%s", argv[1]);
+    char asan_path[4096];
+    snprintf(asan_path, sizeof asan_path, "%s/asan-write.txt", asan_dir);
+    asan_flag_owner_case(asan_path);
+    asan_flush_bail_case(asan_path);
+    asan_descriptor_case(asan_path);
+    asan_invalid_flag_case(asan_path);
+  }
+#endif
   char file[4096];
   char flag_file[4096];
   char stream_file[4096];

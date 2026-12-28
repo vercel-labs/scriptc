@@ -4383,7 +4383,19 @@ static void scr_await_park(ScrPromise *p) {
   /* Resumed by the loop: return_to must now point at the loop's context. */
 }
 
-static void scr_coro_hop_push(ScrFiber *self);
+/* A stackless body's continuation hand-off, shared by the native and the
+ * WASI builds: a settled operand's await queues one ready turn here (the
+ * WASI coroutine suspends right after its preparation call, so a settled
+ * promise still needs the turn). */
+static void scr_coro_hop_push(ScrFiber *self) {
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    ScrPromise *hop = scr_promise_new();
+    scr_promise_fulfill_void(hop);
+    scr_promise_release(self->wake_promise);
+    self->wake_promise = hop;
+  }
+  scr_ready_push(self);
+}
 
 #ifdef __wasi__
 /* The emitted coroutine suspends immediately after these preparation
@@ -4425,21 +4437,6 @@ void scr_gen_coro_finish(ScrFiber *self) {
     scr_gen_ret_to_out(self->gen);
   }
   scr_fiber_finish(self);
-}
-
-/* A stackless async body's await. A pending promise owns the continuation
- * through its waiter list. A settled one (or a non-promise operand) takes
- * one microtask turn on the READY queue, except where scr_await_yield
- * continues a fiber in place: resumed by the loop's drain with nothing
- * else queued, this body is the very next job either way. */
-static void scr_coro_hop_push(ScrFiber *self) {
-  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-    ScrPromise *hop = scr_promise_new();
-    scr_promise_fulfill_void(hop);
-    scr_promise_release(self->wake_promise);
-    self->wake_promise = hop;
-  }
-  scr_ready_push(self);
 }
 
 static bool scr_coro_hop_needed(ScrFiber *self) {

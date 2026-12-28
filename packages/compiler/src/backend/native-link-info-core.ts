@@ -137,6 +137,14 @@ export interface NativeLinkFeatures {
    * build without the table drops the dyn renderer and the dyn tier with
    * it. */
   assertIfErrorDyn?: boolean;
+  /** util.inspect over options the program gives at run time
+   * (insp.inspectValue): the reader takes the options' members from the
+   * checked-dynamic value, so the callbacks they can carry (a stylize
+   * callback, a sorted comparator) belong to the SCR_INSPECT_CALLBACKS build
+   * of scr_inspect.c, the one build whose option calls reach the dynamic
+   * tier. Absent for every other program, so a program with literal options
+   * keeps the default inspect object and links no callback. */
+  inspectRuntimeOptions?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
    * event-target unit its abort listener comes from. */
@@ -550,7 +558,7 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // scr_dns_resolve.c encodes query names with scr_idna.c's ToASCII (the
   // unit that rides the regex engine), and its queries ride the dgram
   // unit's poller.
-  { feature: "dnsResolve", requires: ["dgram", "regex"] },
+  { feature: "dnsResolve", requires: ["dgram", "regex", "assert"] },
   // scr_event_target.c holds the events-module helpers over an EventTarget
   // or a NodeEventTarget and the `events.on`/`events.once` target paths;
   // they answer NodeEventTarget receivers through the emitter unit's
@@ -558,12 +566,15 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // unit is selected by eventTarget (a compiled EventTarget subclass,
   // util.debounce/throttle, an abort.* call), by abortSignal and by
   // nativeFetch, so each of those requires the emitter and the symbol with
-  // it.
-  { feature: "eventTarget", requires: ["emitter", "symbol"] },
-  { feature: "abortSignal", requires: ["emitter", "symbol"] },
+  // it. The unit also calls scr_dyn_call for then/handleEvent callbacks, so
+  // each of them requires the invoke unit too (a Windows link of a program
+  // that selects this unit without dynInvoke reports undefined symbol
+  // scr_dyn_invoke referenced by scr_event_target.o).
+  { feature: "eventTarget", requires: ["emitter", "symbol", "dynInvoke"] },
+  { feature: "abortSignal", requires: ["emitter", "symbol", "dynInvoke"] },
   // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
   // bridge as http's, so fetch links http (and, through it, stream).
-  { feature: "fetch", requires: ["emitter", "symbol", "http"] },
+  { feature: "fetch", requires: ["emitter", "symbol", "http", "assert", "dynInvoke"] },
   // scr_urlpattern.c compiles each component pattern through the regex
   // engine (scr_regex.c) at construction, as the standard requires.
   //
@@ -576,7 +587,10 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
   // wss connections with scr_tls.c, and dispatches its events through
   // scr_event_target.c (with the emitter and symbol units that unit needs).
-  { feature: "webSocket", requires: ["net", "http", "tls", "emitter", "symbol", "dynAsync"] },
+  {
+    feature: "webSocket",
+    requires: ["net", "http", "tls", "emitter", "symbol", "dynAsync", "dynInvoke"],
+  },
   // A Blob (built, or produced by a body read) is a native handle of the
   // blob unit, which the checked-dynamic tier links; the fetch unit's
   // SCR_WEB_BODIES build reads its bytes through that unit.
@@ -589,7 +603,27 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   { feature: "eventsOnceSignal", requires: ["emitter"] },
   // scr_perf.c resolves performance.measure's Node timing milestone names
   // ("loopStart", "loopExit") through scr_perf_loop.c's getters.
-  { feature: "dynAsync", requires: ["perfLoop"] },
+  { feature: "dynAsync", requires: ["perfLoop", "assert"] },
+  // scr_async_dyn.c's assert.rejects judge calls scr_assert.c's expectsError
+  // and message-clear helpers, so every feature that links the
+  // checked-dynamic promise unit brings the assert unit with it. dynAsync,
+  // fetch and dnsResolve already have an entry above, so their requirement
+  // joins it there rather than in a second line here: the registry holds one
+  // entry per feature. The workers unit already links assert for its symbol
+  // reasons (the scr_assert.c gate and the pack matrix both name it), so it
+  // needs no line here.
+  { feature: "dynInvoke", requires: ["assert"] },
+  // scr_inspect.c calls scr_dyn_call for a [nodejs.util.inspect.custom] hook in
+  // the build every inspect program links, and its SCR_INSPECT_CALLBACKS build
+  // calls it for a stylize or sorted callback too. The invoke unit therefore
+  // comes with the inspect unit: a program that links the util runtime alone
+  // for styleText selects no other invoke feature, and the absence showed up as
+  // an undefined symbol at the link.
+  { feature: "inspect", requires: ["dynInvoke"] },
+  { feature: "dc", requires: ["assert"] },
+  { feature: "fileHandle", requires: ["assert"] },
+  { feature: "nodeIsland", requires: ["assert"] },
+  { feature: "nodeTest", requires: ["assert"] },
   // scr_watch_async.c reports its bounded queue's dropped events through
   // scr_emit_warning (scr_async_dyn.c, Node's process warning report and
   // listeners), so the iterator unit brings the checked-dynamic async unit

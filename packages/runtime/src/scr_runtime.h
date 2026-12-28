@@ -57,6 +57,10 @@
 #include "scr_bigint.h"
 #include "scr_os.h"
 #include "scr_dyn.h"
+/* Proxy trap installation for the emitted Proxy path (scr_dyn_proxy_ops.c). */
+#include "scr_dyn_proxy_ops.h"
+/* process.dlopen and the Node-API addon host it compiles in (scr_napi.c). */
+#include "scr_napi.h"
 #include "scr_cluster.h"
 #include "scr_fs_exists_dyn.h"
 #include "scr_module_cache.h"

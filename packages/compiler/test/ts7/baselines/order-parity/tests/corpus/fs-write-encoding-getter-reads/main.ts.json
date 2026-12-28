@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fs-write-encoding-getter-reads/main.ts"
+ ],
+ "diags": []
+}

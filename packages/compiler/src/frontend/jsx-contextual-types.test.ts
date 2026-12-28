@@ -657,3 +657,43 @@ test("several children are each typed by their own member", () => {
     load.dispose();
   }
 });
+
+test("a union props type builds the element's props object at the selected arm", () => {
+  const entry = project(
+    "app.tsx",
+    [
+      "type ToggleProps =",
+      "  | { active: true; label: (value: number) => string }",
+      "  | { active?: false; label: (value: string) => string };",
+      "export function Toggle(props: ToggleProps): import('#jsx/jsx-runtime').Element {",
+      "  return props.active ? <div /> : <div />;",
+      "}",
+      "export const on = <Toggle active={true} label={(value) => `on:${value + 1}`} />;",
+      "export const off = <Toggle active={false} label={(value) => `off:${value.length}`} />;",
+      "export const omitted = <Toggle label={(value) => `omit:${value.length}`} />;",
+      "",
+    ].join("\n"),
+  );
+  const load = loadProgram(entry);
+  try {
+    // `{ active: false }` fits the `{ active: true }` arm's storage too, so a
+    // props object built at the runtime call's wide parameter type loses the
+    // arm the checker proved. Each element's object names its own arm.
+    const lowered = load.jsxSources?.get(entry);
+    expect(lowered!.text).toContain("type __jsx_discriminants = { active: true };");
+    expect(lowered!.text).toContain("type __jsx_discriminants_1 = { active: false };");
+    expect(lowered!.text).toContain("type __jsx_discriminants_2 = { active: undefined };");
+    expect(lowered!.text).toMatch(
+      /\}\) as __jsx_arm<__jsx_known<__jsx_props<typeof Toggle>>, __jsx_discriminants>/,
+    );
+    expect(lowered!.text).toMatch(
+      /\}\) as __jsx_arm<__jsx_known<__jsx_props<typeof Toggle>>, __jsx_discriminants_1>/,
+    );
+    expect(lowered!.text).toMatch(
+      /\}\) as __jsx_arm<__jsx_known<__jsx_props<typeof Toggle>>, __jsx_discriminants_2>/,
+    );
+    expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+  }
+});

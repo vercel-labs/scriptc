@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-accessor-own-read-viewless-field.ts"
+ ],
+ "diags": []
+}

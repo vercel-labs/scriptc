@@ -130,6 +130,26 @@ export function methodsUnreplaced(
   };
 }
 
+/** The property table of `receiver`, an instance of `info`, for a read that
+ * asks only what the instance itself owns; undefined while it owns nothing
+ * beyond its fields. Reading the hidden field builds neither a view of the
+ * instance nor its class's prototype object. Null for a class whose layout
+ * the runtime or an evaluation of a local class decides. */
+export function ownPropertyTable(
+  lowerer: Lowerer,
+  receiver: IrExpr,
+  info: ClassInfo,
+  loc: SrcLoc,
+): IrExpr | null {
+  let root = info;
+  for (let current: ClassInfo | null = info; current; current = current.base) {
+    if (current.def.runtime || current.localClass || current.callableBase) return null;
+    root = current;
+  }
+  lowerer.ensureOwnFieldBag(root);
+  return propertyTable(receiver, info, loc);
+}
+
 /** The hidden property table of `receiver`, an instance of `info`. */
 function propertyTable(receiver: IrExpr, info: ClassInfo, loc: SrcLoc): IrExpr {
   return {

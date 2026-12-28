@@ -290,12 +290,6 @@
       "signature": "exit 1, Node 0: Uncaught TypeError: expected string at $, got undefined"
     }
   },
-  "npm/undici5": {
-    "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/workspace-dynamic-import-deps": {
     "island:wsdynamicdeps": {
       "category": "build",

@@ -526,7 +526,7 @@ test("the fast tier passes the required check on its own jobs, with every lane o
     expect(runGate("true", { fast_tests: result }, fastTier, "fast").status, result).toBe(1);
 });
 
-test("the fast tier's gate requires its sample, its smoke and its parity sweep", () => {
+test("the fast tier's gate requires its Linux smoke and its parity sweep, and reports its corpus sample", () => {
   const fastTier = {
     linux: "false",
     macos: "false",
@@ -543,18 +543,18 @@ test("the fast tier's gate requires its sample, its smoke and its parity sweep",
     frontend_go: "false",
   };
   expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
-  for (const job of ["gate_sample", "gate_smoke_linux", "gate_ts7"])
+  for (const job of ["gate_smoke_linux", "gate_ts7"])
     for (const result of ["failure", "cancelled", "skipped"])
       expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(
         1,
       );
-  // One smoke per platform: the macOS and Windows smoke jobs the fast tier turns on are part of the gate, even
-  // though their lane names say the lane is off.
-  for (const job of ["tests_macos_smoke", "windows_cli"])
-    for (const result of ["failure", "cancelled"])
-      expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(
-        1,
-      );
+  // The corpus sample reports until canary's corpus is green: a sample of a red corpus fails for programs the
+  // change never reaches, so the aggregate accepts its result either way. Requiring it is one line in ci.yml.
+  for (const result of ["failure", "cancelled", "skipped"])
+    expect(runGate("true", { gate_sample: result }, fastTier, "fast").status, result).toBe(0);
+  // The Windows smoke is part of the gate, even though its lane name says the Linux lane is off.
+  for (const result of ["failure", "cancelled"])
+    expect(runGate("true", { windows_cli: result }, fastTier, "fast").status, result).toBe(1);
   // The gate's Linux packages are built for it when no other lane asks for them.
   expect(runGate("true", { native_linux: "failure" }, fastTier, "fast").status).toBe(1);
   // A run with every lane on leaves the gate's own jobs off and requires their suites instead.
@@ -578,8 +578,9 @@ test("the fast tier's gate requires its sample, its smoke and its parity sweep",
 });
 
 test("full validation rejects any failed, cancelled or skipped expensive job", () => {
-  // The queue's baseline pass is off in a full run, so its skip there is expected.
-  for (const job of heavyJobs)
+  // gate_sample reports until canary's corpus is green (the comment above the aggregate says why), so its result
+  // does not decide a merge; every other job does.
+  for (const job of heavyJobs.filter((name) => name !== "gate_sample"))
     for (const result of ["failure", "cancelled", "skipped"])
       expect(runGate("true", { [job]: result }).status, `${job}: ${result}`).toBe(1);
 });

@@ -27,6 +27,16 @@
 #include "scr_dyn_ops.h"
 
 #include <stddef.h>
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#include <cpuid.h>
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 /* The consumer entry points, for units that hold a checked-dynamic value in
  * a typed container. This unit's constructor publishes the table before
@@ -689,13 +699,266 @@ void scr_jb_put_f64(ScrJsonBuf *b, double v) {
   scr_jb_put_number(b, v);
 }
 
-/* Find the next quote, backslash or control byte. memcpy keeps the word
- * loads unaligned-safe, and the length guard never reads past the input.
- * Borrow propagation can mark extra lanes, but only above a lane that
- * holds a special byte, so on little-endian hosts the lowest marked lane
- * is the answer; other hosts inspect the marked word byte by byte. High
- * UTF-8 bytes are ordinary data. */
+/* Find the next quote, backslash or control byte (< 0x20). High UTF-8 bytes
+ * are ordinary data. Short spans (< 16 B) use word loads; spans >= 16 B test
+ * the first 16 bytes inline so short JSON keys return immediately without
+ * entering an out-of-line vector loop, and longer spans (> 32 B) dispatch to
+ * pointer-based SIMD with an overlapping final vector load (lazy runtime AVX2
+ * detection on x86-64, zero startup cost). */
+#if defined(__SSE2__)
+static inline uint32_t scr_json_sse2_mask(__m128i v) {
+  const __m128i vq = _mm_set1_epi8('"');
+  const __m128i vs = _mm_set1_epi8('\\');
+  const __m128i vc = _mm_set1_epi8(0x1f);
+  __m128i hit = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vs)),
+                             _mm_cmpeq_epi8(_mm_max_epu8(v, vc), vc));
+  return (uint32_t)_mm_movemask_epi8(hit);
+}
+
+static size_t scr_json_plain_bytes_sse2(const char *data, size_t len) {
+  const __m128i vq = _mm_set1_epi8('"');
+  const __m128i vs = _mm_set1_epi8('\\');
+  const __m128i vc = _mm_set1_epi8(0x1f);
+  const char *cur = data + 16;
+  const char *end = data + len;
+  if (len >= 48) {
+    const char *end32 = end - 32;
+    do {
+      __m128i v0 = _mm_loadu_si128((const __m128i *)cur);
+      __m128i h0 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v0, vq), _mm_cmpeq_epi8(v0, vs)),
+                                _mm_cmpeq_epi8(_mm_max_epu8(v0, vc), vc));
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(cur + 16));
+      __m128i h1 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v1, vq), _mm_cmpeq_epi8(v1, vs)),
+                                _mm_cmpeq_epi8(_mm_max_epu8(v1, vc), vc));
+      if (__builtin_expect(_mm_movemask_epi8(_mm_or_si128(h0, h1)) != 0, 0)) {
+        size_t base = (size_t)(cur - data);
+        uint32_t m0 = (uint32_t)_mm_movemask_epi8(h0);
+        if (m0) return base + (size_t)__builtin_ctz(m0);
+        return base + 16 + (size_t)__builtin_ctz((uint32_t)_mm_movemask_epi8(h1));
+      }
+      cur += 32;
+    } while (cur <= end32);
+  }
+  const char *end16 = end - 16;
+  while (cur < end16) {
+    __m128i v = _mm_loadu_si128((const __m128i *)cur);
+    __m128i h = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vs)),
+                             _mm_cmpeq_epi8(_mm_max_epu8(v, vc), vc));
+    uint32_t m = (uint32_t)_mm_movemask_epi8(h);
+    if (__builtin_expect(m != 0, 0)) return (size_t)(cur - data) + (size_t)__builtin_ctz(m);
+    cur += 16;
+  }
+  __m128i vt = _mm_loadu_si128((const __m128i *)end16);
+  __m128i ht = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(vt, vq), _mm_cmpeq_epi8(vt, vs)),
+                            _mm_cmpeq_epi8(_mm_max_epu8(vt, vc), vc));
+  uint32_t mt = (uint32_t)_mm_movemask_epi8(ht);
+  return mt ? (len - 16) + (size_t)__builtin_ctz(mt) : len;
+}
+#endif
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+static int scr_json_avx2_state = -1; /* -1 unknown, 0 SSE2, 1 AVX2 */
+
+__attribute__((target("avx2")))
+static size_t scr_json_plain_bytes_avx2(const char *data, size_t len) {
+  const __m256i vq = _mm256_set1_epi8('"');
+  const __m256i vs = _mm256_set1_epi8('\\');
+  const __m256i vc = _mm256_set1_epi8(0x1f);
+  if (len <= 48) {
+    __m256i vt = _mm256_loadu_si256((const __m256i *)(data + len - 32));
+    __m256i ht = _mm256_or_si256(
+        _mm256_or_si256(_mm256_cmpeq_epi8(vt, vq), _mm256_cmpeq_epi8(vt, vs)),
+        _mm256_cmpeq_epi8(_mm256_max_epu8(vt, vc), vc));
+    uint32_t mt = (uint32_t)_mm256_movemask_epi8(ht);
+    return mt ? (len - 32) + (size_t)__builtin_ctz(mt) : len;
+  }
+  const char *cur = data + 16;
+  const char *end = data + len;
+  if (len >= 80) {
+    const char *end64 = end - 64;
+    do {
+      __m256i v0 = _mm256_loadu_si256((const __m256i *)cur);
+      __m256i h0 = _mm256_or_si256(
+          _mm256_or_si256(_mm256_cmpeq_epi8(v0, vq), _mm256_cmpeq_epi8(v0, vs)),
+          _mm256_cmpeq_epi8(_mm256_max_epu8(v0, vc), vc));
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(cur + 32));
+      __m256i h1 = _mm256_or_si256(
+          _mm256_or_si256(_mm256_cmpeq_epi8(v1, vq), _mm256_cmpeq_epi8(v1, vs)),
+          _mm256_cmpeq_epi8(_mm256_max_epu8(v1, vc), vc));
+      if (__builtin_expect(_mm256_movemask_epi8(_mm256_or_si256(h0, h1)) != 0, 0)) {
+        size_t base = (size_t)(cur - data);
+        uint32_t m0 = (uint32_t)_mm256_movemask_epi8(h0);
+        if (m0) return base + (size_t)__builtin_ctz(m0);
+        return base + 32 + (size_t)__builtin_ctz((uint32_t)_mm256_movemask_epi8(h1));
+      }
+      cur += 64;
+    } while (cur <= end64);
+  }
+  const char *end32 = end - 32;
+  while (cur < end32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)cur);
+    __m256i h = _mm256_or_si256(
+        _mm256_or_si256(_mm256_cmpeq_epi8(v, vq), _mm256_cmpeq_epi8(v, vs)),
+        _mm256_cmpeq_epi8(_mm256_max_epu8(v, vc), vc));
+    uint32_t m = (uint32_t)_mm256_movemask_epi8(h);
+    if (__builtin_expect(m != 0, 0)) return (size_t)(cur - data) + (size_t)__builtin_ctz(m);
+    cur += 32;
+  }
+  __m256i vt = _mm256_loadu_si256((const __m256i *)end32);
+  __m256i ht = _mm256_or_si256(
+      _mm256_or_si256(_mm256_cmpeq_epi8(vt, vq), _mm256_cmpeq_epi8(vt, vs)),
+      _mm256_cmpeq_epi8(_mm256_max_epu8(vt, vc), vc));
+  uint32_t mt = (uint32_t)_mm256_movemask_epi8(ht);
+  return mt ? (len - 32) + (size_t)__builtin_ctz(mt) : len;
+}
+
+SCR_COLD __attribute__((noinline))
+static size_t scr_json_plain_bytes_detect(const char *data, size_t len) {
+  int ok = 0;
+  if (__get_cpuid_max(0, NULL) >= 7) {
+    unsigned a, b, c, d;
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c & bit_OSXSAVE) && (c & bit_AVX)) {
+      unsigned lo, hi;
+      __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+      (void)hi;
+      if ((lo & 6) == 6 && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2)) ok = 1;
+    }
+  }
+  __atomic_store_n(&scr_json_avx2_state, ok, __ATOMIC_RELAXED);
+  return ok ? scr_json_plain_bytes_avx2(data, len) : scr_json_plain_bytes_sse2(data, len);
+}
+
+static size_t scr_json_plain_bytes_long(const char *data, size_t len) {
+  int state = __atomic_load_n(&scr_json_avx2_state, __ATOMIC_RELAXED);
+  if (__builtin_expect(state > 0, 1)) return scr_json_plain_bytes_avx2(data, len);
+  if (state == 0) return scr_json_plain_bytes_sse2(data, len);
+  return scr_json_plain_bytes_detect(data, len);
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+static inline uint64_t scr_json_neon_nibble_mask(uint8x16_t v) {
+  const uint8x16_t vq = vdupq_n_u8('"');
+  const uint8x16_t vs = vdupq_n_u8('\\');
+  const uint8x16_t vc = vdupq_n_u8(0x20);
+  uint8x16_t hit = vorrq_u8(vorrq_u8(vceqq_u8(v, vq), vceqq_u8(v, vs)), vcltq_u8(v, vc));
+  return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+}
+
+static size_t scr_json_plain_bytes_long(const char *data, size_t len) {
+  const uint8x16_t vq = vdupq_n_u8('"');
+  const uint8x16_t vs = vdupq_n_u8('\\');
+  const uint8x16_t vc = vdupq_n_u8(0x20);
+  const uint8_t *base = (const uint8_t *)data;
+  const uint8_t *cur = base + 16;
+  const uint8_t *end = base + len;
+  if (len >= 48) {
+    const uint8_t *end32 = end - 32;
+    do {
+      uint8x16_t v0 = vld1q_u8(cur);
+      uint8x16_t h0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, vq), vceqq_u8(v0, vs)), vcltq_u8(v0, vc));
+      uint8x16_t v1 = vld1q_u8(cur + 16);
+      uint8x16_t h1 = vorrq_u8(vorrq_u8(vceqq_u8(v1, vq), vceqq_u8(v1, vs)), vcltq_u8(v1, vc));
+      if (__builtin_expect(vmaxvq_u8(vorrq_u8(h0, h1)) != 0, 0)) {
+        size_t off = (size_t)(cur - base);
+        uint64_t m0 =
+            vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h0), 4)), 0);
+        if (m0) return off + ((size_t)__builtin_ctzll(m0) >> 2);
+        uint64_t m1 =
+            vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h1), 4)), 0);
+        return off + 16 + ((size_t)__builtin_ctzll(m1) >> 2);
+      }
+      cur += 32;
+    } while (cur <= end32);
+  }
+  const uint8_t *end16 = end - 16;
+  while (cur < end16) {
+    uint64_t m = scr_json_neon_nibble_mask(vld1q_u8(cur));
+    if (__builtin_expect(m != 0, 0)) return (size_t)(cur - base) + ((size_t)__builtin_ctzll(m) >> 2);
+    cur += 16;
+  }
+  uint64_t mt = scr_json_neon_nibble_mask(vld1q_u8(end16));
+  return mt ? (len - 16) + ((size_t)__builtin_ctzll(mt) >> 2) : len;
+}
+#elif defined(__wasm_simd128__)
+static inline uint32_t scr_json_wasm_mask(v128_t v) {
+  const v128_t vq = wasm_i8x16_splat('"');
+  const v128_t vs = wasm_i8x16_splat('\\');
+  const v128_t vc = wasm_i8x16_splat(0x20);
+  v128_t hit = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(v, vq), wasm_i8x16_eq(v, vs)),
+                            wasm_u8x16_lt(v, vc));
+  return (uint32_t)wasm_i8x16_bitmask(hit);
+}
+
+static size_t scr_json_plain_bytes_long(const char *data, size_t len) {
+  const v128_t vq = wasm_i8x16_splat('"');
+  const v128_t vs = wasm_i8x16_splat('\\');
+  const v128_t vc = wasm_i8x16_splat(0x20);
+  const char *cur = data + 16;
+  const char *end = data + len;
+  if (len >= 48) {
+    const char *end32 = end - 32;
+    do {
+      v128_t v0 = wasm_v128_load(cur);
+      v128_t h0 = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(v0, vq), wasm_i8x16_eq(v0, vs)),
+                               wasm_u8x16_lt(v0, vc));
+      v128_t v1 = wasm_v128_load(cur + 16);
+      v128_t h1 = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(v1, vq), wasm_i8x16_eq(v1, vs)),
+                               wasm_u8x16_lt(v1, vc));
+      if (__builtin_expect(wasm_i8x16_bitmask(wasm_v128_or(h0, h1)) != 0, 0)) {
+        size_t base = (size_t)(cur - data);
+        uint32_t m0 = (uint32_t)wasm_i8x16_bitmask(h0);
+        if (m0) return base + (size_t)__builtin_ctz(m0);
+        return base + 16 + (size_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(h1));
+      }
+      cur += 32;
+    } while (cur <= end32);
+  }
+  const char *end16 = end - 16;
+  while (cur < end16) {
+    uint32_t m = scr_json_wasm_mask(wasm_v128_load(cur));
+    if (__builtin_expect(m != 0, 0)) return (size_t)(cur - data) + (size_t)__builtin_ctz(m);
+    cur += 16;
+  }
+  uint32_t mt = scr_json_wasm_mask(wasm_v128_load(end16));
+  return mt ? (len - 16) + (size_t)__builtin_ctz(mt) : len;
+}
+#endif
+
 static size_t scr_json_plain_bytes(const char *data, size_t len) {
+#if defined(__SSE2__)
+  if (len >= 16) {
+    uint32_t m0 = scr_json_sse2_mask(_mm_loadu_si128((const __m128i *)data));
+    if (m0) return (size_t)__builtin_ctz(m0);
+    if (len <= 32) {
+      uint32_t m1 = scr_json_sse2_mask(_mm_loadu_si128((const __m128i *)(data + len - 16)));
+      return m1 ? (len - 16) + (size_t)__builtin_ctz(m1) : len;
+    }
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    return scr_json_plain_bytes_long(data, len);
+#else
+    return scr_json_plain_bytes_sse2(data, len);
+#endif
+  }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  if (len >= 16) {
+    uint64_t m0 = scr_json_neon_nibble_mask(vld1q_u8((const uint8_t *)data));
+    if (m0) return (size_t)__builtin_ctzll(m0) >> 2;
+    if (len <= 32) {
+      uint64_t m1 = scr_json_neon_nibble_mask(vld1q_u8((const uint8_t *)(data + len - 16)));
+      return m1 ? (len - 16) + ((size_t)__builtin_ctzll(m1) >> 2) : len;
+    }
+    return scr_json_plain_bytes_long(data, len);
+  }
+#elif defined(__wasm_simd128__)
+  if (len >= 16) {
+    uint32_t m0 = scr_json_wasm_mask(wasm_v128_load(data));
+    if (m0) return (size_t)__builtin_ctz(m0);
+    if (len <= 32) {
+      uint32_t m1 = scr_json_wasm_mask(wasm_v128_load(data + len - 16));
+      return m1 ? (len - 16) + (size_t)__builtin_ctz(m1) : len;
+    }
+    return scr_json_plain_bytes_long(data, len);
+  }
+#endif
   const uint64_t ones = UINT64_C(0x0101010101010101);
   const uint64_t high = UINT64_C(0x8080808080808080);
   size_t i = 0;

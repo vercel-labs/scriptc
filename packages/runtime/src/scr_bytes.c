@@ -1196,14 +1196,15 @@ static void scr_bytes_f32_to_u8c(uint8_t *dst, const uint8_t *src, size_t count)
 #endif
   scr_bytes_f32_to_u8c_sse2(dst, src, count);
 #elif defined(__ARM_NEON) && defined(__aarch64__)
-  /* vcvtnq_u32_f32 (fcvtnu) always rounds ties-to-even regardless of FPCR, and
-   * vmaxnmq_f32/vminnmq_f32 map NaN to 0.0f before clamping to [0, 255]. */
+  /* vcvtnq_u32_f32 (fcvtnu) always rounds ties-to-even regardless of FPCR,
+   * maps both quiet and signaling NaNs and negative values to 0, and saturates
+   * large values / +Inf to UINT32_MAX, which vqmovn_u32 + vqmovn_u16 saturate
+   * to 255. (Avoid vmaxnmq_f32/vminnmq_f32: fmaxnm turns sNaN into qNaN, which
+   * fminnm with 255.0f would then turn into 255.) */
   if (count < 4) {
     scr_bytes_f32_to_u8c_scalar(dst, src, count);
     return;
   }
-  const float32x4_t v0f = vdupq_n_f32(0.0f);
-  const float32x4_t v255 = vdupq_n_f32(255.0f);
   size_t i = 0;
   if (count >= 16) {
     for (; i + 16 <= count; i += 16) {
@@ -1212,12 +1213,8 @@ static void scr_bytes_f32_to_u8c(uint8_t *dst, const uint8_t *src, size_t count)
       memcpy(&f1, src + i * 4 + 16, 16);
       memcpy(&f2, src + i * 4 + 32, 16);
       memcpy(&f3, src + i * 4 + 48, 16);
-      uint16x8_t p01 = vcombine_u16(
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f0, v0f), v255))),
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f1, v0f), v255))));
-      uint16x8_t p23 = vcombine_u16(
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f2, v0f), v255))),
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f3, v0f), v255))));
+      uint16x8_t p01 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f0)), vqmovn_u32(vcvtnq_u32_f32(f1)));
+      uint16x8_t p23 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f2)), vqmovn_u32(vcvtnq_u32_f32(f3)));
       vst1q_u8(dst + i, vcombine_u8(vqmovn_u16(p01), vqmovn_u16(p23)));
     }
     if (i < count) {
@@ -1227,12 +1224,8 @@ static void scr_bytes_f32_to_u8c(uint8_t *dst, const uint8_t *src, size_t count)
       memcpy(&f1, src + t * 4 + 16, 16);
       memcpy(&f2, src + t * 4 + 32, 16);
       memcpy(&f3, src + t * 4 + 48, 16);
-      uint16x8_t p01 = vcombine_u16(
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f0, v0f), v255))),
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f1, v0f), v255))));
-      uint16x8_t p23 = vcombine_u16(
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f2, v0f), v255))),
-          vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f3, v0f), v255))));
+      uint16x8_t p01 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f0)), vqmovn_u32(vcvtnq_u32_f32(f1)));
+      uint16x8_t p23 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f2)), vqmovn_u32(vcvtnq_u32_f32(f3)));
       vst1q_u8(dst + t, vcombine_u8(vqmovn_u16(p01), vqmovn_u16(p23)));
     }
     return;
@@ -1240,7 +1233,7 @@ static void scr_bytes_f32_to_u8c(uint8_t *dst, const uint8_t *src, size_t count)
   for (; i + 4 <= count; i += 4) {
     float32x4_t f;
     memcpy(&f, src + i * 4, 16);
-    uint16x4_t p16 = vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f, v0f), v255)));
+    uint16x4_t p16 = vqmovn_u32(vcvtnq_u32_f32(f));
     uint8x8_t p8 = vqmovn_u16(vcombine_u16(p16, p16));
     uint32_t out4 = vget_lane_u32(vreinterpret_u32_u8(p8), 0);
     memcpy(dst + i, &out4, 4);
@@ -1249,7 +1242,7 @@ static void scr_bytes_f32_to_u8c(uint8_t *dst, const uint8_t *src, size_t count)
     size_t t = count - 4;
     float32x4_t f;
     memcpy(&f, src + t * 4, 16);
-    uint16x4_t p16 = vqmovn_u32(vcvtnq_u32_f32(vminnmq_f32(vmaxnmq_f32(f, v0f), v255)));
+    uint16x4_t p16 = vqmovn_u32(vcvtnq_u32_f32(f));
     uint8x8_t p8 = vqmovn_u16(vcombine_u16(p16, p16));
     uint32_t out4 = vget_lane_u32(vreinterpret_u32_u8(p8), 0);
     memcpy(dst + t, &out4, 4);

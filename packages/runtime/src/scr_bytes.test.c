@@ -370,10 +370,11 @@ void scr_bytes_test_f32_to_u8c_rounding(void) {
   };
   size_t nhead = sizeof head / sizeof head[0];
   memcpy(edges, head, sizeof head);
-  /* Signaling NaN payload at index 25. */
-  uint32_t snan = 0x7fa00001u;
-  memcpy(&edges[25], &snan, 4);
-  for (size_t i = nhead + 1; i < 72; i++) edges[i] = (float)(i - nhead) + 0.5f;
+  /* Positive and negative signaling NaN payloads at indices 25..26. */
+  uint32_t psnan = 0x7fa00001u, nsnan = 0xffa00001u;
+  memcpy(&edges[25], &psnan, 4);
+  memcpy(&edges[26], &nsnan, 4);
+  for (size_t i = nhead + 2; i < 72; i++) edges[i] = (float)(i - nhead) + 0.5f;
 
   static const int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
   int saved_round = fegetround();
@@ -400,7 +401,8 @@ void scr_bytes_test_f32_to_u8c_rounding(void) {
       if (n > 11) assert(conv->data[11] == 2);  /* 2.5f -> 2 */
       if (n > 17) assert(conv->data[17] == 254);/* 254.5f -> 254 */
       if (n > 23) assert(conv->data[23] == 0);  /* NaN -> 0 */
-      if (n > 25) assert(conv->data[25] == 0);  /* sNaN -> 0 */
+      if (n > 25) assert(conv->data[25] == 0);  /* +sNaN -> 0 */
+      if (n > 26) assert(conv->data[26] == 0);  /* -sNaN -> 0 */
       scr_bytes_release(dest);
       scr_bytes_release(conv);
       scr_bytes_release(src);

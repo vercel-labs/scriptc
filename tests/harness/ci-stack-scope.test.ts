@@ -328,6 +328,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "fast",
     "frontend_go",
     "frontend_python",
+    "gate_build",
     "ir_contract",
     "islands",
     "linux",
@@ -523,6 +524,53 @@ test("the fast tier passes the required check on its own jobs, with every lane o
   expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
   for (const result of ["failure", "cancelled", "skipped"])
     expect(runGate("true", { fast_tests: result }, fastTier, "fast").status, result).toBe(1);
+});
+
+test("the fast tier's gate requires its sample, its smoke and its parity sweep", () => {
+  const fastTier = {
+    linux: "false",
+    macos: "false",
+    effects: "false",
+    bootstrap: "false",
+    profile: "false",
+    islands: "false",
+    macos_smoke: "false",
+    fast: "true",
+    self_build: "false",
+    gate_build: "true",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
+  };
+  expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
+  for (const job of ["gate_sample", "gate_smoke_linux", "gate_ts7"])
+    for (const result of ["failure", "cancelled", "skipped"])
+      expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(1);
+  // One smoke per platform: the macOS and Windows smoke jobs the fast tier turns on are part of the gate, even
+  // though their lane names say the lane is off.
+  for (const job of ["tests_macos_smoke", "windows_cli"])
+    for (const result of ["failure", "cancelled"])
+      expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(1);
+  // The gate's Linux packages are built for it when no other lane asks for them.
+  expect(runGate("true", { native_linux: "failure" }, fastTier, "fast").status).toBe(1);
+  // A run with every lane on leaves the gate's own jobs off and requires their suites instead.
+  const fullRun = {
+    linux: "true",
+    macos: "true",
+    effects: "true",
+    bootstrap: "true",
+    profile: "true",
+    islands: "true",
+    macos_smoke: "true",
+    fast: "false",
+    self_build: "true",
+    gate_build: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
+  };
+  for (const job of ["gate_sample", "gate_smoke_linux", "gate_ts7"])
+    expect(runGate("true", { [job]: "skipped" }, fullRun).status, job).toBe(0);
 });
 
 test("full validation rejects any failed, cancelled or skipped expensive job", () => {

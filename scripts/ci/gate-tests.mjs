@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// The corpus the required gate runs before a merge (.github/workflows/ci.yml, gate_sample).
+//
+// The gate cannot run the whole differential corpus, so it runs two sets:
+//
+//   1. a stratified sample of the corpus (scripts/ci/gate-sample.mjs): programs drawn from every cost stratum, so
+//      the minutes-long programs are represented as well as the cheap ones;
+//   2. every corpus program whose Node module the diff touches, the same module map the fast tier's corpus step
+//      uses (scripts/ci-fast-tests.mjs): a change to the runtime or the compiler's builtin tables runs the
+//      programs that exercise what it changed, whatever the sample picked.
+//
+// The gate writes this list and sets SCRIPTC_CORPUS_SAMPLE to the file; tests/harness/shard.ts reads it and each
+// gate shard runs its own slice (SCRIPTC_TEST_SHARD), so every listed program runs exactly once.
+//
+// usage: node scripts/ci/gate-tests.mjs --base <sha> --head <sha> [--size N] [--write FILE] [--list]
+//        node scripts/ci/gate-tests.mjs --changed FILE        a diff's paths, one per line
+import { execFileSync } from "node:child_process";
+import { appendFileSync, globSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadCorpusCosts } from "../../tests/harness/corpus-costs.mjs";
+import { corpusModuleIndex, moduleTokens } from "../ci-fast-tests.mjs";
+import { GATE_SAMPLE_SIZE, stratifiedSample } from "./gate-sample.mjs";
+
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const corpusDir = join(repoRoot, "tests/corpus");
+
+/** Every corpus program's key: its path under tests/corpus, in the form the differential suite names it. */
+export function corpusPrograms(dir = corpusDir) {
+  return [
+    ...globSync(join(dir, "*.{ts,js,mjs,cjs}")),
+    ...globSync(join(dir, "*/main.{ts,js,mjs,cjs}")),
+  ]
+    .map((entry) => entry.slice(dir.length + 1).replaceAll("\\", "/"))
+    .sort();
+}
+
+/** The corpus programs whose entry imports a module one of the changed files names. */
+export function changedPrograms(changed, index) {
+  const programs = new Set();
+  for (const file of changed) {
+    for (const module of moduleTokens(file)) {
+      for (const program of index.get(module) ?? []) programs.add(program);
+    }
+  }
+  return programs;
+}
+
+/** The gate's program list: the stratified sample plus the change-adjacent programs, sorted. */
+export function gateCorpus({ changed = [], size = GATE_SAMPLE_SIZE } = {}) {
+  const programs = corpusPrograms();
+  const costs = loadCorpusCosts().plain;
+  const measured = Object.values(costs).sort((a, b) => a - b);
+  // A program without a measurement weighs as much as the median measured one, as the shard balance does.
+  const median = measured.length === 0 ? 1 : measured[Math.floor(measured.length / 2)];
+  const costOf = (program) => costs[program] ?? median;
+  const sample = stratifiedSample(programs, costOf, size);
+  const adjacent = changedPrograms(changed, corpusModuleIndex(corpusDir));
+  return [...new Set([...sample, ...adjacent])].sort();
+}
+
+function gitDiff(base, head) {
+  return execFileSync("git", ["diff", "--name-only", "--no-color", `${base}...${head}`], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  })
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+}
+
+function main() {
+  const argv = process.argv.slice(2);
+  const option = (name, fallback) => {
+    const index = argv.indexOf(`--${name}`);
+    return index === -1 ? fallback : argv[index + 1];
+  };
+  const changedFile = option("changed", undefined);
+  const changed =
+    changedFile === undefined
+      ? gitDiff(option("base", ""), option("head", "HEAD"))
+      : readFileSync(changedFile, "utf8")
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line !== "");
+  const size = Number(option("size", String(GATE_SAMPLE_SIZE)));
+  const programs = gateCorpus({ changed, size });
+  const adjacent = changedPrograms(changed, corpusModuleIndex(corpusDir));
+  console.log(
+    `${programs.length} corpus programs in the gate: a stratified sample of ${size} plus ` +
+      `${adjacent.size} the diff's modules reach, out of ${corpusPrograms().length}`,
+  );
+  const write = option("write", undefined);
+  if (write !== undefined) {
+    writeFileSync(write, `${programs.join("\n")}\n`);
+    console.log(`Wrote ${write}`);
+  }
+  if (process.argv.includes("--github-output") && process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `programs=${programs.length}\n`);
+  }
+  if (process.argv.includes("--list")) for (const program of programs) console.log(program);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();

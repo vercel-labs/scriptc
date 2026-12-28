@@ -18,11 +18,25 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, globSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadCorpusCosts } from "../../tests/harness/corpus-costs.mjs";
 import { corpusModuleIndex, moduleTokens } from "../ci-fast-tests.mjs";
 import { GATE_SAMPLE_SIZE, stratifiedSample } from "./gate-sample.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+
+/** The corpus's measured costs: tests/harness/corpus-costs.json with the per-program files applied, which is how
+ * tests/harness/shard.ts balances the shards. Read here rather than imported, because that helper is TypeScript and
+ * this script runs before the workspace is built. */
+function loadCorpusCosts() {
+  const table = JSON.parse(readFileSync(join(repoRoot, "tests/harness/corpus-costs.json"), "utf8"));
+  const dir = join(repoRoot, "tests/harness/corpus-costs");
+  for (const rel of globSync("**/*.json", { cwd: dir }).map((path) => path.replaceAll("\\", "/"))) {
+    const entry = JSON.parse(readFileSync(join(dir, rel), "utf8"));
+    const key = rel.slice(0, -".json".length);
+    if (entry.plain !== undefined) table.plain[key] = entry.plain;
+    if (entry.san !== undefined) table.san[key] = entry.san;
+  }
+  return table;
+}
 const corpusDir = join(repoRoot, "tests/corpus");
 
 /** Every corpus program's key: its path under tests/corpus, in the form the differential suite names it. */

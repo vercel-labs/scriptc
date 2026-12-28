@@ -16,12 +16,10 @@
  * everything: local runs are unchanged.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { globSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Suite, Test, TestContext } from "vitest";
-import {
-  corpusCostFiles as corpusCostFilesJs,
-  loadCorpusCosts as loadCorpusCostsJs,
-} from "./corpus-costs.mjs";
 import { placeLongestFirst } from "./shard-balance.mjs";
 
 export interface ShardSpec {
@@ -130,17 +128,51 @@ export function balancedShardSelect<T>(
 }
 
 /** Measured milliseconds per corpus program and flavor: its differential plus llvm-differential case on a CI
- * runner. The table and the per-program files it overrides live in corpus-costs.mjs, which the CI scripts load
- * too; corpus-costs.json is the table scripts/ci-corpus-costs.mjs refreshes from CI logs. */
+ * runner. corpus-costs.json is the table scripts/ci-corpus-costs.mjs refreshes from CI logs. A change that adds
+ * or remeasures a program records its costs in corpus-costs/<program>.json instead (`{ "plain": ms, "san": ms }`,
+ * a directory program as corpus-costs/<dir>/main.ts.json), which overrides the table until the next refresh
+ * folds it in. One file per program keeps changes that add programs from editing the same lines. */
 export type CorpusCosts = { plain: Record<string, number>; san: Record<string, number> };
 let corpusCostTable: CorpusCosts | undefined;
 
-/** The per-program cost files, and the table they override: one source of truth for the harness and the CI
- * planner (tests/harness/corpus-costs.mjs). */
-export const corpusCostFiles: (
-  dir?: string,
-) => Map<string, Partial<Record<"plain" | "san", number>>> = corpusCostFilesJs;
-export const loadCorpusCosts: () => CorpusCosts = loadCorpusCostsJs as () => CorpusCosts;
+/** The per-program cost files: program key → its file's costs. Throws on a field other than plain/san or a
+ * cost that is not a positive finite number. */
+export function corpusCostFiles(
+  dir: string = fileURLToPath(new URL("./corpus-costs", import.meta.url)),
+): Map<string, Partial<Record<"plain" | "san", number>>> {
+  const files = new Map<string, Partial<Record<"plain" | "san", number>>>();
+  for (const rel of globSync("**/*.json", { cwd: dir })
+    .map((path) => path.replaceAll("\\", "/"))
+    .sort()) {
+    const key = rel.slice(0, -".json".length);
+    const entry = JSON.parse(readFileSync(join(dir, rel), "utf8")) as Record<string, unknown>;
+    for (const [flavor, cost] of Object.entries(entry)) {
+      if (
+        (flavor !== "plain" && flavor !== "san") ||
+        typeof cost !== "number" ||
+        !Number.isFinite(cost) ||
+        cost <= 0
+      )
+        throw new Error(
+          `corpus-costs/${rel}: ${flavor} must be "plain" or "san" with a positive cost`,
+        );
+    }
+    files.set(key, entry as Partial<Record<"plain" | "san", number>>);
+  }
+  return files;
+}
+
+/** corpus-costs.json with the per-program files applied. */
+export function loadCorpusCosts(): CorpusCosts {
+  const table = JSON.parse(
+    readFileSync(new URL("./corpus-costs.json", import.meta.url), "utf8"),
+  ) as CorpusCosts;
+  for (const [key, entry] of corpusCostFiles()) {
+    if (entry.plain !== undefined) table.plain[key] = entry.plain;
+    if (entry.san !== undefined) table.san[key] = entry.san;
+  }
+  return table;
+}
 
 /** The corpus programs this shard owns, balanced by measured cost. differential.test.ts and
  * llvm-differential.test.ts both select with this, so a shard owns the same programs in both lanes and their
@@ -157,22 +189,6 @@ export function corpusSelect<T>(
   const known = Object.values(costs).sort((a, b) => a - b);
   const median = known.length === 0 ? 1 : known[Math.floor(known.length / 2)]!;
   return balancedShardSelect(items, keyOf, (item) => costs[keyOf(item)] ?? median, spec);
-}
-
-/** The programs the required gate runs, from SCRIPTC_CORPUS_SAMPLE (a file of repo-relative program keys, one per
- * line), or every item when it is unset. scripts/ci/gate-tests.mjs writes that file: a stratified sample of the
- * corpus plus every program whose Node module the pull request's diff touches. The shards still split the
- * result, so a gate shard runs its own slice of the sample. */
-export function corpusSample<T>(items: readonly T[], keyOf: (item: T) => string): T[] {
-  const path = process.env["SCRIPTC_CORPUS_SAMPLE"];
-  if (path === undefined || path === "") return [...items];
-  const keys = new Set(
-    readFileSync(path, "utf8")
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line !== ""),
-  );
-  return items.filter((item) => keys.has(keyOf(item)));
 }
 
 /** Suffix for describe titles so shard membership is visible in CI logs:

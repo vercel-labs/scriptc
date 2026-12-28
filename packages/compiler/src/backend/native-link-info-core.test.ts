@@ -86,6 +86,18 @@ describe("the features a link feature requires", () => {
     expect(features.dynInvoke).toBe(true);
   });
 
+  test("the event-target unit links the invoke unit it calls", () => {
+    // scr_event_target.c calls scr_dyn_call for then, handleEvent and listener
+    // callbacks, and the pack carries it for eventTarget, abortSignal,
+    // nativeFetch and webSocket; a program that selects it without dynInvoke
+    // fails to link (lld-link: undefined symbol scr_dyn_invoke referenced by
+    // scr_event_target.o, seen on Windows for the fs-links fixture).
+    for (const feature of ["eventTarget", "abortSignal", "webSocket"] as const) {
+      const features = withRequiredLinkFeatures({ ...noLinkFeatures(), [feature]: true });
+      expect(features.dynInvoke, feature).toBe(true);
+    }
+  });
+
   test("each requirement names other features, once", () => {
     const features = LINK_FEATURE_REQUIREMENTS.map(({ feature }) => feature);
     expect(new Set(features).size).toBe(features.length);

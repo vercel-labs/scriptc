@@ -566,12 +566,15 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // unit is selected by eventTarget (a compiled EventTarget subclass,
   // util.debounce/throttle, an abort.* call), by abortSignal and by
   // nativeFetch, so each of those requires the emitter and the symbol with
-  // it.
-  { feature: "eventTarget", requires: ["emitter", "symbol"] },
-  { feature: "abortSignal", requires: ["emitter", "symbol"] },
+  // it. The unit also calls scr_dyn_call for then/handleEvent callbacks, so
+  // each of them requires the invoke unit too (a Windows link of a program
+  // that selects this unit without dynInvoke reports undefined symbol
+  // scr_dyn_invoke referenced by scr_event_target.o).
+  { feature: "eventTarget", requires: ["emitter", "symbol", "dynInvoke"] },
+  { feature: "abortSignal", requires: ["emitter", "symbol", "dynInvoke"] },
   // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
   // bridge as http's, so fetch links http (and, through it, stream).
-  { feature: "fetch", requires: ["emitter", "symbol", "http", "assert"] },
+  { feature: "fetch", requires: ["emitter", "symbol", "http", "assert", "dynInvoke"] },
   // scr_urlpattern.c compiles each component pattern through the regex
   // engine (scr_regex.c) at construction, as the standard requires.
   //
@@ -584,7 +587,10 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
   // wss connections with scr_tls.c, and dispatches its events through
   // scr_event_target.c (with the emitter and symbol units that unit needs).
-  { feature: "webSocket", requires: ["net", "http", "tls", "emitter", "symbol", "dynAsync"] },
+  {
+    feature: "webSocket",
+    requires: ["net", "http", "tls", "emitter", "symbol", "dynAsync", "dynInvoke"],
+  },
   // A Blob (built, or produced by a body read) is a native handle of the
   // blob unit, which the checked-dynamic tier links; the fetch unit's
   // SCR_WEB_BODIES build reads its bytes through that unit.

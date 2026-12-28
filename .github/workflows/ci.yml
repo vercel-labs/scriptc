@@ -589,15 +589,15 @@ jobs:
   # stratified 600 from every cost stratum plus every program whose Node module the diff touches. Four shards split
   # the sample by measured cost, so each runs a quarter of it and every selected program runs exactly once.
   #
-  # It reports rather than requires, for now. Canary's own plain corpus is red on programs no change reaches (run
-  # 52192657128 at 38f957ae failed its plain shards on 4598-publish-constructor-stores.ts,
+  # It runs after a merge rather than before one, for now. Canary's own plain corpus is red on programs no change
+  # reaches (run 52192657128 at 38f957ae failed its plain shards on 4598-publish-constructor-stores.ts,
   # headers-static-accessors.ts and object-tag-field-loose-equality.mjs among others), so a sample of that corpus
-  # fails for reasons the pull request did not cause. The aggregate leaves it out until the corpus is green;
-  # canary-nightly.yml reports the same programs every night, and its triage is what closes them. Closing them is
-  # one line in the aggregate below.
+  # fails on a pull request for reasons the pull request did not cause, and a red sample says nothing about the
+  # change. On a push it is a report the nightly's triage takes up. When canary's corpus is green this job joins the
+  # pull request gate: one line in the fast tier's conditions and one in the aggregate below.
   gate_sample:
     needs: [validation_scope, lanes, code_quality, native_linux]
-    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.fast == 'true' }}
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.post == 'true' }}
     name: test (Linux, gate sample, ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
     # A hang detector at about twice the longest expected shard: the whole plain corpus takes 31 minutes in twenty

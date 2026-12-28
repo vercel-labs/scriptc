@@ -548,8 +548,9 @@ test("the fast tier's gate requires its Linux smoke and its parity sweep, and re
       expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(
         1,
       );
-  // The corpus sample reports until canary's corpus is green: a sample of a red corpus fails for programs the
-  // change never reaches, so the aggregate accepts its result either way. Requiring it is one line in ci.yml.
+  // The corpus sample runs after a merge until canary's corpus is green: a sample of a red corpus fails for
+  // programs the change never reaches, so the aggregate accepts its result either way and a pull request never
+  // pays it. Putting it back in the gate is one condition in ci.yml.
   for (const result of ["failure", "cancelled", "skipped"])
     expect(runGate("true", { gate_sample: result }, fastTier, "fast").status, result).toBe(0);
   // The Windows smoke is part of the gate, even though its lane name says the Linux lane is off.

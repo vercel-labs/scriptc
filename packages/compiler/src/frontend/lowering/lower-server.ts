@@ -258,6 +258,23 @@ function listenArgRole(lowerer: Lowerer, node: ts.Expression): ListenArgRole {
   return roles.size === 1 ? [...roles][0]! : "other";
 }
 
+/** Whether a listen argument lowered to an untyped value can never be an
+ * object: it boxes a value whose own representation is a number, a string, a
+ * boolean, a function, undefined or null, or a union of those. */
+function listenArgNeverObject(lowerer: Lowerer, value: IrExpr): boolean {
+  if (value.kind !== "dynFrom") return false;
+  const scalar = (t: IrType): boolean =>
+    t.kind === "f64" ||
+    t.kind === "string" ||
+    t.kind === "bool" ||
+    t.kind === "func" ||
+    isUnitType(t);
+  const t = value.value.type;
+  return t.kind === "union"
+    ? (lowerer.unions.get(t.unionId)?.arms ?? [t]).every(scalar)
+    : scalar(t);
+}
+
 /** `result` after `value`, an argument Node reads nothing from, has been
  * evaluated. */
 function afterIgnoredListenArg(lowerer: Lowerer, value: IrExpr, result: IrExpr): IrExpr {
@@ -2466,6 +2483,9 @@ function lowerNetServerMethodCall(
         "listen with a runtime options object or pipe path",
         call,
         "pass the port as a number, the path as a string, or the options as an object literal — port, host, ipv6Only, and reusePort are the supported options",
+        // Only an object first argument reaches the fence: for any other
+        // value normalizeArgs makes the options itself, a port and a host.
+        count > 0 && !listenArgNeverObject(lowerer, positional[0]!),
       );
       for (let i = count - 1; i >= 3; i--)
         fence = afterIgnoredListenArg(lowerer, lowerer.lowerExprExpecting(nodes[i]!, DYN), fence);

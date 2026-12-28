@@ -3088,10 +3088,13 @@ export function ladderFenceExpr(
   surface: string,
   node: ts.Node,
   hint?: string,
+  /** False when the arguments prove the ladder never ends in the fence: the
+   * runtime entry still takes its text, and nothing is reported. */
+  reachable = true,
 ): IrExpr {
   const loc = locOf(node);
   const d = noLoweringDiag(surface, loc, hint);
-  lowerer.runtimeFences.push(d);
+  if (reachable) lowerer.runtimeFences.push(d);
   const sf = ts.getSourceFileOfNode(node);
   const pos = ts.getLineAndCharacterOfPosition(sf, loc.start);
   return {

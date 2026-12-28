@@ -7,7 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { compile, deserializeModule } from "../../index.js";
+import { analyze, compile, deserializeModule } from "../../index.js";
 import type { IrExpr, IrStmt } from "../../ir/ir.js";
 
 /** The IR of a one-file program's module. */
@@ -234,4 +234,45 @@ createServer((req: IncomingMessage) => {
   expect(removal.fn).toBe("http.reqOff");
   expect(removal.args[0]).toMatchObject({ kind: "varRef", localId: staged.localId });
   expect(removal.args[1]).toMatchObject({ kind: "call", callee: "pickListener" });
+});
+
+/** The listen call's deferred refusals in a one-file JavaScript program. */
+async function listenFences(call: string): Promise<string[]> {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-listen-fence-"));
+  try {
+    const entry = join(dir, "main.mjs");
+    await writeFile(
+      entry,
+      `import { createServer } from "node:http";
+const server = createServer();
+const options = JSON.parse("{}");
+const port = 3000;
+${call}
+`,
+    );
+    const { coverage } = analyze(entry, {});
+    expect(coverage.diagnostics).toEqual([]);
+    return (coverage.runtimeFences ?? []).map((d) => d.code);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/* The dynamic listen entry refuses only an options object it cannot model. A
+ * first argument that is never an object cannot reach that refusal, so the
+ * build does not report it. */
+test.each([
+  `server.listen(0, "127.0.0.1", () => {});`,
+  `server.listen(port, () => {});`,
+  `server.listen(port, "127.0.0.1", 16);`,
+  `server.listen("/tmp/scriptc.sock");`,
+  `server.listen(process.env.PORT || 3000);`,
+  `server.listen(() => {});`,
+  `server.listen();`,
+])("JavaScript %s reports no refusal", async (call) => {
+  expect(await listenFences(call)).toEqual([]);
+});
+
+test("JavaScript listen with an untyped first argument reports the refusal it can reach", async () => {
+  expect(await listenFences(`server.listen(options, () => {});`)).toEqual(["SC2020"]);
 });

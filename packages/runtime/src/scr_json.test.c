@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #ifdef SCR_RC_AUDIT
 long scr_str_live_count(void);
@@ -520,6 +524,86 @@ static void json_string_boundaries(void) {
       scr_str_release(original);
     }
   }
+
+  /* Long and medium SIMD boundaries (32/48/63/64/80/127/128/255/4096 B) with
+   * plain ASCII, raw UTF-8 high bytes, and escapes at every boundary. */
+  static const size_t simd_lens[] = {31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 127, 128, 129, 255, 256, 4095, 4096, 4097};
+  char *big = malloc(4200);
+  assert(big != NULL);
+  for (size_t k = 0; k < sizeof simd_lens / sizeof simd_lens[0]; k++) {
+    size_t n = simd_lens[k];
+    memset(big, 'x', n);
+    /* Plain string roundtrip (including raw UTF-8 high byte 0xC3 0xA9). */
+    if (n >= 2) {
+      big[n - 2] = (char)0xC3;
+      big[n - 1] = (char)0xA9;
+    }
+    ScrStr *plain_s = scr_str_new(big, n);
+    ScrJsonBuf buf;
+    scr_jb_init(&buf);
+    scr_jb_put_json_str(&buf, plain_s);
+    ScrStr *enc = scr_jb_finish(&buf);
+    assert(enc->len == n + 2);
+    ScrDyn *parsed = scr_json_parse(enc);
+    assert(parsed && parsed->kind == SCR_DYN_STR && scr_str_eq(plain_s, parsed->v.str));
+    scr_dyn_release(parsed);
+    scr_str_release(enc);
+    scr_str_release(plain_s);
+
+    /* Special bytes ('"', '\\', 0x00, 0x1f) at start, middle, and final byte. */
+    static const char specs[] = {'"', '\\', '\x00', '\x1f'};
+    size_t spots[3] = {0, n / 2, n - 1};
+    for (size_t sp = 0; sp < 3; sp++) {
+      for (size_t sc = 0; sc < sizeof specs; sc++) {
+        memset(big, 'y', n);
+        big[spots[sp]] = specs[sc];
+        ScrStr *orig = scr_str_new(big, n);
+        scr_jb_init(&buf);
+        scr_jb_put_json_str(&buf, orig);
+        enc = scr_jb_finish(&buf);
+        parsed = scr_json_parse(enc);
+        assert(parsed && parsed->kind == SCR_DYN_STR && scr_str_eq(orig, parsed->v.str));
+        scr_dyn_release(parsed);
+        scr_str_release(enc);
+        scr_str_release(orig);
+      }
+    }
+  }
+  free(big);
+
+#if defined(__unix__) || defined(__APPLE__)
+  /* Right-edge guard page: place ScrStr storage flush against a trailing
+   * PROT_NONE page so any over-read by overlapping SIMD loads traps. */
+  long ps = sysconf(_SC_PAGESIZE);
+  assert(ps > 0);
+  size_t page = (size_t)ps;
+  char *region = mmap(NULL, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(region != MAP_FAILED);
+  assert(mprotect(region + page, page, PROT_NONE) == 0);
+  for (size_t n = 0; n <= 300; n++) {
+    size_t total = sizeof(ScrStr) + n + 3;
+    size_t aligned_off = (page - total) & ~(size_t)7;
+    ScrStr *s = (ScrStr *)(region + aligned_off);
+    s->rc = SIZE_MAX;
+    s->len = n + 2;
+    s->cap = n + 2;
+    s->ascii = 1;
+    s->data[0] = '"';
+    memset(s->data + 1, 'm', n);
+    s->data[n + 1] = '"';
+    s->data[n + 2] = '\0';
+    ScrDyn *parsed = scr_json_parse(s);
+    assert(parsed && parsed->kind == SCR_DYN_STR && parsed->v.str->len == n && !scr_exc_pending());
+    scr_dyn_release(parsed);
+    ScrJsonBuf jb;
+    scr_jb_init(&jb);
+    scr_jb_put_json_str(&jb, s);
+    ScrStr *enc = scr_jb_finish(&jb);
+    assert(enc->len == n + 6);
+    scr_str_release(enc);
+  }
+  assert(munmap(region, page * 2) == 0);
+#endif
 }
 
 static void json_indent_ownership(void) {

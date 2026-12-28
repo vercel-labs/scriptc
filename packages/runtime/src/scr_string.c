@@ -6,10 +6,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__SSE2__)
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#include <cpuid.h>
+#include <immintrin.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 /* Live heap-string count for the RC audit lane (-DSCR_RC_AUDIT): the test
@@ -269,10 +274,210 @@ static void scr_sidx_purge(const ScrStr *s) {
  * as scr_str_lazy_ascii when it finishes a document (scr_jb_finish), every
  * thread the same value, and a program that finishes none links no proof
  * and keeps the index walk for its unknown strings. */
+/* ── ASCII prefix scan (n > 32) ───────────────────────────────────────
+ * Pointer-based SIMD loops with an overlapping final vector load so medium
+ * spans (such as 33..64 bytes) finish in two loads with no scalar tail.
+ * On x86-64, AVX2 support is detected lazily on the first long-span call
+ * (zero startup cost, relaxed atomic cache, zero-push tail-call dispatch). */
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+static int scr_ascii_avx2_state = -1; /* -1 unknown, 0 SSE2, 1 AVX2 */
+
+static size_t scr_bytes_ascii_span_sse2(const char *p, size_t n);
+
+__attribute__((target("avx2")))
+static size_t scr_bytes_ascii_span_avx2(const char *p, size_t n) {
+  if (n <= 64) {
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + n - 32));
+    uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(v0, v1));
+    if (__builtin_expect(m == 0, 1)) return n;
+    uint32_t m0 = (uint32_t)_mm256_movemask_epi8(v0);
+    if (m0) return (size_t)__builtin_ctz(m0);
+    return (n - 32) + (size_t)__builtin_ctz((uint32_t)_mm256_movemask_epi8(v1));
+  }
+  const char *cur = p;
+  const char *end = p + n;
+  if (n >= 128) {
+    const char *end128 = end - 128;
+    do {
+      __m256i v0 = _mm256_loadu_si256((const __m256i *)cur);
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(cur + 32));
+      __m256i v2 = _mm256_loadu_si256((const __m256i *)(cur + 64));
+      __m256i v3 = _mm256_loadu_si256((const __m256i *)(cur + 96));
+      __m256i o = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+      if (__builtin_expect(_mm256_movemask_epi8(o) != 0, 0)) {
+        size_t base = (size_t)(cur - p);
+        uint32_t m;
+        if ((m = (uint32_t)_mm256_movemask_epi8(v0))) return base + (size_t)__builtin_ctz(m);
+        if ((m = (uint32_t)_mm256_movemask_epi8(v1))) return base + 32 + (size_t)__builtin_ctz(m);
+        if ((m = (uint32_t)_mm256_movemask_epi8(v2))) return base + 64 + (size_t)__builtin_ctz(m);
+        return base + 96 + (size_t)__builtin_ctz((uint32_t)_mm256_movemask_epi8(v3));
+      }
+      cur += 128;
+    } while (cur <= end128);
+  }
+  const char *end32 = end - 32;
+  while (cur < end32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)cur);
+    uint32_t m = (uint32_t)_mm256_movemask_epi8(v);
+    if (__builtin_expect(m != 0, 0)) return (size_t)(cur - p) + (size_t)__builtin_ctz(m);
+    cur += 32;
+  }
+  __m256i vt = _mm256_loadu_si256((const __m256i *)end32);
+  uint32_t mt = (uint32_t)_mm256_movemask_epi8(vt);
+  if (__builtin_expect(mt != 0, 0)) return (n - 32) + (size_t)__builtin_ctz(mt);
+  return n;
+}
+
+SCR_COLD __attribute__((noinline))
+static size_t scr_bytes_ascii_span_detect(const char *p, size_t n) {
+  int ok = 0;
+  if (__get_cpuid_max(0, NULL) >= 7) {
+    unsigned a, b, c, d;
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c & bit_OSXSAVE) && (c & bit_AVX)) {
+      unsigned lo, hi;
+      __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+      (void)hi;
+      if ((lo & 6) == 6 && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2)) ok = 1;
+    }
+  }
+  __atomic_store_n(&scr_ascii_avx2_state, ok, __ATOMIC_RELAXED);
+  return ok ? scr_bytes_ascii_span_avx2(p, n) : scr_bytes_ascii_span_sse2(p, n);
+}
+#endif
+
+#if defined(__SSE2__)
+static size_t scr_bytes_ascii_span_sse2(const char *p, size_t n) {
+  const char *cur = p;
+  const char *end = p + n;
+  if (n >= 64) {
+    const char *end64 = end - 64;
+    do {
+      __m128i v0 = _mm_loadu_si128((const __m128i *)cur);
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(cur + 16));
+      __m128i v2 = _mm_loadu_si128((const __m128i *)(cur + 32));
+      __m128i v3 = _mm_loadu_si128((const __m128i *)(cur + 48));
+      __m128i o = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+      if (__builtin_expect(_mm_movemask_epi8(o) != 0, 0)) {
+        size_t base = (size_t)(cur - p);
+        uint32_t m;
+        if ((m = (uint32_t)_mm_movemask_epi8(v0))) return base + (size_t)__builtin_ctz(m);
+        if ((m = (uint32_t)_mm_movemask_epi8(v1))) return base + 16 + (size_t)__builtin_ctz(m);
+        if ((m = (uint32_t)_mm_movemask_epi8(v2))) return base + 32 + (size_t)__builtin_ctz(m);
+        return base + 48 + (size_t)__builtin_ctz((uint32_t)_mm_movemask_epi8(v3));
+      }
+      cur += 64;
+    } while (cur <= end64);
+  }
+  const char *end16 = end - 16;
+  while (cur < end16) {
+    __m128i v = _mm_loadu_si128((const __m128i *)cur);
+    uint32_t m = (uint32_t)_mm_movemask_epi8(v);
+    if (__builtin_expect(m != 0, 0)) return (size_t)(cur - p) + (size_t)__builtin_ctz(m);
+    cur += 16;
+  }
+  __m128i vt = _mm_loadu_si128((const __m128i *)end16);
+  uint32_t mt = (uint32_t)_mm_movemask_epi8(vt);
+  if (__builtin_expect(mt != 0, 0)) return (n - 16) + (size_t)__builtin_ctz(mt);
+  return n;
+}
+#endif
+
+size_t scr_bytes_ascii_span_long(const char *p, size_t n) {
+  if (__builtin_expect(n <= 32, 0)) return scr_bytes_ascii_span(p, n);
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+  int state = __atomic_load_n(&scr_ascii_avx2_state, __ATOMIC_RELAXED);
+  if (__builtin_expect(state > 0, 1)) return scr_bytes_ascii_span_avx2(p, n);
+  if (state == 0) return scr_bytes_ascii_span_sse2(p, n);
+  return scr_bytes_ascii_span_detect(p, n);
+#elif defined(__SSE2__)
+  return scr_bytes_ascii_span_sse2(p, n);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  const uint8_t *base = (const uint8_t *)p;
+  const uint8_t *cur = base;
+  const uint8_t *end = base + n;
+  if (n >= 64) {
+    const uint8_t *end64 = end - 64;
+    do {
+      uint8x16_t v0 = vld1q_u8(cur);
+      uint8x16_t v1 = vld1q_u8(cur + 16);
+      uint8x16_t v2 = vld1q_u8(cur + 32);
+      uint8x16_t v3 = vld1q_u8(cur + 48);
+      uint8x16_t o = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+      if (__builtin_expect(vmaxvq_u8(o) >= 0x80, 0)) {
+        size_t off = (size_t)(cur - base);
+        if (vmaxvq_u8(v0) >= 0x80) return off + scr_neon_first_non_ascii(v0);
+        if (vmaxvq_u8(v1) >= 0x80) return off + 16 + scr_neon_first_non_ascii(v1);
+        if (vmaxvq_u8(v2) >= 0x80) return off + 32 + scr_neon_first_non_ascii(v2);
+        return off + 48 + scr_neon_first_non_ascii(v3);
+      }
+      cur += 64;
+    } while (cur <= end64);
+  }
+  const uint8_t *end16 = end - 16;
+  while (cur < end16) {
+    uint8x16_t v = vld1q_u8(cur);
+    if (__builtin_expect(vmaxvq_u8(v) >= 0x80, 0))
+      return (size_t)(cur - base) + scr_neon_first_non_ascii(v);
+    cur += 16;
+  }
+  uint8x16_t vt = vld1q_u8(end16);
+  if (__builtin_expect(vmaxvq_u8(vt) >= 0x80, 0)) return (n - 16) + scr_neon_first_non_ascii(vt);
+  return n;
+#elif defined(__wasm_simd128__)
+  const char *cur = p;
+  const char *end = p + n;
+  if (n >= 64) {
+    const char *end64 = end - 64;
+    do {
+      v128_t v0 = wasm_v128_load(cur);
+      v128_t v1 = wasm_v128_load(cur + 16);
+      v128_t v2 = wasm_v128_load(cur + 32);
+      v128_t v3 = wasm_v128_load(cur + 48);
+      v128_t o = wasm_v128_or(wasm_v128_or(v0, v1), wasm_v128_or(v2, v3));
+      if (__builtin_expect(wasm_i8x16_bitmask(o) != 0, 0)) {
+        size_t base = (size_t)(cur - p);
+        uint32_t m;
+        if ((m = (uint32_t)wasm_i8x16_bitmask(v0))) return base + (size_t)__builtin_ctz(m);
+        if ((m = (uint32_t)wasm_i8x16_bitmask(v1))) return base + 16 + (size_t)__builtin_ctz(m);
+        if ((m = (uint32_t)wasm_i8x16_bitmask(v2))) return base + 32 + (size_t)__builtin_ctz(m);
+        return base + 48 + (size_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(v3));
+      }
+      cur += 64;
+    } while (cur <= end64);
+  }
+  const char *end16 = end - 16;
+  while (cur < end16) {
+    v128_t v = wasm_v128_load(cur);
+    uint32_t m = (uint32_t)wasm_i8x16_bitmask(v);
+    if (__builtin_expect(m != 0, 0)) return (size_t)(cur - p) + (size_t)__builtin_ctz(m);
+    cur += 16;
+  }
+  v128_t vt = wasm_v128_load(end16);
+  uint32_t mt = (uint32_t)wasm_i8x16_bitmask(vt);
+  if (__builtin_expect(mt != 0, 0)) return (n - 16) + (size_t)__builtin_ctz(mt);
+  return n;
+#else
+  const uint64_t high = UINT64_C(0x8080808080808080);
+  size_t i = 0;
+  while (n - i >= 32) {
+    uint64_t w[4];
+    memcpy(w, p + i, sizeof w);
+    if ((w[0] | w[1] | w[2] | w[3]) & high) break;
+    i += 32;
+  }
+  while (n - i >= 8) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    if (w & high) break;
+    i += 8;
+  }
+  while (i < n && (unsigned char)p[i] < 0x80) i++;
+  return i;
+#endif
+}
+
 bool scr_str_prove_ascii(ScrStr *s) {
-  /* Only a text of more than 64 bytes is ever asked (a shorter one is
-   * counted directly), so the scan needs no byte loop: whole 32-byte steps,
-   * then the last 32 bytes again. */
   size_t n = s->len;
   if (s->rc == SIZE_MAX || n < 32) return false;
   if (scr_sidx_active) {
@@ -280,14 +485,7 @@ bool scr_str_prove_ascii(ScrStr *s) {
       if (scr_sidx_sparse_tab[i].s == s || scr_sidx_cursor_tab[i].s == s) return false;
     }
   }
-  const uint64_t high = UINT64_C(0x8080808080808080);
-  uint64_t w[4];
-  for (size_t i = 0; n - i >= 32; i += 32) {
-    memcpy(w, s->data + i, sizeof w);
-    if ((w[0] | w[1] | w[2] | w[3]) & high) return false;
-  }
-  memcpy(w, s->data + n - 32, sizeof w);
-  if ((w[0] | w[1] | w[2] | w[3]) & high) return false;
+  if (!scr_bytes_all_ascii(s->data, n)) return false;
   scr_u16len_forget(s);
   s->ascii = 1;
   return true;
@@ -1830,13 +2028,7 @@ static void scr_sidx_ascii_run(const ScrStr *s, ScrSidx *e) {
   while (start > lower && (unsigned char)s->data[start - 1] < 0x80) start--;
   size_t remaining = s->len - end;
   size_t limit = end + (remaining < 128 ? remaining : 128);
-  while (limit - end >= 8) {
-    uint64_t word;
-    memcpy(&word, s->data + end, 8);
-    if (word & UINT64_C(0x8080808080808080)) break;
-    end += 8;
-  }
-  while (end < limit && (unsigned char)s->data[end] < 0x80) end++;
+  end += scr_bytes_ascii_span(s->data + end, limit - end);
   e->ascii_cu = e->cu - (e->cb - start);
   e->ascii_cb = start;
   e->ascii_end = end;
@@ -1860,13 +2052,7 @@ static bool scr_sidx_ascii_grow(const ScrStr *s, ScrSidx *e, size_t want) {
   size_t end = e->ascii_end;
   if (want < end || want >= s->len || want - end > SCR_SIDX_ASCII_REACH) return false;
   size_t limit = s->len - want > SCR_SIDX_ASCII_AHEAD ? want + SCR_SIDX_ASCII_AHEAD : s->len;
-  while (limit - end >= 8) {
-    uint64_t word;
-    memcpy(&word, s->data + end, 8);
-    if (word & UINT64_C(0x8080808080808080)) break;
-    end += 8;
-  }
-  while (end < limit && (unsigned char)s->data[end] < 0x80) end++;
+  end += scr_bytes_ascii_span(s->data + end, limit - end);
   e->ascii_end = end;
   return want < end;
 }

@@ -4436,10 +4436,7 @@ static bool sf_headers_value_from_str(
    * stored without them while an interior one still throws. */
   size_t start = 0;
   size_t end = raw->len;
-  bool ascii = true;
-  for (size_t i = 0; i < raw->len; i++) {
-    if ((unsigned char)raw->data[i] >= 0x80) ascii = false;
-  }
+  bool ascii = scr_bytes_all_ascii(raw->data, raw->len);
   while (start < end && sf_header_trim_space(raw->data[start])) start++;
   while (end > start && sf_header_trim_space(raw->data[end - 1])) end--;
   bool invalid = false;
@@ -6878,9 +6875,7 @@ static bool sf_wire_header_value_ok(const ScrStr *value) {
 
 static ScrStr *sf_header_value_bytestring(ScrStr *value) {
   /* An ASCII value is its own ByteString: each byte is one UTF-16 unit. */
-  size_t ascii = 0;
-  while (ascii < value->len && (unsigned char)value->data[ascii] < 0x80) ascii++;
-  if (ascii == value->len) return scr_str_retain(value);
+  if (scr_bytes_all_ascii(value->data, value->len)) return scr_str_retain(value);
   size_t len = (size_t)scr_str_utf16_len(value);
   char *bytes = malloc(len ? len : 1);
   if (!bytes) sf_oom();

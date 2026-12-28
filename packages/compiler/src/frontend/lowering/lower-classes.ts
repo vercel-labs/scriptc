@@ -6237,7 +6237,14 @@ export function collectClassShapeInner(
       // computed keys — is undefined until its first write, which these
       // static layouts cannot represent. Named fence, at the first
       // assignment site.
-      for (const p of instType ? lowerer.checker.getPropertiesOfType(instType) : []) {
+      // A family over a generic base declares none of them: its instances
+      // extend an instance of that base, not the family (ownGenericBase
+      // above), so a field here has no slot in their inherited prefix.
+      const inferred =
+        instType && !(familyMode && genericBase)
+          ? lowerer.checker.getPropertiesOfType(instType)
+          : [];
+      for (const p of inferred) {
         if (errorRooted && ts.symbolName(p) === "cause") continue;
         if (fields.has(ts.symbolName(p)) || methods.has(ts.symbolName(p))) continue;
         if (hasAccessor(ts.symbolName(p))) continue;

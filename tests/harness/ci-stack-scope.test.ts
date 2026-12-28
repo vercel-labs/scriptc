@@ -553,7 +553,10 @@ test("the fast tier's gate requires its Linux smoke and its parity sweep, and re
       expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(
         0,
       );
-  // The Windows smoke is part of the gate, even though its lane name says the Linux lane is off.
+  // The Windows smoke is not the gate's: it stays on the Linux lane, which a fast-tier pull request turns off, so
+  // its usual result there is a skip, which the lane helper forgives. It does not forgive a failed or cancelled
+  // job whose lane is off - and a cancelled one is what a 30-minute-timeout job leaves on a cold cache, which is
+  // why the fast tier must not turn this lane on.
   for (const result of ["failure", "cancelled"])
     expect(runGate("true", { windows_cli: result }, fastTier, "fast").status, result).toBe(1);
   // The gate's Linux packages are built for it when no other lane asks for them.

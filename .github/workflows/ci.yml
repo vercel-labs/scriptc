@@ -659,9 +659,11 @@ jobs:
         with:
           name: failure-report-gate-sample-${{ matrix.shard }}
 
-  # One smoke per platform in the gate. This is the Linux one: the packed CLI builds and runs a program against the
-  # native packages the gate already built. macOS runs tests_macos_smoke (the darwin smoke suite) and Windows runs
-  # windows_cli, both proven jobs the fast tier now turns on; neither needs the Linux lane.
+  # The gate's smoke: the packed CLI builds and runs a program against the native packages the gate already built.
+  # It is the one platform this gate exercises. macOS keeps its darwin smoke on the lane that selects it (its suite
+  # is red on canary's fs programs), and Windows keeps its CLI smoke on the lane that selects it (its LLVM artifact
+  # job builds the helper with MSVC on a cold cache and is sized for a full run, so as a pull request check it hits
+  # its own 30-minute timeout). Both platforms are covered by the post-merge tiers and the nightly.
   gate_smoke_linux:
     needs: [validation_scope, lanes, code_quality, native_linux]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.fast == 'true' && needs.lanes.outputs.queue != 'true' }}
@@ -2391,7 +2393,7 @@ jobs:
   windows_cli:
     name: test (windows CLI smoke)
     needs: [validation_scope, lanes, llvm_artifacts_windows_x64]
-    if: ${{ needs.validation_scope.outputs.full == 'true' && (needs.lanes.outputs.linux == 'true' || needs.lanes.outputs.fast == 'true') && needs.lanes.outputs.queue != 'true' }}
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -2484,7 +2486,7 @@ jobs:
 
   llvm_artifacts_windows_x64:
     needs: [validation_scope, lanes, code_quality]
-    if: ${{ needs.validation_scope.outputs.full == 'true' && (needs.lanes.outputs.linux == 'true' || needs.lanes.outputs.fast == 'true') && needs.lanes.outputs.queue != 'true' }}
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
     name: test (Windows x64 MSVC LLVM artifacts)
     # The official LLVM 22 Windows archives are MSVC-built and the helper
     # selects CMake's VS 2022 generator. `windows-latest` can move to an

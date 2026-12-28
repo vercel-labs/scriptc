@@ -993,27 +993,6 @@ static __attribute__((noinline)) ScrStr *scr_str_concat_mixed_lone(ScrStr *head,
 
 /* Until a lone surrogate may exist, this is a tail call of the byte
  * concatenation itself. */
-/* UTF-16 units of a short span: bytes, less continuation bytes, plus one
- * for each 4-byte lead. Lane sums use a multiply rather than popcount,
- * which baseline x86-64 lacks. */
-static inline size_t scr_utf16_units_short(const char *data, size_t len) {
-  const uint64_t high = UINT64_C(0x8080808080808080), ones = UINT64_C(0x0101010101010101);
-  size_t units = len, i = 0;
-  for (; len - i >= 8; i += 8) {
-    uint64_t w;
-    memcpy(&w, data + i, 8);
-    uint64_t cont = (w & ~(w << 1) & high) >> 7;
-    uint64_t lead4 = (w & (w << 1) & (w << 2) & (w << 3) & high) >> 7;
-    units -= (size_t)((cont * ones) >> 56);
-    units += (size_t)((lead4 * ones) >> 56);
-  }
-  for (; i < len; i++) {
-    unsigned char c = (unsigned char)data[i];
-    units -= (c & 0xC0) == 0x80;
-    units += c >= 0xF0;
-  }
-  return units;
-}
 
 /* A fresh concatenation (no head, the template-literal shape): numbers
  * format into a stack buffer first, so the result is allocated at its exact
@@ -1688,38 +1667,464 @@ static ScrStr *scr_str_from_unit(uint32_t unit) {
 static inline uint32_t scr_cp_high(uint32_t cp) { return 0xD800 + ((cp - 0x10000) >> 10); }
 static inline uint32_t scr_cp_low(uint32_t cp) { return 0xDC00 + ((cp - 0x10000) & 0x3FF); }
 
-/* Number of UTF-16 code units in a valid UTF-8 span (BMP char = 1, astral
- * char = 2). Byte classification is position-independent, so sparse-index
- * construction can count one checkpoint interval at a time without giving
- * up the word-at-a-time length fast path. */
-static size_t scr_utf16_units_span(const char *data, size_t len,
-                                   bool *all_ascii) {
+/* Number of UTF-16 code units in a canonical WTF-8 span (BMP char = 1, astral
+ * char = 2): bytes minus continuation bytes (0x80..0xBF) plus 4-byte leads
+ * (0xF0..0xFF). Byte classification is position-independent, so sparse-index
+ * construction can count one checkpoint interval at a time. Overlapping final
+ * vector loads mask off already-counted lanes by shifting the bitmask, so
+ * medium spans (such as 63 B) finish in two loads without double-counting. */
+#if defined(__SSE2__)
+static inline size_t scr_utf16_sse2_count16(__m128i v, unsigned shift, bool *ascii_io) {
+  uint32_t hi = (uint32_t)_mm_movemask_epi8(v) >> shift;
+  size_t rem = (size_t)(16u - shift);
+  if (__builtin_expect(hi == 0, 1)) return rem;
+  *ascii_io = false;
+  const __m128i v_neg64 = _mm_set1_epi8((char)0xc0);
+  const __m128i v_f0 = _mm_set1_epi8((char)0xf0);
+  uint32_t cm = (uint32_t)_mm_movemask_epi8(_mm_cmpgt_epi8(v_neg64, v)) >> shift;
+  uint32_t lm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(v, v_f0), v_f0)) >> shift;
+  return rem - (size_t)__builtin_popcount(cm) + (size_t)__builtin_popcount(lm);
+}
+
+static size_t scr_utf16_units_span_sse2(const char *data, size_t len, bool *all_ascii) {
   const unsigned char *d = (const unsigned char *)data;
+  const __m128i v_neg64 = _mm_set1_epi8((char)0xc0);
+  const __m128i v_f0 = _mm_set1_epi8((char)0xf0);
+  const __m128i v_zero = _mm_setzero_si128();
+  size_t i = 0, units = 0;
+  bool ascii = true;
+  while (len - i >= 32) {
+    size_t chunk_end = len - 32;
+    size_t max_end = i + 32 * 120;
+    if (chunk_end > max_end) chunk_end = max_end;
+    __m128i acc_cont = v_zero, acc_lead4 = v_zero, any_hi = v_zero;
+    size_t start_i = i;
+    do {
+      __m128i v0 = _mm_loadu_si128((const __m128i *)(d + i));
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(d + i + 16));
+      __m128i o = _mm_or_si128(v0, v1);
+      if (__builtin_expect(_mm_movemask_epi8(o) != 0, 0)) {
+        any_hi = _mm_or_si128(any_hi, o);
+        acc_cont = _mm_sub_epi8(acc_cont, _mm_cmpgt_epi8(v_neg64, v0));
+        acc_cont = _mm_sub_epi8(acc_cont, _mm_cmpgt_epi8(v_neg64, v1));
+        acc_lead4 = _mm_sub_epi8(acc_lead4, _mm_cmpeq_epi8(_mm_min_epu8(v0, v_f0), v_f0));
+        acc_lead4 = _mm_sub_epi8(acc_lead4, _mm_cmpeq_epi8(_mm_min_epu8(v1, v_f0), v_f0));
+      }
+      i += 32;
+    } while (i <= chunk_end);
+    units += i - start_i;
+    if (_mm_movemask_epi8(any_hi)) {
+      ascii = false;
+      __m128i sc = _mm_sad_epu8(acc_cont, v_zero);
+      __m128i sl = _mm_sad_epu8(acc_lead4, v_zero);
+      size_t ncont =
+          (size_t)_mm_cvtsi128_si64(sc) + (size_t)_mm_cvtsi128_si64(_mm_srli_si128(sc, 8));
+      size_t nlead4 =
+          (size_t)_mm_cvtsi128_si64(sl) + (size_t)_mm_cvtsi128_si64(_mm_srli_si128(sl, 8));
+      units = units - ncont + nlead4;
+    }
+  }
+  if (len - i >= 16) {
+    units += scr_utf16_sse2_count16(_mm_loadu_si128((const __m128i *)(d + i)), 0, &ascii);
+    i += 16;
+  }
+  if (i < len) {
+    size_t rem = len - i;
+    units += scr_utf16_sse2_count16(_mm_loadu_si128((const __m128i *)(d + len - 16)),
+                                    (unsigned)(16 - rem), &ascii);
+  }
+  if (all_ascii) *all_ascii = ascii;
+  return units;
+}
+#endif
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+static int scr_utf16_avx2_state = -1; /* -1 unknown, 0 SSE2, 1 AVX2+POPCNT */
+
+__attribute__((target("avx2,popcnt")))
+static size_t scr_utf16_units_span_avx2(const char *data, size_t len, bool *all_ascii) {
+  const unsigned char *d = (const unsigned char *)data;
+  const __m256i v_neg64 = _mm256_set1_epi8((char)0xc0);
+  const __m256i v_f0 = _mm256_set1_epi8((char)0xf0);
+  const __m256i v_zero = _mm256_setzero_si256();
+  size_t i = 0, units = 0;
+  bool ascii = true;
+
+  if (len <= 64) {
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)d);
+    if (__builtin_expect(_mm256_movemask_epi8(v0) == 0, 1)) {
+      units = 32;
+    } else {
+      ascii = false;
+      uint32_t cm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(v_neg64, v0));
+      uint32_t lm =
+          (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(v0, v_f0), v_f0));
+      units = 32 - (size_t)__builtin_popcount(cm) + (size_t)__builtin_popcount(lm);
+    }
+    if (len > 32) {
+      unsigned shift = (unsigned)(64 - len);
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(d + len - 32));
+      uint32_t hi = (uint32_t)_mm256_movemask_epi8(v1) >> shift;
+      if (__builtin_expect(hi == 0, 1)) {
+        units += len - 32;
+      } else {
+        ascii = false;
+        uint32_t cm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(v_neg64, v1)) >> shift;
+        uint32_t lm =
+            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(v1, v_f0), v_f0)) >>
+            shift;
+        units += (len - 32) - (size_t)__builtin_popcount(cm) + (size_t)__builtin_popcount(lm);
+      }
+    }
+    if (all_ascii) *all_ascii = ascii;
+    return units;
+  }
+
+  while (len - i >= 64) {
+    size_t chunk_end = len - 64;
+    size_t max_end = i + 64 * 120;
+    if (chunk_end > max_end) chunk_end = max_end;
+    __m256i acc_cont = v_zero, acc_lead4 = v_zero, any_hi = v_zero;
+    size_t start_i = i;
+    do {
+      __m256i v0 = _mm256_loadu_si256((const __m256i *)(d + i));
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(d + i + 32));
+      __m256i o = _mm256_or_si256(v0, v1);
+      if (__builtin_expect(_mm256_movemask_epi8(o) != 0, 0)) {
+        any_hi = _mm256_or_si256(any_hi, o);
+        acc_cont = _mm256_sub_epi8(acc_cont, _mm256_cmpgt_epi8(v_neg64, v0));
+        acc_cont = _mm256_sub_epi8(acc_cont, _mm256_cmpgt_epi8(v_neg64, v1));
+        acc_lead4 = _mm256_sub_epi8(acc_lead4, _mm256_cmpeq_epi8(_mm256_min_epu8(v0, v_f0), v_f0));
+        acc_lead4 = _mm256_sub_epi8(acc_lead4, _mm256_cmpeq_epi8(_mm256_min_epu8(v1, v_f0), v_f0));
+      }
+      i += 64;
+    } while (i <= chunk_end);
+    units += i - start_i;
+    if (_mm256_movemask_epi8(any_hi)) {
+      ascii = false;
+      __m256i sc = _mm256_sad_epu8(acc_cont, v_zero);
+      __m256i sl = _mm256_sad_epu8(acc_lead4, v_zero);
+      __m128i sc2 = _mm_add_epi64(_mm256_castsi256_si128(sc), _mm256_extracti128_si256(sc, 1));
+      __m128i sl2 = _mm_add_epi64(_mm256_castsi256_si128(sl), _mm256_extracti128_si256(sl, 1));
+      size_t ncont =
+          (size_t)_mm_cvtsi128_si64(sc2) + (size_t)_mm_cvtsi128_si64(_mm_srli_si128(sc2, 8));
+      size_t nlead4 =
+          (size_t)_mm_cvtsi128_si64(sl2) + (size_t)_mm_cvtsi128_si64(_mm_srli_si128(sl2, 8));
+      units = units - ncont + nlead4;
+    }
+  }
+  if (len - i >= 32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(d + i));
+    i += 32;
+    if (__builtin_expect(_mm256_movemask_epi8(v) == 0, 1)) {
+      units += 32;
+    } else {
+      ascii = false;
+      uint32_t cm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(v_neg64, v));
+      uint32_t lm =
+          (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(v, v_f0), v_f0));
+      units += 32 - (size_t)__builtin_popcount(cm) + (size_t)__builtin_popcount(lm);
+    }
+  }
+  if (i < len) {
+    size_t rem = len - i;
+    unsigned shift = (unsigned)(32 - rem);
+    __m256i vt = _mm256_loadu_si256((const __m256i *)(d + len - 32));
+    uint32_t hi = (uint32_t)_mm256_movemask_epi8(vt) >> shift;
+    if (__builtin_expect(hi == 0, 1)) {
+      units += rem;
+    } else {
+      ascii = false;
+      uint32_t cm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(v_neg64, vt)) >> shift;
+      uint32_t lm =
+          (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(vt, v_f0), v_f0)) >>
+          shift;
+      units += rem - (size_t)__builtin_popcount(cm) + (size_t)__builtin_popcount(lm);
+    }
+  }
+  if (all_ascii) *all_ascii = ascii;
+  return units;
+}
+
+SCR_COLD __attribute__((noinline))
+static size_t scr_utf16_units_span_detect(const char *data, size_t len, bool *all_ascii) {
+  int ok = 0;
+  if (__get_cpuid_max(0, NULL) >= 7) {
+    unsigned a, b, c, d;
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c & bit_OSXSAVE) && (c & bit_AVX) && (c & bit_POPCNT)) {
+      unsigned lo, hi;
+      __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+      (void)hi;
+      if ((lo & 6) == 6 && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2)) ok = 1;
+    }
+  }
+  __atomic_store_n(&scr_utf16_avx2_state, ok, __ATOMIC_RELAXED);
+  return ok ? scr_utf16_units_span_avx2(data, len, all_ascii)
+            : scr_utf16_units_span_sse2(data, len, all_ascii);
+}
+
+static size_t scr_utf16_units_span_long(const char *data, size_t len, bool *all_ascii) {
+  int state = __atomic_load_n(&scr_utf16_avx2_state, __ATOMIC_RELAXED);
+  if (__builtin_expect(state > 0, 1)) return scr_utf16_units_span_avx2(data, len, all_ascii);
+  if (state == 0) return scr_utf16_units_span_sse2(data, len, all_ascii);
+  return scr_utf16_units_span_detect(data, len, all_ascii);
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+static inline uint64_t scr_utf16_neon_nibbles(uint8x16_t mask) {
+  return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+}
+
+static inline size_t scr_utf16_neon_count16(uint8x16_t v, unsigned shift, bool *ascii_io) {
+  size_t rem = (size_t)(16u - shift);
+  uint64_t hi = scr_utf16_neon_nibbles(vcgeq_u8(v, vdupq_n_u8(0x80))) >> (shift * 4u);
+  if (__builtin_expect(hi == 0, 1)) return rem;
+  *ascii_io = false;
+  uint64_t cm = scr_utf16_neon_nibbles(vcgtq_s8(vdupq_n_s8(-64), vreinterpretq_s8_u8(v))) >>
+                (shift * 4u);
+  uint64_t lm = scr_utf16_neon_nibbles(vcgeq_u8(v, vdupq_n_u8(0xf0))) >> (shift * 4u);
+  return rem - ((size_t)__builtin_popcountll(cm) >> 2) + ((size_t)__builtin_popcountll(lm) >> 2);
+}
+
+static size_t scr_utf16_units_span_long(const char *data, size_t len, bool *all_ascii) {
+  const uint8_t *d = (const uint8_t *)data;
+  const int8x16_t v_neg64 = vdupq_n_s8(-64);
+  const uint8x16_t v_f0 = vdupq_n_u8(0xf0);
+  const uint8x16_t v_zero = vdupq_n_u8(0);
+  size_t i = 0, units = 0;
+  bool ascii = true;
+  while (len - i >= 32) {
+    size_t chunk_end = len - 32;
+    size_t max_end = i + 32 * 120;
+    if (chunk_end > max_end) chunk_end = max_end;
+    uint8x16_t acc_cont = v_zero, acc_lead4 = v_zero, any_hi = v_zero;
+    size_t start_i = i;
+    do {
+      uint8x16_t v0 = vld1q_u8(d + i);
+      uint8x16_t v1 = vld1q_u8(d + i + 16);
+      uint8x16_t o = vorrq_u8(v0, v1);
+      if (__builtin_expect(vmaxvq_u8(o) >= 0x80, 0)) {
+        any_hi = vorrq_u8(any_hi, o);
+        acc_cont = vsubq_u8(acc_cont, vcgtq_s8(v_neg64, vreinterpretq_s8_u8(v0)));
+        acc_cont = vsubq_u8(acc_cont, vcgtq_s8(v_neg64, vreinterpretq_s8_u8(v1)));
+        acc_lead4 = vsubq_u8(acc_lead4, vcgeq_u8(v0, v_f0));
+        acc_lead4 = vsubq_u8(acc_lead4, vcgeq_u8(v1, v_f0));
+      }
+      i += 32;
+    } while (i <= chunk_end);
+    units += i - start_i;
+    if (vmaxvq_u8(any_hi) >= 0x80) {
+      ascii = false;
+      units = units - (size_t)vaddlvq_u8(acc_cont) + (size_t)vaddlvq_u8(acc_lead4);
+    }
+  }
+  if (len - i >= 16) {
+    units += scr_utf16_neon_count16(vld1q_u8(d + i), 0, &ascii);
+    i += 16;
+  }
+  if (i < len) {
+    size_t rem = len - i;
+    units += scr_utf16_neon_count16(vld1q_u8(d + len - 16), (unsigned)(16 - rem), &ascii);
+  }
+  if (all_ascii) *all_ascii = ascii;
+  return units;
+}
+#elif defined(__wasm_simd128__)
+static inline size_t scr_utf16_wasm_count16(v128_t v, unsigned shift, bool *ascii_io) {
+  uint32_t hi = (uint32_t)wasm_i8x16_bitmask(v) >> shift;
+  size_t rem = (size_t)(16u - shift);
+  if (__builtin_expect(hi == 0, 1)) return rem;
+  *ascii_io = false;
+  uint32_t cm = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_gt(wasm_i8x16_splat(-64), v)) >> shift;
+  uint32_t lm =
+      (uint32_t)wasm_i8x16_bitmask(wasm_u8x16_ge(v, wasm_i8x16_splat((int8_t)0xf0))) >> shift;
+  return rem - (size_t)__builtin_popcount(cm) + (size_t)__builtin_popcount(lm);
+}
+
+static size_t scr_utf16_units_span_long(const char *data, size_t len, bool *all_ascii) {
+  const v128_t v_neg64 = wasm_i8x16_splat(-64);
+  const v128_t v_f0 = wasm_i8x16_splat((int8_t)0xf0);
+  size_t i = 0, units = 0;
+  bool ascii = true;
+  while (len - i >= 32) {
+    v128_t v0 = wasm_v128_load(data + i);
+    v128_t v1 = wasm_v128_load(data + i + 16);
+    if (__builtin_expect(wasm_i8x16_bitmask(wasm_v128_or(v0, v1)) == 0, 1)) {
+      units += 32;
+    } else {
+      ascii = false;
+      uint32_t c0 = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_gt(v_neg64, v0));
+      uint32_t c1 = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_gt(v_neg64, v1));
+      uint32_t l0 = (uint32_t)wasm_i8x16_bitmask(wasm_u8x16_ge(v0, v_f0));
+      uint32_t l1 = (uint32_t)wasm_i8x16_bitmask(wasm_u8x16_ge(v1, v_f0));
+      units += 32 - (size_t)__builtin_popcount(c0) - (size_t)__builtin_popcount(c1) +
+               (size_t)__builtin_popcount(l0) + (size_t)__builtin_popcount(l1);
+    }
+    i += 32;
+  }
+  if (len - i >= 16) {
+    units += scr_utf16_wasm_count16(wasm_v128_load(data + i), 0, &ascii);
+    i += 16;
+  }
+  if (i < len) {
+    size_t rem = len - i;
+    units += scr_utf16_wasm_count16(wasm_v128_load(data + len - 16), (unsigned)(16 - rem), &ascii);
+  }
+  if (all_ascii) *all_ascii = ascii;
+  return units;
+}
+#endif
+
+static size_t scr_utf16_units_span(const char *data, size_t len, bool *all_ascii) {
+#if defined(__SSE2__)
+  if (len >= 32) {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    return scr_utf16_units_span_long(data, len, all_ascii);
+#else
+    return scr_utf16_units_span_sse2(data, len, all_ascii);
+#endif
+  }
+  const unsigned char *d = (const unsigned char *)data;
+  bool ascii = true;
+  if (len >= 16) {
+    __m128i v0 = _mm_loadu_si128((const __m128i *)d);
+    size_t units;
+    if (len == 16) {
+      units = scr_utf16_sse2_count16(v0, 0, &ascii);
+    } else {
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(d + len - 16));
+      if (__builtin_expect(_mm_movemask_epi8(_mm_or_si128(v0, v1)) == 0, 1)) {
+        units = len;
+      } else {
+        units = scr_utf16_sse2_count16(v0, 0, &ascii) +
+                scr_utf16_sse2_count16(v1, (unsigned)(32 - len), &ascii);
+      }
+    }
+    if (all_ascii) *all_ascii = ascii;
+    return units;
+  }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  if (len >= 32) return scr_utf16_units_span_long(data, len, all_ascii);
+  const unsigned char *d = (const unsigned char *)data;
+  bool ascii = true;
+  if (len >= 16) {
+    uint8x16_t v0 = vld1q_u8(d);
+    size_t units;
+    if (len == 16) {
+      units = scr_utf16_neon_count16(v0, 0, &ascii);
+    } else {
+      uint8x16_t v1 = vld1q_u8(d + len - 16);
+      if (__builtin_expect(vmaxvq_u8(vorrq_u8(v0, v1)) < 0x80, 1)) {
+        units = len;
+      } else {
+        units = scr_utf16_neon_count16(v0, 0, &ascii) +
+                scr_utf16_neon_count16(v1, (unsigned)(32 - len), &ascii);
+      }
+    }
+    if (all_ascii) *all_ascii = ascii;
+    return units;
+  }
+#elif defined(__wasm_simd128__)
+  if (len >= 32) return scr_utf16_units_span_long(data, len, all_ascii);
+  const unsigned char *d = (const unsigned char *)data;
+  bool ascii = true;
+  if (len >= 16) {
+    v128_t v0 = wasm_v128_load(d);
+    size_t units;
+    if (len == 16) {
+      units = scr_utf16_wasm_count16(v0, 0, &ascii);
+    } else {
+      v128_t v1 = wasm_v128_load(d + len - 16);
+      if (__builtin_expect(wasm_i8x16_bitmask(wasm_v128_or(v0, v1)) == 0, 1)) {
+        units = len;
+      } else {
+        units = scr_utf16_wasm_count16(v0, 0, &ascii) +
+                scr_utf16_wasm_count16(v1, (unsigned)(32 - len), &ascii);
+      }
+    }
+    if (all_ascii) *all_ascii = ascii;
+    return units;
+  }
+#else
+  const unsigned char *d = (const unsigned char *)data;
+  bool ascii = true;
+#endif
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__SSE2__) || (defined(__ARM_NEON) && defined(__aarch64__)) || defined(__wasm_simd128__))
+  const uint64_t high = UINT64_C(0x8080808080808080), ones = UINT64_C(0x0101010101010101);
+  if (len >= 8) {
+    uint64_t w0, w1;
+    memcpy(&w0, d, 8);
+    size_t units;
+    if (len == 8) {
+      if (__builtin_expect((w0 & high) == 0, 1)) {
+        units = 8;
+      } else {
+        ascii = false;
+        uint64_t cont = (w0 & ~(w0 << 1) & high) >> 7;
+        uint64_t lead4 = (w0 & (w0 << 1) & (w0 << 2) & (w0 << 3) & high) >> 7;
+        units = 8 - (size_t)((cont * ones) >> 56) + (size_t)((lead4 * ones) >> 56);
+      }
+    } else {
+      memcpy(&w1, d + len - 8, 8);
+      if (__builtin_expect(((w0 | w1) & high) == 0, 1)) {
+        units = len;
+      } else {
+        ascii = false;
+        uint64_t cont0 = (w0 & ~(w0 << 1) & high) >> 7;
+        uint64_t lead0 = (w0 & (w0 << 1) & (w0 << 2) & (w0 << 3) & high) >> 7;
+        w1 >>= (16 - len) * 8;
+        uint64_t cont1 = (w1 & ~(w1 << 1) & high) >> 7;
+        uint64_t lead1 = (w1 & (w1 << 1) & (w1 << 2) & (w1 << 3) & high) >> 7;
+        units = len - (size_t)(((cont0 + cont1) * ones) >> 56) +
+                (size_t)(((lead0 + lead1) * ones) >> 56);
+      }
+    }
+    if (all_ascii) *all_ascii = ascii;
+    return units;
+  }
+  if (len >= 4) {
+    uint32_t a, b;
+    memcpy(&a, d, 4);
+    memcpy(&b, d + len - 4, 4);
+    if (__builtin_expect(((a | b) & UINT32_C(0x80808080)) == 0, 1)) {
+      if (all_ascii) *all_ascii = true;
+      return len;
+    }
+  }
+  size_t units = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = d[i];
+    if ((c & 0xC0) == 0x80) continue;
+    if (c >= 0x80) ascii = false;
+    units += c >= 0xF0 ? 2 : 1;
+  }
+  if (all_ascii) *all_ascii = ascii;
+  return units;
+#else
   const uint64_t hibits = 0x8080808080808080ull;
   size_t units = 0, i = 0;
-  bool ascii = true;
   while (i + 8 <= len) {
     uint64_t w;
     memcpy(&w, d + i, 8);
     i += 8;
-    if ((w & hibits) == 0) { /* all ASCII */
+    if ((w & hibits) == 0) {
       units += 8;
       continue;
     }
     ascii = false;
     uint64_t cont = w & ~(w << 1) & hibits;
     uint64_t lead4 = w & (w << 1) & (w << 2) & (w << 3) & hibits;
-    units += 8 - (size_t)__builtin_popcountll(cont) +
-             (size_t)__builtin_popcountll(lead4);
+    units += 8 - (size_t)__builtin_popcountll(cont) + (size_t)__builtin_popcountll(lead4);
   }
   while (i < len) {
     unsigned char c = d[i++];
-    if ((c & 0xC0) == 0x80) continue;  /* continuation byte */
+    if ((c & 0xC0) == 0x80) continue;
     if (c >= 0x80) ascii = false;
     units += c >= 0xF0 ? 2 : 1;
   }
   if (all_ascii) *all_ascii = ascii;
   return units;
+#endif
 }
 
 /* Keep a start anchor, every stride crossed, and an exact final/prefix
@@ -2650,9 +3055,9 @@ static __attribute__((noinline)) void scr_str_short_prove(ScrStr *s) {
  * answer by identity instead of counting again. Immortal strings are
  * shared and may be read-only, so they are never written. */
 static inline size_t scr_str_short_units(ScrStr *s) {
-  size_t units = scr_utf16_units_short(s->data, s->len);
-  if (units == s->len && s->rc != SIZE_MAX && scr_bytes_all_ascii(s->data, s->len))
-    scr_str_short_prove(s);
+  bool ascii = true;
+  size_t units = scr_utf16_units_span(s->data, s->len, &ascii);
+  if (ascii && s->rc != SIZE_MAX) scr_str_short_prove(s);
   return units;
 }
 

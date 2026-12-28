@@ -3083,7 +3083,7 @@ bool scr_buffer_is_ascii(const ScrDyn *input) {
   if (!bytes) return false;
   ScrBytes *view = bytes;
   SCR_BYTES_SNAPSHOT(view);
-  bool result = scr_bytes_ascii_prefix(view->data, view->len) == view->len;
+  bool result = scr_bytes_all_ascii((const char *)view->data, view->len);
   scr_bytes_release(bytes);
   return result;
 }
@@ -3848,7 +3848,7 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
      * bytes. ASCII can borrow storage; other text must preserve that
      * truncation. */
     ScrBytes *narrowed = NULL;
-    if (!scr_str_known_ascii(s) && scr_bytes_ascii_prefix(in, n) != n) {
+    if (!scr_str_known_ascii(s) && !scr_bytes_all_ascii((const char *)in, n)) {
       ScrStr *latin1 = scr_str_new("latin1", 6);
       narrowed = scr_bytes_encode_str(NULL, s, latin1);
       scr_str_release(latin1);

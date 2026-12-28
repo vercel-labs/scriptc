@@ -1,7 +1,12 @@
 #include "scr_runtime.h"
 #include <assert.h>
+#include <fenv.h>
 #include <math.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 long scr_bytes_live_count(void);
 
@@ -348,6 +353,122 @@ void scr_bytes_test_copy_bytes_from(void) {
   scr_bytes_release(u16);
   scr_bytes_release(u8);
   scr_buffer_pool_reset();
+  assert(scr_bytes_live_count() == before);
+}
+
+/* f32 -> Uint8ClampedArray conversion under all four IEEE-754 rounding modes
+ * (explicitly pinning 0.5f -> 0 under FE_UPWARD where an unguarded cvtps2dq
+ * would produce 1), unaligned/overlapping views, and left/right guard pages. */
+void scr_bytes_test_f32_to_u8c_rounding(void) {
+  long before = scr_bytes_live_count();
+  float edges[72];
+  static const float head[] = {
+      -INFINITY, -1e30f, -256.0f, -1.5f, -0.5f, -0.0f, 0.0f,
+      0.49999997f, 0.5f, 0.50000006f, 1.5f, 2.5f, 3.5f, 4.5f,
+      127.5f, 128.5f, 253.5f, 254.5f, 254.999985f, 255.0f, 255.5f,
+      1e30f, INFINITY, NAN, -NAN,
+  };
+  size_t nhead = sizeof head / sizeof head[0];
+  memcpy(edges, head, sizeof head);
+  /* Signaling NaN payload at index 25. */
+  uint32_t snan = 0x7fa00001u;
+  memcpy(&edges[25], &snan, 4);
+  for (size_t i = nhead + 1; i < 72; i++) edges[i] = (float)(i - nhead) + 0.5f;
+
+  static const int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+  int saved_round = fegetround();
+  for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
+    assert(fesetround(modes[m]) == 0);
+    for (size_t n = 0; n <= 72; n++) {
+      ScrBytes *src = scr_bytes_new(SCR_BYTES_F32, n);
+      if (n) memcpy(src->data, edges, n * sizeof(float));
+      ScrBytes *conv = scr_bytes_convert(SCR_BYTES_U8C, src);
+      ScrBytes *dest = scr_bytes_new(SCR_BYTES_U8C, n);
+      scr_bytes_set_from(dest, src, 0);
+      assert(!scr_exc_pending());
+      for (size_t i = 0; i < n; i++) {
+        uint8_t want = (uint8_t)scr_bytes_to_u8_clamp((double)edges[i]);
+        assert(conv->data[i] == want);
+        assert(dest->data[i] == want);
+      }
+      if (n > 8) {
+        assert(conv->data[8] == 0);  /* 0.5f -> 0 under every rounding mode */
+        assert(dest->data[8] == 0);
+      }
+      if (n > 9) assert(conv->data[9] == 1);    /* > 0.5f -> 1 */
+      if (n > 10) assert(conv->data[10] == 2);  /* 1.5f -> 2 */
+      if (n > 11) assert(conv->data[11] == 2);  /* 2.5f -> 2 */
+      if (n > 17) assert(conv->data[17] == 254);/* 254.5f -> 254 */
+      if (n > 23) assert(conv->data[23] == 0);  /* NaN -> 0 */
+      if (n > 25) assert(conv->data[25] == 0);  /* sNaN -> 0 */
+      scr_bytes_release(dest);
+      scr_bytes_release(conv);
+      scr_bytes_release(src);
+    }
+  }
+  assert(fesetround(saved_round) == 0);
+
+  /* Unaligned external Float32Array -> unaligned Uint8ClampedArray (63 elements). */
+  uint8_t raw_src[63 * 4 + 8], raw_dst[63 + 8];
+  memset(raw_dst, 0xaa, sizeof raw_dst);
+  memcpy(raw_src + 1, edges, 63 * sizeof(float));
+  ScrBytes *usrc = external(raw_src + 1, SCR_BYTES_F32, 63);
+  ScrBytes *udst = external(raw_dst + 1, SCR_BYTES_U8C, 63);
+  scr_bytes_set_from(udst, usrc, 0);
+  assert(raw_dst[0] == 0xaa && raw_dst[64] == 0xaa);
+  for (size_t i = 0; i < 63; i++) {
+    assert(raw_dst[1 + i] == (uint8_t)scr_bytes_to_u8_clamp((double)edges[i]));
+  }
+  scr_bytes_release(udst);
+  scr_bytes_release(usrc);
+
+#if defined(__unix__) || defined(__APPLE__)
+  /* Separate left-edge and right-edge guard-page placements for src and dst. */
+  long ps = sysconf(_SC_PAGESIZE);
+  assert(ps > 0);
+  size_t page = (size_t)ps;
+  char *src_reg = mmap(NULL, page * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *dst_reg = mmap(NULL, page * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(src_reg != MAP_FAILED && dst_reg != MAP_FAILED);
+  assert(mprotect(src_reg, page, PROT_NONE) == 0 && mprotect(src_reg + page * 2, page, PROT_NONE) == 0);
+  assert(mprotect(dst_reg, page, PROT_NONE) == 0 && mprotect(dst_reg + page * 2, page, PROT_NONE) == 0);
+  uint8_t *srw = (uint8_t *)(src_reg + page);
+  uint8_t *drw = (uint8_t *)(dst_reg + page);
+  for (size_t n = 0; n <= 100; n++) {
+    /* Left-edge: starts at byte 0 after leading PROT_NONE page. */
+    for (size_t i = 0; i < n; i++) {
+      float v = (float)(i % 256) + 0.5f;
+      memcpy(srw + i * 4, &v, 4);
+    }
+    ScrBytes *ls = external(srw, SCR_BYTES_F32, n);
+    ScrBytes *ld = external(drw, SCR_BYTES_U8C, n);
+    scr_bytes_set_from(ld, ls, 0);
+    for (size_t i = 0; i < n; i++) {
+      float v = (float)(i % 256) + 0.5f;
+      assert(drw[i] == (uint8_t)scr_bytes_to_u8_clamp((double)v));
+    }
+    scr_bytes_release(ld);
+    scr_bytes_release(ls);
+
+    /* Right-edge: ends flush against trailing PROT_NONE page. */
+    uint8_t *sp = srw + page - n * 4;
+    uint8_t *dp = drw + page - n;
+    for (size_t i = 0; i < n; i++) {
+      float v = (float)(i % 256) + 0.5f;
+      memcpy(sp + i * 4, &v, 4);
+    }
+    ScrBytes *rs = external(sp, SCR_BYTES_F32, n);
+    ScrBytes *rd = external(dp, SCR_BYTES_U8C, n);
+    scr_bytes_set_from(rd, rs, 0);
+    for (size_t i = 0; i < n; i++) {
+      float v = (float)(i % 256) + 0.5f;
+      assert(dp[i] == (uint8_t)scr_bytes_to_u8_clamp((double)v));
+    }
+    scr_bytes_release(rd);
+    scr_bytes_release(rs);
+  }
+  assert(munmap(src_reg, page * 3) == 0 && munmap(dst_reg, page * 3) == 0);
+#endif
   assert(scr_bytes_live_count() == before);
 }
 

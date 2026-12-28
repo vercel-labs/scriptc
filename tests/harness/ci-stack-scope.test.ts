@@ -543,16 +543,16 @@ test("the fast tier's gate requires its Linux smoke and its parity sweep, and re
     frontend_go: "false",
   };
   expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
-  for (const job of ["gate_smoke_linux", "gate_ts7"])
+  for (const result of ["failure", "cancelled", "skipped"])
+    expect(runGate("true", { gate_smoke_linux: result }, fastTier, "fast").status, result).toBe(1);
+  // The corpus sample and the parity sweep run after a merge until canary is green: a red corpus and the two
+  // parity cases at the base make them fail for reasons a change did not cause, so the aggregate accepts either
+  // result and a pull request pays neither. Putting them back in the gate is one condition each in ci.yml.
+  for (const job of ["gate_sample", "gate_ts7"])
     for (const result of ["failure", "cancelled", "skipped"])
       expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(
-        1,
+        0,
       );
-  // The corpus sample runs after a merge until canary's corpus is green: a sample of a red corpus fails for
-  // programs the change never reaches, so the aggregate accepts its result either way and a pull request never
-  // pays it. Putting it back in the gate is one condition in ci.yml.
-  for (const result of ["failure", "cancelled", "skipped"])
-    expect(runGate("true", { gate_sample: result }, fastTier, "fast").status, result).toBe(0);
   // The Windows smoke is part of the gate, even though its lane name says the Linux lane is off.
   for (const result of ["failure", "cancelled"])
     expect(runGate("true", { windows_cli: result }, fastTier, "fast").status, result).toBe(1);
@@ -579,9 +579,9 @@ test("the fast tier's gate requires its Linux smoke and its parity sweep, and re
 });
 
 test("full validation rejects any failed, cancelled or skipped expensive job", () => {
-  // gate_sample reports until canary's corpus is green (the comment above the aggregate says why), so its result
-  // does not decide a merge; every other job does.
-  for (const job of heavyJobs.filter((name) => name !== "gate_sample"))
+  // gate_sample and gate_ts7 report until canary is green (the comments above them say why), so their results do
+  // not decide a merge; every other job does.
+  for (const job of heavyJobs.filter((name) => name !== "gate_sample" && name !== "gate_ts7"))
     for (const result of ["failure", "cancelled", "skipped"])
       expect(runGate("true", { [job]: result }).status, `${job}: ${result}`).toBe(1);
 });

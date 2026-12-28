@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { corpusModuleIndex } from "../../scripts/ci-fast-tests.mjs";
 import { GATE_SAMPLE_SIZE, stratifiedSample } from "../../scripts/ci/gate-sample.mjs";
-import { changedPrograms, gateCorpus } from "../../scripts/ci/gate-tests.mjs";
+import { readFileSync } from "node:fs";
+import { changedPrograms, gateCorpus, parityReasons } from "../../scripts/ci/gate-tests.mjs";
 
 const costs = (program: string) => Number.parseInt(program.split("-")[1]!, 10);
 
@@ -77,4 +78,51 @@ test("the gate's corpus is the sample plus what the diff reaches, sorted and uni
   expect(withHttp).toEqual([...plain, ...withHttp.filter((p) => !plain.includes(p))].sort());
   // The default size is the gate's published sample.
   expect(GATE_SAMPLE_SIZE).toBe(600);
+});
+
+test("the parity sweep runs for the manifests and configs that hold a build command", () => {
+  // The command pnpm test:ts7 guards is declared in a package's own manifest, at any depth, and its TypeScript
+  // configuration sits beside it: a change confined to one of those still moves what the sweep exists to check.
+  for (const path of [
+    "package.json",
+    "packages/compiler/package.json",
+    "packages/cli/package.json",
+    "packages/runtime-linux-x64-gnu/package.json",
+    "docs/package.json",
+    "tsconfig.base.json",
+    "packages/compiler/tsconfig.json",
+    "packages/cli/tsconfig.native.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "vitest.config.ts",
+    ".github/workflows/ci.yml",
+    "scripts/ci/gate-tests.mjs",
+  ])
+    expect(parityReasons([path]), path).toEqual([path]);
+  // Ordinary source, fixtures and docs do not: the post-merge sweep covers those.
+  for (const path of [
+    "packages/compiler/src/frontend/index.ts",
+    "packages/compiler/test/ts7/order-parity.test.ts",
+    "tests/corpus/http-client-finished-flag.ts",
+    "docs/content/docs/limitations.mdx",
+    "packages/compiler/package.json.bak",
+  ])
+    expect(parityReasons([path]), path).toEqual([]);
+  // The list is what the diff lists, in order, and only those.
+  expect(
+    parityReasons([
+      "packages/cli/src/main.ts",
+      "packages/cli/package.json",
+      ".github/workflows/ci.yml",
+    ]),
+  ).toEqual(["packages/cli/package.json", ".github/workflows/ci.yml"]);
+});
+
+test("the gate asks the script which paths need the sweep, rather than carrying its own pattern", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  expect(workflow).toContain("scripts/ci/gate-tests.mjs --parity-plan");
+  expect(workflow).toContain("steps.select.outputs.needs_parity == 'true'");
+  // One place decides: a copy of the pattern in the workflow could drift from the script's.
+  expect(workflow).not.toContain("tsconfig[^/]*");
+  expect(workflow).not.toContain("pnpm-workspace");
 });

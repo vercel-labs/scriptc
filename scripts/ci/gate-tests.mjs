@@ -59,6 +59,21 @@ export function gateCorpus({ changed = [], size = GATE_SAMPLE_SIZE } = {}) {
   return [...new Set([...sample, ...adjacent])].sort();
 }
 
+/**
+ * The paths whose change can move a build command, so the gate's parity sweep has to run: `pnpm test:ts7` checks
+ * that each package declares the exact build command, and the manifests and configs below are where that command
+ * lives. A package's own `package.json` counts wherever it is, and so does any `tsconfig`; the workspace's lockfile,
+ * its TypeScript and Vitest configs, the CI itself and the scripts it runs count at the root, which is where they
+ * are.
+ */
+export const PARITY_PATH =
+  /(^|\/)(package\.json|tsconfig[^/]*\.json)$|^(pnpm-lock\.yaml|pnpm-workspace\.yaml|vitest\.config\.ts|\.github\/|scripts\/)/;
+
+/** The changed paths that make the parity sweep necessary, in the order the diff lists them. */
+export function parityReasons(paths) {
+  return paths.filter((path) => PARITY_PATH.test(path));
+}
+
 function gitDiff(base, head) {
   return execFileSync("git", ["diff", "--name-only", "--no-color", `${base}...${head}`], {
     cwd: repoRoot,
@@ -76,6 +91,22 @@ function main() {
     const index = argv.indexOf(`--${name}`);
     return index === -1 ? fallback : argv[index + 1];
   };
+  const parityPlan = option("parity-plan", undefined);
+  if (parityPlan !== undefined) {
+    const paths = readFileSync(parityPlan, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "");
+    const reasons = parityReasons(paths);
+    if (argv.includes("--github-output") && process.env.GITHUB_OUTPUT)
+      appendFileSync(process.env.GITHUB_OUTPUT, `needs_parity=${reasons.length > 0}\n`);
+    console.log(
+      reasons.length > 0
+        ? `The parity sweep runs: ${reasons.join(", ")}`
+        : "No build command, toolchain config or CI file changed: the post-merge sweep covers the parity fixtures.",
+    );
+    return;
+  }
   const changedFile = option("changed", undefined);
   const changed =
     changedFile === undefined

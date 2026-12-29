@@ -491,7 +491,7 @@ jobs:
   # its own 30-minute timeout). Both platforms are covered by the post-merge tiers and the nightly.
   gate_smoke_linux:
     needs: [validation_scope, lanes, code_quality, native_linux]
-    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.validation_scope.outputs.tier == 'fast' }}
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.fast == 'true' }}
     name: test (Linux, smoke)
     runs-on: ubuntu-24.04
     timeout-minutes: 20

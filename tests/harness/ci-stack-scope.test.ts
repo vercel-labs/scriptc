@@ -288,9 +288,7 @@ test("a push to main runs the global lanes the gate leaves out, and merging star
   expect(workflow.jobs.ts7_parity!.if).toContain(full);
   // The gate's own job is the pull request's fast tier's, and a full run leaves it off. The corpus sample and the
   // parity sweep report on a push instead, until canary's corpus and its two parity cases are green.
-  expect(workflow.jobs.gate_smoke_linux!.if).toContain(
-    "needs.validation_scope.outputs.tier == 'fast'",
-  );
+  expect(workflow.jobs.gate_smoke_linux!.if).toContain("needs.lanes.outputs.fast == 'true'");
   for (const name of ["gate_sample", "gate_ts7"])
     expect(workflow.jobs[name]!.if, name).toContain("needs.lanes.outputs.post == 'true'");
   for (const name of ["gate_smoke_linux", "gate_sample", "gate_ts7"])

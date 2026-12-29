@@ -721,10 +721,13 @@ test("pushes to main and merge queue groups run every lane except macos, and the
 });
 
 test("a pull request's fast tier turns every lane off and runs the fast tests", () => {
-  // The self-build is the one lane the fast tier may turn on: it follows the
-  // pull request's own diff, which this harness may or may not resolve
-  // (ci.yml reads it directly). Every other lane is off and the fast tests
-  // run either way.
+  // Four lanes follow the pull request's own diff, which this harness may or
+  // may not resolve: the self-build reads it in ci.yml, and the IR-contract and
+  // frontend lanes come from the base selector's path rules. They are asserted
+  // to be a boolean, never to a value, because the value is a fact about the
+  // diff - a pull request that touches those paths legitimately turns them on,
+  // and one that does not leaves them off. Every other lane is off here and the
+  // fast tests run either way.
   const outputs = Object.fromEntries(
     runLanes("pull_request", "fast")
       .trim()
@@ -738,15 +741,13 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
     bootstrap: "false",
     profile: "false",
     islands: "false",
-    ir_contract: "false",
-    frontend_python: "false",
-    frontend_go: "false",
     macos_smoke: "false",
     fast: "true",
     queue: "false",
     post: "false",
   });
-  expect(["true", "false"]).toContain(outputs.self_build);
+  for (const lane of ["self_build", "ir_contract", "frontend_python", "frontend_go"])
+    expect(["true", "false"], lane).toContain(outputs[lane]);
   // Its expensive tier is a dispatch on the pull request's branch, which selects lanes as the pull request would.
   const step = workflow.jobs["lanes"]!.steps.find((candidate) => candidate.id === "lanes")!;
   expect(step.env!["EVENT"]).toBe("${{ inputs.pr != '' && 'pull_request' || github.event_name }}");

@@ -129,7 +129,7 @@ test("every request writes one green tag and nothing else", () => {
 });
 
 test("a passing canary push moves the green-canary tag; a failing or non-push run never does", () => {
-  // The CI run on a canary push moves the tag; a pull request's or merge queue's run never does, and a push's
+  // The CI run on a canary push moves the tag; a pull request's run never does, and a push's
   // run is not cancelled by the other branch's (ci.yml's per-branch pre-merge groups).
   expect(workflow.on.workflow_run).toEqual({
     workflows: ["CI"],

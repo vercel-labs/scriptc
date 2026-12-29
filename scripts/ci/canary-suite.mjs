@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// The canary tier's extra tests: the suites that run on a push to canary, in its merge queue and after it merges,
-// on top of the fast tier's change-selected tests. They are the compiler source-rule and snapshot suites, plus the
+// The canary tier's extra tests: the suites that run on a push to canary, on top of the fast tier's
+// change-selected tests and the gate. They are the compiler source-rule and snapshot suites, plus the
 // tests of the CI scripts themselves, which snapshot and validate this workflow.
 //
 // The workflow calls `node scripts/ci/canary-suite.mjs --shards 4`; anyone checking a change against canary's tier
@@ -52,7 +52,6 @@ export const CANARY_SUITES = [
   "tests/harness/ci-test-plan.test.ts",
   "tests/harness/ci-bisect.test.ts",
   "tests/harness/ci-green-tag.test.ts",
-  "tests/harness/ci-queue-tests.test.ts",
   "tests/harness/ci-review-gate.test.ts",
   "tests/harness/ci-canary-suite.test.ts",
 ];

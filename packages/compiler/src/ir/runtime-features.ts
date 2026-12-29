@@ -593,6 +593,7 @@ const DYN_INVOKE_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.builtinMethod",
   "dyn.builtinMethodValue",
   "dyn.stdlibPrototype",
+  "dyn.typedArrayPrototype",
   "dyn.dataViewPrototype",
   "dyn.defineProperty",
   "dyn.reflectDefineProperty",

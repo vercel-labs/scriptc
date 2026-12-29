@@ -2470,9 +2470,12 @@ function lowerNetServerMethodCall(
       );
       for (let i = count - 1; i >= 3; i--)
         fence = afterIgnoredListenArg(lowerer, lowerer.lowerExprExpecting(nodes[i]!, DYN), fence);
+      const argc = numLit(count, loc);
       return listenResult(
         cb === null ? "net.listenDyn" : "net.listenDynCb",
-        cb === null ? [receiver, ...positional, fence] : [receiver, ...positional, cb, fence],
+        cb === null
+          ? [receiver, ...positional, argc, fence]
+          : [receiver, ...positional, argc, cb, fence],
       );
     };
     if (args.length > 4) {
@@ -9061,11 +9064,42 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
     const optsSlot = lowerer.declareHiddenLocal("%tlsOpts", DYN);
     const args: IrExpr[] = [duplex, varRef(optsSlot.id, DYN, loc)];
     if (ctx !== null) args.push(ctx);
-    if (cb !== null) args.push(cb);
+    if (cb === null)
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: optsSlot.id, init: opts, loc }],
+        result: { kind: "libCall", fn, args, type: NETSOCKET_T, loc },
+        type: NETSOCKET_T,
+        loc,
+      };
+    // The callback rides the socket's own 'secureConnect' registration, the
+    // same list the program's own listeners use: Node registers the callback
+    // the call was given as the first of those listeners, and it has to fire
+    // there rather than on the transport's connect list.
+    const sockSlot = lowerer.declareHiddenLocal("%tlsSock", NETSOCKET_T);
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: optsSlot.id, init: opts, loc }],
-      result: { kind: "libCall", fn, args, type: NETSOCKET_T, loc },
+      stmts: [
+        { kind: "varDecl", localId: optsSlot.id, init: opts, loc },
+        {
+          kind: "varDecl",
+          localId: sockSlot.id,
+          init: { kind: "libCall", fn: fn.replace(/Cb$/, ""), args, type: NETSOCKET_T, loc },
+          loc,
+        },
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "tls.sockOnSecureConnect",
+            args: [varRef(sockSlot.id, NETSOCKET_T, loc), cb, boolLit(false, loc)],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      result: varRef(sockSlot.id, NETSOCKET_T, loc),
       type: NETSOCKET_T,
       loc,
     };

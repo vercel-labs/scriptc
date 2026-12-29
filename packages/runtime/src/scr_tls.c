@@ -8171,7 +8171,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   } else if (duplex != NULL) {
     /* the same form with the stream the lowering passed apart (a literal's
      * socket member cannot ride the checked-dynamic record) */
-    wrap_duplex = duplex;
+    wrap_duplex = scr_stream_retain(duplex); /* the linked socket owns it */
     s = scr_net_sock_new_linked();
   } else if (unix_path != NULL) {
     /* the Unix-socket TLS client: the same wrap over a path dial */

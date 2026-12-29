@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/tls-duplex-callback.ts"
+ ],
+ "diags": []
+}

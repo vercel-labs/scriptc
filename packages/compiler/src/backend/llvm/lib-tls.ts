@@ -226,11 +226,18 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
     case "tls.connectSocketDuplex":
       return finishRuntimeCall(host, e, "scr_tls_connect_linked", [a[0]!, a[1]!, ptr(), ptr()]);
     case "tls.connectSocketDuplexCb":
-      return finishRuntimeCall(host, e, "scr_tls_connect_linked", [a[0]!, a[1]!, a[2]!, ptr()]);
+      return finishRuntimeCall(host, e, "scr_tls_connect_linked", [
+        a[0]!,
+        a[1]!,
+        a[2]!,
+        ptr(),
+      ]);
     case "tls.connectSocketDuplexCtx":
       return finishRuntimeCall(host, e, "scr_tls_connect_linked", [a[0]!, a[1]!, ptr(), a[2]!]);
     case "tls.connectSocketDuplexCtxCb":
-      return finishRuntimeCall(host, e, "scr_tls_connect_linked", a);
+      /* the libcall carries (stream, options, context, callback); the runtime
+       * takes (stream, options, callback, context) */
+      return finishRuntimeCall(host, e, "scr_tls_connect_linked", [a[0]!, a[1]!, a[3]!, a[2]!]);
     case "tls.wrapSocketDuplex":
       return finishRuntimeCall(host, e, "scr_tls_wrap_duplex", [a[0]!, a[1]!, ptr()]);
     case "tls.wrapSocketDuplexCtx":

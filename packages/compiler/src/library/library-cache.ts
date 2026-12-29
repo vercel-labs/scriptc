@@ -103,6 +103,8 @@ export interface EarlyLibraryNativeFeatures {
   recordSourceGet?: boolean;
   /** Captured stack frames (scr_traceback.c). */
   tracebacks?: boolean;
+  /** Code-point and raw-byte string operations (scr_str_cp.c). */
+  stringCodepoints?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
   /** The program reads process.features, so the archive carries the flags

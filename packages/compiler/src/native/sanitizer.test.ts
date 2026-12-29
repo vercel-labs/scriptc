@@ -43,6 +43,7 @@ const features = {
   ints: false,
   recordSourceGet: false,
   tracebacks: false,
+  stringCodepoints: false,
   floatDigits: false,
   arrJoinStr: false,
   eventsOnceSignal: false,

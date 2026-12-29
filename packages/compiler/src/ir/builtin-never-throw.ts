@@ -45,8 +45,8 @@ import { seaNeverThrow } from "./builtin-never-throw/sea.js";
 import { sourceMapNeverThrow } from "./builtin-never-throw/sourceMap.js";
 import { sqliteNeverThrow } from "./builtin-never-throw/sqlite.js";
 import { statWatcherNeverThrow } from "./builtin-never-throw/statWatcher.js";
-import { streamNeverThrow } from "./builtin-never-throw/stream.js";
 import { strNeverThrow } from "./builtin-never-throw/str.js";
+import { streamNeverThrow } from "./builtin-never-throw/stream.js";
 import { teNeverThrow } from "./builtin-never-throw/te.js";
 import { testNeverThrow } from "./builtin-never-throw/test.js";
 import { textNeverThrow } from "./builtin-never-throw/text.js";
@@ -122,8 +122,8 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...sourceMapNeverThrow,
   ...sqliteNeverThrow,
   ...statWatcherNeverThrow,
-  ...streamNeverThrow,
   ...strNeverThrow,
+  ...streamNeverThrow,
   ...teNeverThrow,
   ...testNeverThrow,
   ...textNeverThrow,

@@ -1,4 +1,4 @@
-import { arrayOf, BOOL, DYN, F64, STRING } from "../ir.js";
+import { arrayOf, BOOL, BYTES_U8, DYN, F64, STRING } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The str builtin call slots. */
@@ -6,6 +6,21 @@ export const strSignatures = defineLibFnSignatures({
   /** `a.localeCompare(b)`: -1/0/1 in Node's root-locale collation for
    * Latin-script text (scr_str_locale_compare). Never throws. */
   "str.localeCompare": { argTypes: [STRING, STRING], result: F64 },
+  /** Code-point and raw-byte string operations (scr_str_cp.c) for producers
+   * whose strings are UTF-8 code-point based. Out-of-range reads answer the
+   * documented sentinel; none of them throw. */
+  "str.cmpBytes": { argTypes: [STRING, STRING], result: F64 },
+  "str.cpLen": { argTypes: [STRING], result: F64 },
+  "str.cpAtIndex": { argTypes: [STRING, F64], result: STRING },
+  "str.cpCodeAtIndex": { argTypes: [STRING, F64], result: F64 },
+  "str.cpSlice": { argTypes: [STRING, F64, F64], result: STRING },
+  "str.cpIndexOf": { argTypes: [STRING, STRING, F64], result: F64 },
+  "str.fromCodePoint": { argTypes: [F64], result: STRING },
+  "str.byteAt": { argTypes: [STRING, F64], result: F64 },
+  "str.byteSlice": { argTypes: [STRING, F64, F64], result: STRING },
+  "str.runeAtByte": { argTypes: [STRING, F64], result: F64 },
+  "str.fromBytesRaw": { argTypes: [BYTES_U8], result: STRING },
+  "str.toBytesRaw": { argTypes: [STRING], result: BYTES_U8 },
   /** Annex B substr(start, length) with start ToNumber'd and length's
    * presence; never throws. */
   "str.substr": { argTypes: [STRING, F64, F64, BOOL], result: STRING },

@@ -2672,6 +2672,25 @@ const RUNTIME_FEATURE_RULES = {
    * never emits either, so no TypeScript program turns this on and no
    * default runtime object changes. */
   ints: rule({ prefixes: ["int."], types: ["i64", "u64"] }),
+  /** Code-point and raw-byte string operations for external producers
+   * (scr_str_cp.c): the twelve str code-point and byte calls. Absent for
+   * every TypeScript program, which uses the UTF-16 string surface. */
+  stringCodepoints: rule({
+    fns: [
+      "str.cmpBytes",
+      "str.cpLen",
+      "str.cpAtIndex",
+      "str.cpCodeAtIndex",
+      "str.cpSlice",
+      "str.cpIndexOf",
+      "str.fromCodePoint",
+      "str.byteAt",
+      "str.byteSlice",
+      "str.runeAtByte",
+      "str.fromBytesRaw",
+      "str.toBytesRaw",
+    ],
+  }),
   /** Captured stack frames for producer entry wrappers (scr_traceback.c):
    * the traceback.capture call. Absent for every TypeScript program, whose
    * stacks arrive through Error.stack and util.getCallSites. */
@@ -3810,6 +3829,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBufferMembers: false,
     genReceiver: false,
     ints: false,
+    stringCodepoints: false,
     tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,

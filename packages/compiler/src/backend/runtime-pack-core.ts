@@ -139,6 +139,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   genReceiver: boolean;
   ints: boolean;
   recordSourceGet: boolean;
+  stringCodepoints: boolean;
   tracebacks: boolean;
   floatDigits: boolean;
   arrJoinStr: boolean;
@@ -478,6 +479,7 @@ export function effectiveRuntimeFeatures(
     genReceiver: features.genReceiver === true,
     ints: features.ints === true,
     recordSourceGet: features.recordSourceGet === true,
+    stringCodepoints: features.stringCodepoints === true,
     tracebacks: features.tracebacks === true,
     floatDigits: features.floatDigits === true,
     arrJoinStr: features.arrJoinStr === true,

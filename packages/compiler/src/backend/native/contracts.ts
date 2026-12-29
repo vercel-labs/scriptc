@@ -215,6 +215,8 @@ export interface CcOptions {
   /** A kept-source read of a record-to-record conversion: compiles
    * scr_record_source_get.c. */
   recordSourceGet?: boolean;
+  /** Code-point and raw-byte string operations (scr_str_cp.c). */
+  stringCodepoints?: boolean;
   /** Captured stack frames (scr_traceback.c). */
   tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
@@ -652,6 +654,8 @@ export interface LibArchiveOptions {
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;
+  /** Code-point and raw-byte string operations (scr_str_cp.c). */
+  stringCodepoints?: boolean;
   /** Captured stack frames (scr_traceback.c). */
   tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */

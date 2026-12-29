@@ -826,7 +826,13 @@ async function bundledPlanFor(
   // driver under auto; a forced link reports the helper it needs instead.
   if (refusal === null && !(await resolveNativeHelperSupportsLinks(plan.target)))
     refusal = "the LLVM helper in this installation has no in-process linker; reinstall scriptc";
-  const decision = useBundledLinker({ env: process.env, refusal });
+  // The plan's driver flags carry the Node-API export request (`-Wl,--export-dynamic-symbol=napi_*`),
+  // which a bundled link has to honour because it builds its own argument list.
+  const napi = plan.driverFlags.some((flag) => flag.includes("export-dynamic-symbol=napi_"));
+  const driverFound =
+    explicitLinker !== undefined ||
+    resolveCommandFile(plan.target.defaultLinker, process.env) !== null;
+  const decision = useBundledLinker({ env: process.env, driverFound, refusal });
   if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
   if (!decision.bundled || stagedSysroot === undefined) return null;
   return bundledLinkPlan({
@@ -846,12 +852,7 @@ async function bundledPlanFor(
       ? { windowsSubsystem: "gui" as const }
       : {}),
     ...(symbolOrderingFile === null ? {} : { symbolOrderingFile }),
-    // The plan's driver flags carry the Node-API export request from the pack's `napi`
-    // feature (`-Wl,--export-dynamic-symbol=napi_*`); a bundled link builds its own argument
-    // list, so it has to repeat it or a dlopen'd addon cannot resolve the ABI.
-    ...(plan.driverFlags.some((flag) => flag.includes("export-dynamic-symbol=napi_"))
-      ? { napi: true }
-      : {}),
+    ...(napi ? { napi: true } : {}),
   });
 }
 

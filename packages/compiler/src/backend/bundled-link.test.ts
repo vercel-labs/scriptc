@@ -122,6 +122,22 @@ describe("bundled ELF link plans", () => {
     expect(dev.args).not.toContain("--strip-debug");
   });
 
+  test("a Node-API program keeps the addon ABI in the dynamic symbol table", () => {
+    const plan = bundledLinkPlan(options({ napi: true }));
+    expect(plan.args).toContain("--export-dynamic-symbol=napi_*");
+    expect(plan.args).toContain("--export-dynamic-symbol=node_api_*");
+    // A musl link is static and refuses Node-API addons before it gets here, so it exports nothing.
+    const staticPlan = bundledLinkPlan(
+      options({
+        target: LINUX_X64_MUSL_TARGET,
+        sysroot: muslSysroot,
+        systemLibraries: ["m"],
+        napi: true,
+      }),
+    );
+    expect(staticPlan.args.some((arg) => arg.startsWith("--export-dynamic-symbol="))).toBe(false);
+  });
+
   test("huge text, strip and profile layout keep the driver's flags", () => {
     const plan = bundledLinkPlan(options({ hugeText: true, strip: true, profileLayout: true }));
     expect(plan.args).toContain("-z");
@@ -286,16 +302,14 @@ describe("bundled link refusals", () => {
 });
 
 describe("choosing the bundled linker", () => {
-  test("auto links with the helper whenever the pack can serve the link", () => {
+  test("auto uses the driver when it exists and the helper when it does not", () => {
     expect(bundledLinkerMode({})).toBe("auto");
-    expect(useBundledLinker({ env: {}, refusal: null })).toEqual({
-      bundled: true,
+    expect(useBundledLinker({ env: {}, driverFound: true, refusal: null })).toEqual({
+      bundled: false,
       error: null,
     });
-    // A link the pack cannot serve keeps the driver, which reports its own
-    // problem when it cannot run either.
-    expect(useBundledLinker({ env: {}, refusal: "no sysroot" })).toEqual({
-      bundled: false,
+    expect(useBundledLinker({ env: {}, driverFound: false, refusal: null })).toEqual({
+      bundled: true,
       error: null,
     });
   });
@@ -303,27 +317,36 @@ describe("choosing the bundled linker", () => {
   test("1 forces the helper and 0 turns it off", () => {
     expect(bundledLinkerMode({ SCRIPTC_BUNDLED_LINKER: "1" })).toBe("force");
     expect(bundledLinkerMode({ SCRIPTC_BUNDLED_LINKER: "0" })).toBe("off");
-    expect(useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "1" }, refusal: null }).bundled).toBe(
-      true,
-    );
-    expect(useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "0" }, refusal: null }).bundled).toBe(
-      false,
-    );
+    expect(
+      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "1" }, driverFound: true, refusal: null })
+        .bundled,
+    ).toBe(true);
+    expect(
+      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "0" }, driverFound: false, refusal: null })
+        .bundled,
+    ).toBe(false);
   });
 
   test("a forced link that the pack cannot serve says why", () => {
     const decision = useBundledLinker({
       env: { SCRIPTC_BUNDLED_LINKER: "1" },
+      driverFound: false,
       refusal: "the pack has no sysroot",
     });
     expect(decision.bundled).toBe(false);
     expect(decision.error).toMatch(/the pack has no sysroot/);
+    // An automatic link keeps the driver's own error instead.
+    expect(useBundledLinker({ env: {}, driverFound: false, refusal: "no sysroot" })).toEqual({
+      bundled: false,
+      error: null,
+    });
   });
 
   test("an unknown setting is refused", () => {
     expect(bundledLinkerMode({ SCRIPTC_BUNDLED_LINKER: "yes" })).toBe(null);
     expect(
-      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "yes" }, refusal: null }).error,
+      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "yes" }, driverFound: true, refusal: null })
+        .error,
     ).toMatch(/auto, 1 or 0/);
   });
 });

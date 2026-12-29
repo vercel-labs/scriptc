@@ -142,7 +142,9 @@ export function bundledLinkPlan(options: BundledLinkOptions): BundledLinkPlan {
   // A program that loads an addon exports that ABI from its dynamic symbol
   // table even though no program object references it, so --gc-sections does
   // not drop it: the flags are the driver path's without the `-Wl,` prefix.
-  args.push(...executableNapiBundledArgs(target.platform, options.napi === true));
+  // A musl link is static and refuses Node-API addons before it gets here.
+  if (options.napi === true && !musl)
+    args.push(...executableNapiBundledArgs(target.platform, options.napi === true));
   if (options.symbolOrderingFile !== undefined)
     args.push(`--symbol-ordering-file=${options.symbolOrderingFile}`, "--no-warn-symbol-ordering");
   if (options.hugeText === true) args.push("-z", "max-page-size=0x200000");
@@ -198,17 +200,19 @@ export function bundledLinkerMode(env: NodeJS.ProcessEnv): BundledLinkerMode | n
  * could not run (null when it can). The bundled linker is the default: auto
  * uses it whenever the pack can serve the link and a compiler driver only for
  * a link the pack cannot serve. */
-export function useBundledLinker(options: { env: NodeJS.ProcessEnv; refusal: string | null }): {
-  bundled: boolean;
-  error: string | null;
-} {
+export function useBundledLinker(options: {
+  env: NodeJS.ProcessEnv;
+  driverFound: boolean;
+  refusal: string | null;
+}): { bundled: boolean; error: string | null } {
   const mode = bundledLinkerMode(options.env);
   if (mode === null)
     return {
       bundled: false,
       error: "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0",
     };
-  if (mode === "off") return { bundled: false, error: null };
+  if (mode === "off" || (mode === "auto" && options.driverFound))
+    return { bundled: false, error: null };
   if (options.refusal !== null)
     return {
       bundled: false,

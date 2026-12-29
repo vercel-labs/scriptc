@@ -937,7 +937,11 @@ export class NativeCompiler {
         )
           refusal =
             "the LLVM helper in this installation has no in-process linker; reinstall scriptc";
-        const decision = useBundledLinker({ env: process.env, refusal });
+        const decision = useBundledLinker({
+          env: process.env,
+          driverFound: resolveCommandFile(toolchain.linker) !== null,
+          refusal,
+        });
         if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
         bundled = decision.bundled;
       }

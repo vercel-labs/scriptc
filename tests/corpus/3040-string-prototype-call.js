@@ -68,3 +68,17 @@ try {
 } catch (error) {
   console.log(dynamicTrace, extraTrace, error.message);
 }
+
+// Saving the method routes the call through the runtime's prototype dispatcher.
+const code = String.prototype.charCodeAt;
+console.log(code.call("abc", 0), code.call("abc"), code.call("abc", "1.9"));
+console.log(code.call("abc", -1), code.call("", 0), code.call("abc", Infinity));
+console.log(code.call("🐈", 0), code.call("🐈", 1), code.call(123, 2));
+const text = { toString() { console.log("receiver"); return "abc"; } };
+const index = { valueOf() { console.log("index"); return 2; } };
+console.log(code.call(text, index));
+try {
+  code.call("abc", Symbol());
+} catch (error) {
+  console.log(error.name);
+}

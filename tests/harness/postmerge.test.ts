@@ -125,8 +125,13 @@ test("every workflow the post-merge lanes call takes a ref and checks it out", (
         expect(job.with?.ref, `${path} ${name}`).toBe("${{ inputs.ref }}");
         continue;
       }
-      // A pull request's fast tier checks out the pull request; a post-merge call turns that tier off.
-      if (job.if?.includes("needs.lanes.outputs.fast == 'true'")) continue;
+      // A pull request's fast tier checks out the pull request, and the report-only jobs check out the commit under
+      // test; a post-merge call turns all of them off, so their checkout ref is not the one it would pass.
+      if (
+        job.if?.includes("needs.lanes.outputs.fast == 'true'") ||
+        job.if?.includes("needs.lanes.outputs.post == 'true'")
+      )
+        continue;
       for (const step of job.steps ?? []) {
         if (!step.uses?.startsWith("actions/checkout@")) continue;
         // The lane selector's checkout runs on pull requests alone, at the pull request's head.
@@ -191,6 +196,8 @@ const unprobed: Record<string, string> = {
   "cli-profile": "not run by the rehearsal",
   mobile: "composite action",
   assemble: "needs every platform's artifacts",
+  // release-build.yml's static libxml2 is a third-party dependency build for the Windows pack, not a scriptc build.
+  libxml2: "a Windows-only dependency build",
 };
 
 test("every job of the macos lane has a recipe that matches its names", () => {

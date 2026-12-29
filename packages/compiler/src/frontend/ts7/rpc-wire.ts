@@ -134,7 +134,7 @@ export class Ts7Wire {
    * channel that closed before the process's teardown became observable: the
    * wait is bounded, so a live server whose channel broke cannot stall the
    * error. */
-  private serverExited(): boolean {
+  serverExited(): boolean {
     const probe = this.io.serverExited;
     if (probe === undefined) return false;
     for (let attempt = 0; ; attempt++) {

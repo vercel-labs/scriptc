@@ -50,6 +50,11 @@ export class Ts7RpcClient {
     return this.wire.pid;
   }
 
+  /** Whether the transport's server process has exited. */
+  serverExited(): boolean {
+    return this.wire.serverExited();
+  }
+
   timing(): Ts7RpcTiming {
     return {
       requests: this.requests,

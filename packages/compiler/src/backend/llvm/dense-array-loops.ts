@@ -250,6 +250,7 @@ function isPureDenseFieldLoop(
         return (
           s.index.kind === "varRef" &&
           isCounter(s.index.localId) &&
+          denseArrayKey(s.arr, true) !== null &&
           expr(s.arr) &&
           expr(s.index) &&
           expr(s.value)
@@ -658,6 +659,9 @@ export function matchDenseArrayLoop(
   // The arrays of the other present-undefined stores. The fast copy runs
   // them, and the slot each one writes leaves the hole-free prefix.
   const undefinedStores: IrExpr[] = [];
+  // Every element write in the loop, checked after `arrays` is finalized so
+  // native-int loops never admit a store that can grow a limit or covered array.
+  const stores: (IrStmt & { kind: "arraySet" | "arraySetUndefined" })[] = [];
   const expr = (e: IrExpr): boolean => {
     if (++nodes > MAX_LOOP_NODES) return false;
     if (e.kind === "assignExpr" || e.kind === "incDec") disturbed.add(e.localId);
@@ -677,11 +681,13 @@ export function matchDenseArrayLoop(
       nested = true;
     if (s.kind === "assign" || s.kind === "varDecl") disturbed.add(s.localId);
     if (s.kind === "arraySet") {
+      stores.push(s);
       access(s.arr, s.index);
       if (s.arr.kind === "varRef" && (s.index.kind !== "varRef" || !isCounter(s.index.localId)))
         disturbed.add(s.arr.localId);
     }
     if (s.kind === "arraySetUndefined") {
+      stores.push(s);
       // A present undefined at a counter only where it stores a missing
       // element read (`a[i] = b[j]!`): the fast copy reads a present value
       // there, so the store never runs in it.
@@ -724,10 +730,14 @@ export function matchDenseArrayLoop(
   const isPureField = (): boolean => (pureFieldChecked ??= pureFieldLoop());
 
   // Any array whose `.length` forms the hoisted native-int entry limit must
-  // keep its exact length across the loop (otherwise the loop could grow the
-  // limit array mid-loop and iterate past another indexed array's `filled`).
+  // stay unmodified across the loop AND join entry coverage (`arrays`), so
+  // offset/inclusive bounds (`a.length + k`, `i <= a.length`) fail the entry
+  // guard rather than growing the limit array past other arrays' lengths.
+  const requiredLimitArrays: [string, IrExpr][] = [];
   if (shape.nativeInt !== undefined) {
     for (const limitArr of shape.nativeInt.limitArrays) {
+      const limitKey = denseArrayKey(limitArr, true);
+      if (limitKey === null) return null;
       if (limitArr.kind === "varRef") {
         const lid = limitArr.localId;
         const llocal = locals.get(lid);
@@ -737,6 +747,7 @@ export function matchDenseArrayLoop(
           llocal.boxed ||
           llocal.tdz ||
           disturbed.has(lid) ||
+          mayStoreUndefined(lid) ||
           !initialized.has(lid) ||
           !preservesArrayLength(
             nodesOfLoop,
@@ -746,6 +757,7 @@ export function matchDenseArrayLoop(
           )
         )
           return null;
+        requiredLimitArrays.push([limitKey, limitArr]);
       } else if (
         (limitArr.kind === "recordGet" || limitArr.kind === "fieldGet") &&
         limitArr.obj.kind === "varRef"
@@ -760,6 +772,7 @@ export function matchDenseArrayLoop(
           !isPureField()
         )
           return null;
+        requiredLimitArrays.push([limitKey, limitArr]);
       } else {
         return null;
       }
@@ -767,6 +780,9 @@ export function matchDenseArrayLoop(
   }
 
   const arrays = new Map<string, IrExpr>();
+  for (const [key, ref] of requiredLimitArrays) {
+    arrays.set(key, ref);
+  }
   for (const [id, ref] of candidates) {
     if (ref.kind !== "varRef") {
       // Loop-invariant record/class field holding an array (native-int loops
@@ -817,6 +833,27 @@ export function matchDenseArrayLoop(
     arrays.set(id, ref);
   }
   if (arrays.size === 0) return null;
+  if (isNative) {
+    // Every element write in a native-int dense loop must either target an
+    // array covered by the hoisted entry guard at the counter (so the write
+    // cannot append or change any length), or target a provably unaliased local
+    // array disjoint from all covered and limit arrays. Any conditional,
+    // computed, aliased, or non-counter-indexed store fails closed.
+    for (const s of stores) {
+      const storeKey = denseArrayKey(s.arr, true);
+      const coveredAtCounter =
+        storeKey !== null &&
+        arrays.has(storeKey) &&
+        s.index.kind === "varRef" &&
+        isCounter(s.index.localId);
+      if (coveredAtCounter) continue;
+      const disjointLocal =
+        s.arr.kind === "varRef" && unaliased.has(s.arr.localId) && !arrays.has(s.arr.localId);
+      if (!disjointLocal) return null;
+    }
+    // Require at least one indexed access beyond limit-only arrays.
+    if ([...candidates.keys()].every((k) => !arrays.has(k))) return null;
+  }
   // Each guarded store's read must be one the fast copy proves present.
   for (const { arr, index } of guards)
     if (

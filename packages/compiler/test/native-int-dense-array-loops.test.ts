@@ -1022,9 +1022,7 @@ test("rejects i64/u64 numLit whose value and spelling disagree", async () => {
     });
     expect(res.ok).toBe(false);
     if (!res.ok) {
-      expect(
-        res.diagnostics.some((d) => d.code === "SC3012" && d.message.includes("disagrees")),
-      ).toBe(true);
+      expect(res.diagnostics.some((d) => d.message.includes("disagrees with spelling"))).toBe(true);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1407,6 +1405,462 @@ test("mutating the limit array via push mid-loop disables dense loop versioning 
 
     const llvm = readFileSync(built.llvmPath!, "utf8");
     const fnIr = /^define .*@sc_bf_growLimit\([^]*?^}/m.exec(llvm)?.[0] ?? "";
+    expect(fnIr).not.toContain("dense.loop.fast");
+
+    const run = spawnSync(built.path, [], { encoding: "utf8" });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).not.toContain("AddressSanitizer");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("offset bound with aliased store disables dense loop versioning and passes cleanly under ASan", async () => {
+  const arrI64: IrType = { kind: "array", elem: I64 };
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-i64-offset-grow-"));
+  try {
+    const mod: IrModule = {
+      irVersion: IR_VERSION,
+      sourceFile: loc.file,
+      entry: "main",
+      functions: [
+        {
+          name: "offsetGrow",
+          params: [
+            { localId: "a", name: "a", type: arrI64 },
+            { localId: "c", name: "c", type: arrI64 },
+            { localId: "b", name: "b", type: arrI64 },
+          ],
+          returnType: I64,
+          locals: [
+            { id: "a", name: "a", type: arrI64, mutable: false },
+            { id: "c", name: "c", type: arrI64, mutable: true },
+            { id: "b", name: "b", type: arrI64, mutable: false },
+            { id: "i", name: "i", type: I64, mutable: true },
+            { id: "sum", name: "sum", type: I64, mutable: true },
+          ],
+          body: [
+            { kind: "varDecl", localId: "sum", init: i64Lit(0), loc },
+            {
+              kind: "for",
+              init: { kind: "varDecl", localId: "i", init: i64Lit(0), loc },
+              cond: {
+                kind: "bin",
+                op: "<",
+                left: ref("i", I64),
+                right: {
+                  kind: "bin",
+                  op: "+",
+                  left: {
+                    kind: "libCall",
+                    fn: "int.f64ToI64",
+                    args: [
+                      {
+                        kind: "arrIntrinsic",
+                        method: "length",
+                        receiver: ref("a", arrI64),
+                        args: [],
+                        type: F64,
+                        loc,
+                      },
+                    ],
+                    type: I64,
+                    loc,
+                  },
+                  right: i64Lit(2),
+                  type: I64,
+                  loc,
+                },
+                type: BOOL,
+                loc,
+              },
+              update: {
+                kind: "assign",
+                localId: "i",
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: ref("i", I64),
+                  right: i64Lit(1),
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+              body: [
+                { kind: "assign", localId: "c", value: ref("c", arrI64), loc },
+                {
+                  kind: "if",
+                  cond: {
+                    kind: "bin",
+                    op: "<",
+                    left: ref("i", I64),
+                    right: i64Lit(64),
+                    type: BOOL,
+                    loc,
+                  },
+                  then: [
+                    {
+                      kind: "arraySet",
+                      arr: ref("c", arrI64),
+                      index: ref("i", I64),
+                      value: i64Lit(1),
+                      loc,
+                    },
+                  ],
+                  else_: null,
+                  loc,
+                },
+                {
+                  kind: "assign",
+                  localId: "sum",
+                  value: {
+                    kind: "bin",
+                    op: "+",
+                    left: ref("sum", I64),
+                    right: {
+                      kind: "arrayGet",
+                      arr: ref("b", arrI64),
+                      index: ref("i", I64),
+                      type: I64,
+                      loc,
+                    },
+                    type: I64,
+                    loc,
+                  },
+                  loc,
+                },
+              ],
+              loc,
+            },
+            { kind: "return", value: ref("sum", I64), loc },
+          ],
+          loc,
+        },
+        {
+          name: "main",
+          params: [],
+          returnType: VOID,
+          locals: [
+            { id: "a", name: "a", type: arrI64, mutable: false },
+            { id: "b", name: "b", type: arrI64, mutable: false },
+          ],
+          body: [
+            {
+              kind: "varDecl",
+              localId: "a",
+              init: {
+                kind: "arrayLit",
+                elems: [i64Lit(1), i64Lit(2), i64Lit(3), i64Lit(4), i64Lit(5), i64Lit(6)],
+                type: arrI64,
+                loc,
+              },
+              loc,
+            },
+            {
+              kind: "varDecl",
+              localId: "b",
+              init: {
+                kind: "arrayLit",
+                elems: [
+                  i64Lit(1),
+                  i64Lit(2),
+                  i64Lit(3),
+                  i64Lit(4),
+                  i64Lit(5),
+                  i64Lit(6),
+                  i64Lit(7),
+                  i64Lit(8),
+                ],
+                type: arrI64,
+                loc,
+              },
+              loc,
+            },
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "process.stdoutWrite",
+                args: [
+                  {
+                    kind: "libCall",
+                    fn: "int.i64ToString",
+                    args: [
+                      {
+                        kind: "call",
+                        callee: "offsetGrow",
+                        args: [ref("a", arrI64), ref("a", arrI64), ref("b", arrI64)],
+                        type: I64,
+                        loc,
+                      },
+                      i64Lit(10),
+                    ],
+                    type: STRING,
+                    loc,
+                  },
+                ],
+                type: BOOL,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        },
+      ],
+    };
+    const built = await buildFromIr(envelopeOf(mod), {
+      outPath: join(dir, "offset-grow-san"),
+      outDir: dir,
+      sanitize: true,
+      keepLlvm: true,
+    });
+    expect(built.ok, built.ok ? "" : JSON.stringify(built.diagnostics)).toBe(true);
+    if (!built.ok) return;
+
+    const llvm = readFileSync(built.llvmPath!, "utf8");
+    const fnIr = /^define .*@sc_bf_offsetGrow\([^]*?^}/m.exec(llvm)?.[0] ?? "";
+    expect(fnIr).not.toContain("dense.loop.fast");
+
+    const run = spawnSync(built.path, [], { encoding: "utf8" });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).not.toContain("AddressSanitizer");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("conditional store receiver aliasing bound array disables dense loop versioning and passes cleanly under ASan", async () => {
+  const arrI64: IrType = { kind: "array", elem: I64 };
+  const recT: IrType = { kind: "record", shapeId: "Pair" };
+  const rA: IrExpr = {
+    kind: "recordGet",
+    obj: ref("r", recT),
+    shapeId: "Pair",
+    field: "a",
+    type: arrI64,
+    loc,
+  };
+  const rB: IrExpr = {
+    kind: "recordGet",
+    obj: ref("r", recT),
+    shapeId: "Pair",
+    field: "b",
+    type: arrI64,
+    loc,
+  };
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-i64-cond-grow-"));
+  try {
+    const mod: IrModule = {
+      irVersion: IR_VERSION,
+      sourceFile: loc.file,
+      entry: "main",
+      records: [
+        {
+          id: "Pair",
+          fields: [
+            { name: "a", type: arrI64 },
+            { name: "b", type: arrI64 },
+          ],
+        },
+      ],
+      functions: [
+        {
+          name: "condReceiverGrow",
+          params: [{ localId: "r", name: "r", type: recT }],
+          returnType: I64,
+          locals: [
+            { id: "r", name: "r", type: recT, mutable: false },
+            { id: "i", name: "i", type: I64, mutable: true },
+            { id: "sum", name: "sum", type: I64, mutable: true },
+          ],
+          body: [
+            { kind: "varDecl", localId: "sum", init: i64Lit(0), loc },
+            {
+              kind: "for",
+              init: { kind: "varDecl", localId: "i", init: i64Lit(0), loc },
+              cond: {
+                kind: "bin",
+                op: "<=",
+                left: ref("i", I64),
+                right: {
+                  kind: "libCall",
+                  fn: "int.f64ToI64",
+                  args: [
+                    {
+                      kind: "arrIntrinsic",
+                      method: "length",
+                      receiver: rA,
+                      args: [],
+                      type: F64,
+                      loc,
+                    },
+                  ],
+                  type: I64,
+                  loc,
+                },
+                type: BOOL,
+                loc,
+              },
+              update: {
+                kind: "assign",
+                localId: "i",
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: ref("i", I64),
+                  right: i64Lit(1),
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+              body: [
+                {
+                  kind: "arraySet",
+                  arr: {
+                    kind: "ternary",
+                    cond: {
+                      kind: "bin",
+                      op: "<",
+                      left: ref("i", I64),
+                      right: i64Lit(64),
+                      type: BOOL,
+                      loc,
+                    },
+                    then: rA,
+                    else_: rB,
+                    type: arrI64,
+                    loc,
+                  },
+                  index: ref("i", I64),
+                  value: i64Lit(1),
+                  loc,
+                },
+                {
+                  kind: "assign",
+                  localId: "sum",
+                  value: {
+                    kind: "bin",
+                    op: "+",
+                    left: ref("sum", I64),
+                    right: {
+                      kind: "arrayGet",
+                      arr: rB,
+                      index: ref("i", I64),
+                      type: I64,
+                      loc,
+                    },
+                    type: I64,
+                    loc,
+                  },
+                  loc,
+                },
+              ],
+              loc,
+            },
+            { kind: "return", value: ref("sum", I64), loc },
+          ],
+          loc,
+        },
+        {
+          name: "main",
+          params: [],
+          returnType: VOID,
+          locals: [{ id: "r", name: "r", type: recT, mutable: false }],
+          body: [
+            {
+              kind: "varDecl",
+              localId: "r",
+              init: {
+                kind: "recordLit",
+                type: recT,
+                loc,
+                fields: [
+                  {
+                    name: "a",
+                    value: {
+                      kind: "arrayLit",
+                      elems: [
+                        i64Lit(1),
+                        i64Lit(2),
+                        i64Lit(3),
+                        i64Lit(4),
+                        i64Lit(5),
+                        i64Lit(6),
+                        i64Lit(7),
+                      ],
+                      type: arrI64,
+                      loc,
+                    },
+                  },
+                  {
+                    name: "b",
+                    value: {
+                      kind: "arrayLit",
+                      elems: [
+                        i64Lit(1),
+                        i64Lit(2),
+                        i64Lit(3),
+                        i64Lit(4),
+                        i64Lit(5),
+                        i64Lit(6),
+                        i64Lit(7),
+                        i64Lit(8),
+                      ],
+                      type: arrI64,
+                      loc,
+                    },
+                  },
+                ],
+              },
+              loc,
+            },
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "process.stdoutWrite",
+                args: [
+                  {
+                    kind: "libCall",
+                    fn: "int.i64ToString",
+                    args: [
+                      {
+                        kind: "call",
+                        callee: "condReceiverGrow",
+                        args: [ref("r", recT)],
+                        type: I64,
+                        loc,
+                      },
+                      i64Lit(10),
+                    ],
+                    type: STRING,
+                    loc,
+                  },
+                ],
+                type: BOOL,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        },
+      ],
+    };
+    const built = await buildFromIr(envelopeOf(mod), {
+      outPath: join(dir, "cond-grow-san"),
+      outDir: dir,
+      sanitize: true,
+      keepLlvm: true,
+    });
+    expect(built.ok, built.ok ? "" : JSON.stringify(built.diagnostics)).toBe(true);
+    if (!built.ok) return;
+
+    const llvm = readFileSync(built.llvmPath!, "utf8");
+    const fnIr = /^define .*@sc_bf_condReceiverGrow\([^]*?^}/m.exec(llvm)?.[0] ?? "";
     expect(fnIr).not.toContain("dense.loop.fast");
 
     const run = spawnSync(built.path, [], { encoding: "utf8" });

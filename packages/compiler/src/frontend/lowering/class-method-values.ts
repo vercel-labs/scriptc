@@ -35,6 +35,7 @@ import { classCallbackValue, isClassCallback } from "./class-callbacks.js";
 import { perEvaluationPrivateNames } from "./private-brands.js";
 import { arrayClassView } from "./builtins/array-classes.js";
 import { exactClassCrossing } from "./exact-class.js";
+import { holdsNativeOnlySlot, nativeOnlySlots, replacementResult } from "./native-only-slots.js";
 
 /** The name prefix of the helper that checks the receiver a class's method
  * value was called with into the class (`%method.receiver:C`). */
@@ -115,7 +116,9 @@ export function lowerMethodValueSelector(
   const reference = local ? varRef(local.id, receiver.type, loc) : receiver;
   const finish = (result: IrExpr): IrExpr => {
     if (!local) return result;
-    const selected = classCallbackValue(lowerer, reference, method, result, loc);
+    const selected =
+      nativeOnlyMethodRead(lowerer, blame, info, method, reference, result, loc) ??
+      classCallbackValue(lowerer, reference, method, result, loc);
     return {
       kind: "seqExpr",
       stmts: [{ kind: "varDecl", localId: local.id, init: receiver, loc }],
@@ -268,6 +271,48 @@ function methodValue(
   const generic = declared ? null : findGenericMethodOn(lowerer, info, method);
   if (generic?.info.refused) reportRefusedMemberUse(lowerer, generic.info.refused, blame);
   return classMethodValue(lowerer, blame, info, method, locOf(blame));
+}
+
+/** `value`, a method read from `receiver`, where the lookup can find a
+ * function that stands for a native-only method (native-only-slots.ts): the
+ * value of the method it stands for. The type of such a method has no
+ * conversion from an untyped value, so a replacement is refused where it is
+ * read. Null when every method the lookup reaches has an untyped form. */
+function nativeOnlyMethodRead(
+  lowerer: Lowerer,
+  blame: ts.Node,
+  info: ClassInfo,
+  method: string,
+  receiver: IrExpr,
+  value: IrExpr,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (value.type.kind !== "func" || lowerer.dynConvertible(value.type)) return null;
+  const found = lowerer.declareHiddenLocal("%methodRead", DYN);
+  const lookup = classCallbackValue(lowerer, receiver, method, value, loc, true);
+  if (!lookup) return null;
+  const slots = nativeOnlySlots(lowerer, info, method, true, loc);
+  if (slots.length === 0) return null;
+  let answer = replacementResult(lowerer, varRef(found.id, DYN, loc), value.type, method, loc);
+  for (const slot of [...slots].reverse()) {
+    const own = classMethodValue(lowerer, blame, slot.owner, method, loc);
+    if (!own || !typeEquals(own.type, value.type)) continue;
+    answer = {
+      kind: "ternary",
+      cond: holdsNativeOnlySlot(lowerer, varRef(found.id, DYN, loc), slot, receiver, loc),
+      then: own,
+      else_: answer,
+      type: value.type,
+      loc,
+    };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: found.id, init: lookup, loc }],
+    result: answer,
+    type: value.type,
+    loc,
+  };
 }
 
 export function classMethodValue(

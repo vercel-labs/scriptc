@@ -354,6 +354,7 @@ import {
 } from "./lower-classes.js";
 import { checkRefusedMemberUse } from "./class-member-refusals.js";
 import { classCallbackCall, isClassCallback } from "./class-callbacks.js";
+import { nativeOnlyCall } from "./native-only-slots.js";
 import { lowerObservedInstalledMemberCall } from "./prototype-augmentation.js";
 import { checkedClassAssertion } from "./class-assertions.js";
 import { lowerInstanceConstructorStaticCall } from "./class-instance-constructor.js";
@@ -15879,6 +15880,25 @@ function lowerObjectMethodCallOn(
         (isJsSourceFile(declarerFile) && !lowerer.checkedJsFile(declarerFile))
         ? undefined
         : info,
+      {
+        args,
+        dispatch: (values): IrExpr =>
+          fallback.kind === "call" || fallback.kind === "virtualCall"
+            ? { ...fallback, args: [fallback.args[0]!, ...values] }
+            : fallback,
+        direct: (slot, values): IrExpr | null =>
+          own && slot.owner === found.declarer
+            ? {
+                kind: "call",
+                callee: `%${found.declarer.def.name}.${method}$own`,
+                args: [lowerer.upcastTo(value, found.declarer.def.name), ...values],
+                type: own.ret,
+                loc,
+              }
+            : own
+              ? null
+              : nativeOnlyCall(lowerer, slot, method, value, values, found.sig, loc),
+      },
     );
     return {
       kind: "seqExpr",

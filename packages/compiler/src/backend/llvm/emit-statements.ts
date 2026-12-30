@@ -3811,11 +3811,15 @@ export function emitStringSelfConcatAssign(
       `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${snapshot.name}, double ${charCode.name})`,
     );
   } else if (right === null) {
-    raw = emitMixedConcat(emitter, snapshot.name, inputs);
+    // Transfer snapshot ownership into scr_str_concat_mixed_move so unique
+    // module-level and boxed builders grow in place without an extra release.
+    emitter.toFrame(snapshot);
+    raw = emitMixedConcat(emitter, snapshot.name, inputs, true);
   } else {
-    emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
+    emitter.toFrame(snapshot);
+    emitter.declare(`declare ptr @scr_str_concat_move(ptr, ptr)`);
     raw = B.tmp();
-    B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
+    B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${snapshot.name}, ptr ${right.name})`);
   }
   const result = emitter.own({ name: raw, type: left.type });
   if (retainForYield) {

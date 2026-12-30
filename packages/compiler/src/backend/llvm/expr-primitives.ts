@@ -1870,6 +1870,12 @@ export function emitRecordExpr(
   switch (e.kind) {
     case "fieldGet": {
       const obj = host.emitReadReceiver(e.obj);
+      if (e.take === true) {
+        const { ptr, type } = host.classFieldPtr(obj.name, e.className, e.field, "compressed");
+        const v = host.loadField(ptr, type, false);
+        B.line(`store ptr null, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+        return host.own({ name: v, type: e.type });
+      }
       // An inline array field read as a value: a frozen array over the
       // elements (backend/llvm/inline-arrays.ts).
       const tail = inlineFieldTail(host, e.className, e.field);
@@ -1898,6 +1904,12 @@ export function emitRecordExpr(
     }
     case "recordGet": {
       const obj = host.emitReadReceiver(e.obj);
+      if (e.take === true) {
+        const { ptr, type } = host.recordFieldPtr(obj.name, e.shapeId, e.field);
+        const v = host.loadRecordField(ptr, type, false);
+        B.line(`store ptr null, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+        return host.own({ name: v, type: e.type });
+      }
       if (host.partialFieldMissing(e.shapeId, e.field))
         return host.own(host.readPartialField(obj.name, e.shapeId, e.field, e.type));
       const { ptr, type, inline } = host.recordFieldPtr(obj.name, e.shapeId, e.field);

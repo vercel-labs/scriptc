@@ -3201,6 +3201,15 @@ function validateFunction(
           if (!typeEquals(e.type, fieldType)) {
             err(`fieldGet ${e.className}.${e.field} type mismatch`, e.loc);
           }
+          if (e.take === true) {
+            const u = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+            const arms = u?.arms ?? [];
+            const refArms = arms.filter((a) => isRefCounted(a));
+            const unitArms = arms.filter((a) => isUnitType(a));
+            if (refArms.length !== 1 || unitArms.length !== 1 || arms.length !== 2) {
+              err(`fieldGet take requires a single-arm nullable union field`, e.loc);
+            }
+          }
         }
         break;
       }
@@ -3607,6 +3616,15 @@ function validateFunction(
           expectType(e.obj, { kind: "record", shapeId: e.shapeId }, "recordGet receiver");
           if (!typeEquals(e.type, field)) {
             err(`recordGet ${e.shapeId}.${e.field} type mismatch`, e.loc);
+          }
+          if (e.take === true) {
+            const u = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+            const arms = u?.arms ?? [];
+            const refArms = arms.filter((a) => isRefCounted(a));
+            const unitArms = arms.filter((a) => isUnitType(a));
+            if (refArms.length !== 1 || unitArms.length !== 1 || arms.length !== 2) {
+              err(`recordGet take requires a single-arm nullable union field`, e.loc);
+            }
           }
         }
         break;

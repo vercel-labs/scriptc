@@ -227,7 +227,11 @@ import {
   mangleWrapper,
   mangleBorrowingWrapper,
 } from "../mangle.js";
-import { analyzeCallLifetimes, type CallLifetimes } from "./call-lifetimes.js";
+import {
+  analyzeCallLifetimes,
+  stripSingleOwnerBorrowedParams,
+  type CallLifetimes,
+} from "./call-lifetimes.js";
 import {
   stackObjectStruct,
   type StackObjectField,
@@ -3130,6 +3134,7 @@ export class LlEmitter {
       },
       (wrap) => this.borrowableNullableWrap(wrap) === "ref",
     );
+    stripSingleOwnerBorrowedParams(mod, this.callLifetimes);
     if (this.stackObjects) this.frameEscapes = analyzeFrameEscapes(this.mod);
     if (this.debug === null) {
       const strings = findLentStringParameters(this.fnByName, this.callLifetimes);
@@ -3591,10 +3596,14 @@ export class LlEmitter {
       for (const name of plan.classes) this.classMeta.get(name)!.tree = true;
       this.treeMoves = plan.classes.size > 0 ? new Set(plan.moves) : null;
       this.treeBorrows = plan.classes.size > 0 ? new Map(plan.borrows) : null;
-      // A class the program marked `implements SingleOwner` asked for this
-      // layout, so a rejection is an error here rather than the silent
-      // counted fallback an unmarked class gets (SC7010).
-      const marked = (mod.contracts?.singleOwner ?? []).filter((name) => plan.rejected.has(name));
+      // A class the program marked `implements SingleOwner` or `singleOwner: true`
+      // asked for this layout, so a rejection is an error here rather than the
+      // silent counted fallback an unmarked class gets (SC7010).
+      const markedNames = new Set([
+        ...(mod.contracts?.singleOwner ?? []),
+        ...(mod.classes ?? []).filter((c) => c.singleOwner === true).map((c) => c.name),
+      ]);
+      const marked = [...markedNames].filter((name) => plan.rejected.has(name));
       if (marked.length > 0) {
         const broken = singleOwnerErrors(mod, marked, plan.rejected);
         if (broken[0] !== undefined) throw broken[0];
@@ -9248,7 +9257,7 @@ export class LlEmitter {
 
   /** A snapshot the current statement frames own (+1), or an immortal
    * value: it stays valid after its container releases the same string. */
-  private ownsSnapshot(name: string): boolean {
+  ownsSnapshot(name: string): boolean {
     return (
       this.isImmortal(name) || this.frames.some((f) => f.some((v) => v.name === name && !v.slot))
     );
@@ -10262,8 +10271,13 @@ export class LlEmitter {
         if (!isUnitType(value.value.type)) this.emitExpr(value.value);
         next = "null";
       }
-    } else if (value.kind === "varRef" && !this.canBorrowReceiver(value)) {
-      next = this.unionToNullable(this.emitExpr(value).name, nullable);
+    } else if (
+      this.isTreeValue(value.type) ||
+      (value.kind === "varRef" && !this.canBorrowReceiver(value))
+    ) {
+      const moved = this.emitExpr(value);
+      if (this.isTreeValue(value.type)) this.toHeap(moved);
+      next = this.unionToNullable(moved.name, nullable);
     } else {
       next = this.unionToNullable(this.emitUnionProjection(value).name, nullable);
     }

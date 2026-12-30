@@ -458,6 +458,7 @@ import {
 } from "./record-views.js";
 import { LlvmUnsupportedError, anchorRefusal } from "./unsupported.js";
 import { singleOwnerErrors } from "./single-owner.js";
+import { denseArrayKey } from "./dense-array-loops.js";
 import { LlWalkers } from "./walkers.js";
 import {
   isObjectArm,
@@ -1767,13 +1768,14 @@ export class LlEmitter {
       }
     }
     const loop = LOOPS.of(this).denseLoop;
+    if (loop === null) return false;
+    const key = denseArrayKey(arr, loop.nativeInt !== null);
     return (
-      loop !== null &&
-      arr.kind === "varRef" &&
-      loop.arrays.has(arr.localId) &&
+      key !== null &&
+      loop.arrays.has(key) &&
       index.kind === "varRef" &&
       (index.localId === loop.counter || index.localId === loop.pair?.high) &&
-      this.integerLoopBindings.has(index.localId)
+      (this.integerLoopBindings.has(index.localId) || loop.nativeInt !== null)
     );
   }
 

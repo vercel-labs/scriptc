@@ -1640,8 +1640,6 @@ export function emitContainerExpr(
       const arr = B.tmp();
       B.line(`${arr} = ${arrNewCall(host.shapeHost, elem, "0")}`);
       host.declare(`declare void @scr_arr_reserve_len(ptr, double)`);
-      B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
-      const out = host.own({ name: arr, type: e.type });
       const acc = elemAccess(elem);
       let fill =
         acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : acc === "i64" ? "0" : "null";
@@ -1649,6 +1647,35 @@ export function emitContainerExpr(
         const tag = undefinedArmTag(elem, host.unionsById);
         if (tag >= 0) fill = host.unitInstanceRef(elem.unionId, tag);
       }
+      if (n.type.kind === "i64" || n.type.kind === "u64") {
+        const nF64 = B.tmp();
+        B.line(`${nF64} = ${n.type.kind === "i64" ? "sitofp" : "uitofp"} i64 ${n.name} to double`);
+        B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${nF64})`);
+        const out = host.own({ name: arr, type: e.type });
+        const iSlot = B.slot();
+        B.entryAllocas.push(`${iSlot} = alloca i64`);
+        B.line(`store i64 0, ptr ${iSlot}`);
+        const condLbl = B.newLabel("arr.newlen.cond"),
+          bodyLbl = B.newLabel("arr.newlen.body"),
+          doneLbl = B.newLabel("arr.newlen.done");
+        B.br(condLbl);
+        B.startBlock(condLbl);
+        const cur = B.tmp(),
+          more = B.tmp();
+        B.line(`${cur} = load i64, ptr ${iSlot}`);
+        B.line(`${more} = icmp ${n.type.kind === "i64" ? "slt" : "ult"} i64 ${cur}, ${n.name}`);
+        B.condBr(more, bodyLbl, doneLbl);
+        B.startBlock(bodyLbl);
+        host.arrPush(arr, acc, fill, elem);
+        const next = B.tmp();
+        B.line(`${next} = add nuw i64 ${cur}, 1`);
+        B.line(`store i64 ${next}, ptr ${iSlot}`);
+        B.br(condLbl);
+        B.startBlock(doneLbl);
+        return out;
+      }
+      B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
+      const out = host.own({ name: arr, type: e.type });
       const bound = B.tmp();
       B.line(`${bound} = fsub double ${n.name}, ${f64Lit(1)}`);
       B.countedLoop(bound, () => host.arrPush(arr, acc, fill, elem), "ole");

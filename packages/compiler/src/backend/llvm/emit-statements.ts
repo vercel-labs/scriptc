@@ -57,6 +57,7 @@ import {
   emitDenseArrayGet,
   emitDenseArrayPop,
   emitDenseArraySet,
+  indexAsDouble,
   SCR_ELEM_I32,
 } from "./dense-array-access.js";
 import { emitBorrowedInput } from "./borrowed-inputs.js";
@@ -77,6 +78,8 @@ import {
   countedDenseShape,
   emitDenseLoopGuard,
   matchDenseArrayLoop,
+  matchNativeIntDenseShape,
+  matchNativeIntDenseWhileShape,
   pairedDenseShape,
 } from "./dense-array-loops.js";
 import {
@@ -647,6 +650,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       const v = emitter.emitExpr(s.value);
       if (s.arr.type.kind !== "array")
         throw new InternalCompilerError("llvm emitter bug: arraySet on non-array");
+      const guardIdx =
+        idx.type.kind === "f64" || emitter.publishedTypes?.containerGuarded(s.arr.type) !== true
+          ? idx.name
+          : indexAsDouble(emitter, idx);
       if (emitter.checkedInt32Array(s.arr)) {
         // An int32 array with checked stores: the int32 arm stores an int32
         // value, and widens the array for any other first.
@@ -654,7 +661,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           arr.name,
           s.arr.type,
           0,
-          idx.name,
+          guardIdx,
           f64Lit(0),
           null,
           emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
@@ -674,7 +681,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         arr.name,
         s.arr.type,
         0,
-        idx.name,
+        guardIdx,
         f64Lit(0),
         null,
         emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
@@ -1291,6 +1298,40 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitVersionedLoop(emitter, s, version);
         break;
       }
+      const whileDenseShape = LOOPS.of(emitter).denseLoopsEnabled
+        ? matchNativeIntDenseWhileShape(s, emitter.numericLocals, emitter.captureIds)
+        : null;
+      const whileDense = whileDenseShape
+        ? matchDenseArrayLoop(
+            s,
+            whileDenseShape,
+            emitter.numericLocals,
+            LOOPS.of(emitter).unaliasedArrays,
+            LOOPS.of(emitter).denseLoopEntries.get(s) ?? new Set(),
+          )
+        : null;
+      if (whileDense) {
+        const valid = emitDenseLoopGuard(emitter, whileDense);
+        const fast = B.newLabel("dense.loop.fast"),
+          slow = B.newLabel("dense.loop.slow"),
+          done = B.newLabel("dense.loop.done");
+        B.condBr(valid, fast, slow);
+        LOOPS.of(emitter).denseLoopsEnabled = false;
+        try {
+          B.startBlock(slow);
+          emitSlowCopy(emitter, s);
+          B.br(done);
+          B.startBlock(fast);
+          LOOPS.of(emitter).denseLoop = whileDense;
+          emitter.emitStmt(s);
+          B.br(done);
+        } finally {
+          LOOPS.of(emitter).denseLoop = null;
+          LOOPS.of(emitter).denseLoopsEnabled = true;
+        }
+        B.startBlock(done);
+        break;
+      }
       const workerBudget = emitter.workerLoopBudget(s);
       const le = B.newLabel("loop.e");
       emitter.emitLoopCopies(s, true, le, (exit) => {
@@ -1425,7 +1466,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             ? countedDenseShape(s, countedLoop)
             : pairedLoop
               ? pairedDenseShape(pairedLoop)
-              : null;
+              : matchNativeIntDenseShape(s, emitter.numericLocals, emitter.captureIds);
       const dense =
         denseShape && !window
           ? matchDenseArrayLoop(

@@ -21,6 +21,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__APPLE__)
+__attribute__((weak)) int scr_dyn_event_target_unit_linked = 0;
+__attribute__((weak)) ScrDyn *scr_events_add_abort_listener(ScrDyn *signal, ScrDyn *listener) {
+  (void)signal;
+  (void)listener;
+  return NULL;
+}
+static bool scr_zs_events_available(void) { return scr_dyn_event_target_unit_linked != 0; }
+#else
+extern ScrDyn *scr_events_add_abort_listener(ScrDyn *signal, ScrDyn *listener) __attribute__((weak));
+static bool scr_zs_events_available(void) { return scr_events_add_abort_listener != NULL; }
+#endif
+
 /* zlib.h values (the engine unit owns the zlib include). */
 enum { SCR_ZF_NO_FLUSH, SCR_ZF_PARTIAL, SCR_ZF_SYNC, SCR_ZF_FULL, SCR_ZF_FINISH, SCR_ZF_BLOCK };
 enum { SCR_ZM_DEFLATE = 1, SCR_ZM_INFLATE, SCR_ZM_GZIP, SCR_ZM_GUNZIP, SCR_ZM_DEFLATERAW,
@@ -55,6 +68,9 @@ typedef struct ScrZlibStream {
   /* The AsyncLocalStorage context of the stream's creation (+1, NULL
    * outside a store): Node runs the handle's step callbacks in it. */
   ScrAlsCtx *als;
+  ScrStr *encoding;
+  ScrDyn *signal;
+  bool signal_aborted;
 } ScrZlibStream;
 
 static void scr_zlib_stream_oom(void) {
@@ -86,6 +102,8 @@ static void scr_zs_release_v(void *p) {
     if (zs->flush_bufs[i]) scr_bytes_release(zs->flush_bufs[i]);
   }
   scr_als_ctx_release(zs->als);
+  if (zs->encoding) scr_str_release(zs->encoding);
+  if (zs->signal) scr_dyn_release(zs->signal);
   free(zs);
 }
 
@@ -400,14 +418,6 @@ static bool scr_zs_check_unlowered(const ScrDyn *opts) {
     return scr_zs_unsupported("objectMode streams are not supported yet (chunks are Buffers or utf8 strings)");
   if (scr_zs_false(scr_zs_opt(opts, "decodeStrings")))
     return scr_zs_unsupported("decodeStrings: false is not supported yet (chunks always decode to Buffers)");
-  v = scr_zs_opt(opts, "signal");
-  if (!scr_zs_is_null(v))
-    return scr_zs_unsupported("the stream option 'signal' is not supported yet (AbortSignal-driven destruction has no lowering)");
-  v = scr_zs_opt(opts, "defaultEncoding");
-  if (v != NULL && v->kind == SCR_DYN_STR &&
-      !(v->v.str->len == 4 && memcmp(v->v.str->data, "utf8", 4) == 0) &&
-      !(v->v.str->len == 5 && memcmp(v->v.str->data, "utf-8", 5) == 0))
-    return scr_zs_unsupported("the stream option 'defaultEncoding' is not supported yet (utf8, the default, is the write-side string encoding)");
   static const char *const fns[] = { "construct", "read", "write", "writev", "final", "destroy",
                                      "transform" };
   for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
@@ -455,7 +465,7 @@ static const ScrStreamNativeOps scr_zs_native_ops = {
   &scr_zs_view, &scr_zs_close_native, NULL,
 };
 
-ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
+static ScrStream *scr_zs_stream_new(double mode_d, ScrDyn *opts, bool info_call) {
   int mode = (int)mode_d;
   ScrZlibOptions zo;
   if (!scr_zlib_options_parse(mode, opts, &zo)) return NULL;
@@ -474,7 +484,7 @@ ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
   } else if (hwm_ok) {
     hwm_ok = scr_zs_hwm(o, "writableHighWaterMark", "options.writableHighWaterMark", &whwm);
   }
-  if (!hwm_ok || !scr_zs_check_unlowered(o)) {
+  if (!hwm_ok || !scr_zs_check_unlowered(o) || !scr_zlib_options_parse_stream(&zo)) {
     scr_zlib_options_drop(&zo);
     return NULL;
   }
@@ -483,6 +493,11 @@ ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
   zs->rc = 1;
   zs->als = scr_als_capture();
   zs->mode = mode;
+  zs->encoding = zo.encoding;
+  zo.encoding = NULL;
+  zs->signal = zo.signal;
+  zo.signal = NULL;
+  zs->signal_aborted = zo.signal_aborted;
   zs->eng = scr_zlib_engine_from_options(mode, &zo);
   /* Node's binding takes the out length as a uint32, so a larger chunkSize
    * truncates here exactly as it does there (2^32 asks for a 0-byte step and
@@ -526,7 +541,26 @@ ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
   zs->s = s;
   scr_stream_set_native(s, zs, &scr_zs_release_v); /* moves the creation reference */
   scr_stream_set_native_ops(s, &scr_zs_native_ops);
+  if (zs->encoding != NULL) {
+    scr_stream_set_write_encoding(s, zs->encoding);
+    scr_stream_release(scr_stream_set_push_encoding(s, zs->encoding));
+  }
+  if (!info_call && zs->signal != NULL) {
+    if (!scr_zs_events_available()) {
+      static const char msg[] = "the zlib stream option 'signal' is not supported in this build";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
+      scr_stream_release(s);
+      return NULL;
+    }
+    ScrStream *same = scr_stream_add_abort_signal(s, zs->signal, true, scr_events_add_abort_listener);
+    if (same == NULL) { scr_stream_release(s); return NULL; }
+    scr_stream_release(same);
+  }
   return s;
+}
+
+ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
+  return scr_zs_stream_new(mode_d, opts, false);
 }
 
 /* The one-shot convenience methods' `info` result: the engine object the
@@ -594,16 +628,27 @@ static ScrZlibEngine *scr_zs_take_info_run(ScrStream *s, ScrZlibOptions *o) {
   o->finish_flush = (double)zs->finish_flush;
   o->max_output = zs->max_output;
   o->reject_garbage = zs->reject_garbage;
+  o->encoding = zs->encoding;
+  zs->encoding = NULL;
+  o->signal = zs->signal;
+  zs->signal = NULL;
+  o->signal_aborted = zs->signal_aborted;
   return eng;
 }
 
+static ScrError *scr_zs_info_error(ScrStream *s) {
+  if (!scr_stream_is_destroyed(s)) return NULL;
+  return scr_stream_errored(s);
+}
+
 ScrDyn *scr_zlib_sync_opts_info(double mode_d, const ScrBytes *data, ScrDyn *opts) {
-  ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
+  ScrStream *engine = scr_zs_stream_new(mode_d, opts, true);
   if (engine == NULL) return NULL;
   ScrZlibOptions o;
   ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
   size_t consumed = 0;
   ScrBytes *out = scr_zlib_run_engine(eng, data, &o, &consumed);
+  scr_zlib_options_drop(&o);
   if (out == NULL) {
     scr_stream_release(engine);
     return NULL;
@@ -612,9 +657,9 @@ ScrDyn *scr_zlib_sync_opts_info(double mode_d, const ScrBytes *data, ScrDyn *opt
 }
 
 ScrDyn *scr_zlib_sync_opts_info_dyn(double mode_d, ScrDyn *data, ScrDyn *opts) {
-  ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
+  ScrStream *engine = scr_zs_stream_new(mode_d, opts, true);
   if (engine == NULL) return NULL;
-  ScrBytes *input = scr_zlib_input_dyn(data, false);
+  ScrBytes *input = scr_zlib_input_dyn(data, false, NULL);
   if (input == NULL) {
     scr_stream_release(engine);
     return NULL;
@@ -623,6 +668,7 @@ ScrDyn *scr_zlib_sync_opts_info_dyn(double mode_d, ScrDyn *data, ScrDyn *opts) {
   ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
   size_t consumed = 0;
   ScrBytes *out = scr_zlib_run_engine(eng, input, &o, &consumed);
+  scr_zlib_options_drop(&o);
   scr_bytes_release(input);
   if (out == NULL) {
     scr_stream_release(engine);
@@ -631,52 +677,91 @@ ScrDyn *scr_zlib_sync_opts_info_dyn(double mode_d, ScrDyn *data, ScrDyn *opts) {
   return scr_zs_info_result(out, scr_zlib_info_engine(engine, (double)consumed, false));
 }
 
+static void scr_zs_info_error_later(ScrStream *engine, ScrError *err, ScrClosure *cb,
+                                    ScrZlibDynFn fn) {
+  scr_stream_release(engine);
+  scr_zlib_error_later(cb, NULL, fn, err);
+}
+
 void scr_zlib_codec_async_opts_info(const ScrBytes *data, double mode_d, ScrDyn *opts, ScrClosure *cb,
                                     ScrZlibDynFn fn) {
-  ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
+  ScrStream *engine = scr_zs_stream_new(mode_d, opts, true);
   if (engine == NULL) {
     scr_closure_release(cb);
+    return;
+  }
+  ScrError *err = scr_zs_info_error(engine);
+  if (err) {
+    scr_zs_info_error_later(engine, err, cb, fn);
     return;
   }
   ScrZlibOptions o;
   ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
   scr_zlib_info_async_submit(data, eng, &o, cb, fn, engine, &scr_zs_info_build);
+  scr_zlib_options_drop(&o);
 }
 
 void scr_zlib_codec_async_opts_info_dyn(ScrDyn *data, double mode_d, ScrDyn *opts, ScrClosure *cb,
                                         ScrZlibDynFn fn) {
-  ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
+  ScrStream *engine = scr_zs_stream_new(mode_d, opts, true);
   if (engine == NULL) {
     scr_closure_release(cb);
+    return;
+  }
+  ScrError *err = scr_zs_info_error(engine);
+  if (err) {
+    scr_zs_info_error_later(engine, err, cb, fn);
     return;
   }
   ScrZlibOptions o;
   ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
   scr_zlib_info_async_submit_dyn(data, eng, &o, cb, fn, engine, &scr_zs_info_build);
+  scr_zlib_options_drop(&o);
 }
 
 ScrPromise *scr_zlib_codec_promise_info(const ScrBytes *data, double mode_d, ScrDyn *opts) {
-  ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
+  ScrStream *engine = scr_zs_stream_new(mode_d, opts, true);
   if (engine == NULL) {
     ScrPromise *promise = scr_promise_new();
     scr_promise_reject_pending(promise);
     return promise;
   }
+  ScrError *err = scr_zs_info_error(engine);
+  if (err) {
+    ScrPromise *promise = scr_promise_new();
+    scr_throw_obj(err, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+    scr_promise_reject_pending(promise);
+    scr_stream_release(engine);
+    return promise;
+  }
   ScrZlibOptions o;
   ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
-  return scr_zlib_info_promise_submit(data, eng, &o, engine, &scr_zs_info_build);
+  ScrPromise *promise = scr_zlib_info_promise_submit(data, eng, &o, engine, &scr_zs_info_build);
+  scr_zlib_options_drop(&o);
+  return promise;
 }
 
 ScrPromise *scr_zlib_codec_promise_info_dyn(ScrDyn *data, double mode_d, ScrDyn *opts) {
-  ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
+  ScrStream *engine = scr_zs_stream_new(mode_d, opts, true);
   if (engine == NULL) {
     ScrPromise *promise = scr_promise_new();
     scr_promise_reject_pending(promise);
     return promise;
   }
+  ScrError *err = scr_zs_info_error(engine);
+  if (err) {
+    ScrPromise *promise = scr_promise_new();
+    scr_throw_obj(err, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+    scr_promise_reject_pending(promise);
+    scr_stream_release(engine);
+    return promise;
+  }
   ScrZlibOptions o;
   ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
-  return scr_zlib_info_promise_submit_dyn(data, eng, &o, engine, &scr_zs_info_build);
+  ScrPromise *promise =
+      scr_zlib_info_promise_submit_dyn(data, eng, &o, engine, &scr_zs_info_build);
+  scr_zlib_options_drop(&o);
+  return promise;
 }
 
 /* ── the instance surface ─────────────────────────────────────────────── */

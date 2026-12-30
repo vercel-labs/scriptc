@@ -8,6 +8,7 @@
  * corrupt input THROWS Node's catchable Error (zlib's own msg text:
  * "incorrect header check", ...). */
 #include "scr_runtime.h"
+#include "scr_optional.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -470,6 +471,84 @@ void scr_zlib_options_drop(ScrZlibOptions *o) {
   o->codec_state = NULL;
   if (o->transform_opts) scr_dyn_release(o->transform_opts);
   o->transform_opts = NULL;
+  if (o->encoding) scr_str_release(o->encoding);
+  o->encoding = NULL;
+  if (o->signal) scr_dyn_release(o->signal);
+  o->signal = NULL;
+  o->signal_aborted = false;
+}
+
+static ScrDyn *scr_zlib_signal_prop(ScrDyn *signal, const char *key) {
+  size_t n = strlen(key);
+  if (signal->kind == SCR_DYN_OBJ) { ScrDyn *v = scr_dyn_obj_get(signal, key, n); return v ? scr_dyn_retain(v) : NULL; }
+  ScrStr *k = scr_str_new(key, n);
+  ScrDyn *v = scr_dyn_handle_key_get(signal, k);
+  scr_str_release(k);
+  return v;
+}
+
+static ScrError *scr_zlib_abort_error(ScrDyn *signal) {
+  ScrDyn *reason = scr_zlib_signal_prop(signal, "reason");
+  ScrError *e = scr_error_abort(reason);
+  if (reason) scr_dyn_release(reason);
+  return e;
+}
+
+static bool scr_zlib_read_encoding(ScrDyn *v, ScrStr **out) {
+  if (v == NULL || v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_NULL) return true;
+  if (v->kind == SCR_DYN_STR) {
+    *out = scr_bytes_normalize_encoding(v->v.str);
+    return *out != NULL;
+  }
+  ScrDyn *held = scr_dyn_retain(v);
+  ScrStr *shown = scr_dyn_string_coerce_js(held);
+  scr_dyn_release(held);
+  if (!shown) return false;
+  char msg[128];
+  int len = snprintf(msg, sizeof msg, "Unknown encoding: %.*s",
+                     (int)(shown->len < 64 ? shown->len : 64), shown->data);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)(len < 0 ? 0 : len), "ERR_UNKNOWN_ENCODING");
+  return false;
+}
+
+static bool scr_zlib_read_signal(ScrDyn *v, ScrDyn **out, bool *aborted) {
+  if (v == NULL || !scr_dyn_truthy(v)) return true;
+  ScrDyn *flag = v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_HANDLE
+                     ? scr_zlib_signal_prop(v, "aborted")
+                     : NULL;
+  if (flag == NULL) {
+    if (!scr_exc_pending()) scr_dyn_arg_type_fail("signal", "an instance of AbortSignal", v);
+    return false;
+  }
+  *aborted = scr_dyn_truthy(flag);
+  scr_dyn_release(flag);
+  *out = scr_dyn_retain(v);
+  return true;
+}
+
+bool scr_zlib_options_parse_stream(ScrZlibOptions *out) {
+  const ScrDyn *o = out->transform_opts;
+  ScrDyn *encoding = o ? scr_zlib_opt(o, "defaultEncoding") : NULL;
+  if (encoding != NULL) {
+    bool ok = scr_zlib_read_encoding(encoding, &out->encoding);
+    scr_dyn_release(encoding);
+    if (!ok) return false;
+  } else if (scr_exc_pending()) return false;
+  ScrDyn *signal = o ? scr_zlib_opt(o, "signal") : NULL;
+  if (signal != NULL) {
+    bool ok = scr_zlib_read_signal(signal, &out->signal, &out->signal_aborted);
+    scr_dyn_release(signal);
+    if (!ok) return false;
+  } else if (scr_exc_pending()) return false;
+  return true;
+}
+
+static bool scr_zlib_one_shot_options(int mode, ScrDyn *opts, ScrZlibOptions *o) {
+  if (!scr_zlib_options_parse(mode, opts, o)) return false;
+  if (scr_zlib_options_parse_stream(o)) return true;
+  scr_zlib_options_drop(o);
+  return false;
 }
 
 const ScrZlibCodecHooks *scr_zlib_brotli_hooks = NULL;
@@ -916,15 +995,16 @@ static bool scr_zlib_refuse_info(const ScrZlibOptions *o) {
  * TypedArray, DataView or ArrayBuffer contributes its bytes, and anything
  * else throws Node's ERR_INVALID_ARG_TYPE — zlibBufferSync's "buffer"
  * check, or the stream write's "chunk" check for the callback forms. */
-ScrBytes *scr_zlib_input_dyn(const ScrDyn *v, bool callback) {
+ScrBytes *scr_zlib_input_dyn(const ScrDyn *v, bool callback, const ScrStr *encoding) {
   if (v->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(v);
     if (!materialized) return NULL;
-    ScrBytes *out = scr_zlib_input_dyn(materialized, callback);
+    ScrBytes *out = scr_zlib_input_dyn(materialized, callback, encoding);
     scr_dyn_release(materialized);
     return out;
   }
   if (v->kind == SCR_DYN_STR) {
+    if (encoding != NULL) return scr_bytes_from_str((ScrStr *)v->v.str, (ScrStr *)encoding);
     ScrStr *str = v->v.str;
     ScrBytes *b = scr_bytes_new(SCR_BYTES_U8, (double)str->len);
     memcpy(b->data, str->data, str->len);
@@ -947,12 +1027,12 @@ ScrBytes *scr_zlib_run_opts(int mode, const ScrBytes *data, ScrZlibOptions *o, s
 ScrBytes *scr_zlib_sync_opts_dyn(double mode_d, ScrDyn *data, ScrDyn *opts) {
   int mode = (int)mode_d;
   ScrZlibOptions o;
-  if (!scr_zlib_options_parse(mode, opts, &o)) return NULL;
+  if (!scr_zlib_one_shot_options(mode, opts, &o)) return NULL;
   if (scr_zlib_refuse_info(&o)) {
     scr_zlib_options_drop(&o);
     return NULL;
   }
-  ScrBytes *input = scr_zlib_input_dyn(data, false);
+  ScrBytes *input = scr_zlib_input_dyn(data, false, NULL);
   if (!input) {
     scr_zlib_options_drop(&o);
     return NULL;
@@ -965,7 +1045,7 @@ ScrBytes *scr_zlib_sync_opts_dyn(double mode_d, ScrDyn *data, ScrDyn *opts) {
 ScrBytes *scr_zlib_sync_opts(double mode_d, const ScrBytes *data, ScrDyn *opts) {
   int mode = (int)mode_d;
   ScrZlibOptions o;
-  if (!scr_zlib_options_parse(mode, opts, &o)) return NULL;
+  if (!scr_zlib_one_shot_options(mode, opts, &o)) return NULL;
   if (scr_zlib_refuse_info(&o)) {
     scr_zlib_options_drop(&o);
     return NULL;
@@ -1007,6 +1087,8 @@ ScrBytes *scr_zlib_run_opts(int mode, const ScrBytes *data, ScrZlibOptions *o_, 
 }
 
 #ifndef SCR_LIB
+typedef enum { SCR_ZLIB_OP_RUNNING, SCR_ZLIB_OP_SETTLED, SCR_ZLIB_OP_FAILED } ScrZlibOpState;
+
 typedef struct {
   ScrZlibEngine *eng;
   unsigned char *data;
@@ -1025,6 +1107,10 @@ typedef struct {
   void *info_engine;
   ScrZlibInfoBuildFn info_build;
   ScrZlibDynFn dfn;
+  ScrError *error;
+  ScrDyn *signal;
+  ScrDyn *dispose;
+  ScrZlibOpState state;
 } ScrZlibOptsOp;
 
 static void scr_zlib_opts_work(void *payload) {
@@ -1033,8 +1119,64 @@ static void scr_zlib_opts_work(void *payload) {
                op->reject, &op->run);
 }
 
+static void scr_zlib_opts_dispose_signal(ScrZlibOptsOp *op) {
+  if (op->dispose) {
+    ScrDyn *dispose = op->dispose;
+    op->dispose = NULL;
+    if (!scr_exc_pending()) {
+      ScrDyn *result = scr_dyn_call(dispose, NULL, 0, "dispose");
+      if (result) scr_dyn_release(result);
+    }
+    scr_dyn_release(dispose);
+  }
+  scr_dyn_release(op->signal); op->signal = NULL;
+}
+
+static void *scr_zlib_ptr_keep_v(void *p) { return p; }
+static void scr_zlib_ptr_drop_v(void *p) { (void)p; }
+
+static void scr_zlib_opts_error(ScrZlibOptsOp *op, ScrError *err) {
+  if (op->promise) {
+    scr_throw_obj(err, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+    scr_promise_reject_pending(op->promise);
+    return;
+  }
+  if (op->dfn) op->dfn(op->cb, err, NULL); else op->fn(op->cb, err, NULL);
+  scr_error_release(err);
+}
+
+static ScrDyn *scr_zlib_opts_abort_cb(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)args; (void)argc;
+  ScrZlibOptsOp *op = scr_box_get_ref(clo->caps[0]);
+  if (op && op->state == SCR_ZLIB_OP_RUNNING) {
+    op->state = SCR_ZLIB_OP_SETTLED;
+    ScrError *err = scr_zlib_abort_error(op->signal);
+    scr_zlib_opts_dispose_signal(op);
+    if (op->promise) scr_zlib_opts_error(op, err);
+    else {
+      ScrClosure *cb = op->cb;
+      ScrZlibBytesFn fn = op->fn;
+      ScrZlibDynFn dfn = op->dfn;
+      op->cb = NULL;
+      op->fn = NULL;
+      op->dfn = NULL;
+      scr_zlib_error_later(cb, fn, dfn, err);
+    }
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
 static void scr_zlib_opts_after(void *payload) {
   ScrZlibOptsOp *op = payload;
+  if (op->state == SCR_ZLIB_OP_SETTLED) return;
+  op->state = SCR_ZLIB_OP_SETTLED;
+  scr_zlib_opts_dispose_signal(op);
+  if (op->error) {
+    ScrError *err = op->error;
+    op->error = NULL;
+    scr_zlib_opts_error(op, err);
+    return;
+  }
   if (op->run.status == 0) {
     ScrBytes *value = scr_bytes_new(SCR_BYTES_U8, (double)op->run.len);
     value->is_buffer = true; /* Node returns a Buffer */
@@ -1059,24 +1201,14 @@ static void scr_zlib_opts_after(void *payload) {
     op->fn(op->cb, NULL, value);
     return;
   }
-  ScrError *err = scr_zlib_run_error(&op->run, op->max_output);
-  if (op->promise) {
-    scr_throw_obj(err, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
-    scr_promise_reject_pending(op->promise);
-    return;
-  }
-  if (op->dfn) {
-    op->dfn(op->cb, err, NULL);
-    scr_error_release(err);
-    return;
-  }
-  op->fn(op->cb, err, NULL);
-  scr_error_release(err);
+  scr_zlib_opts_error(op, scr_zlib_run_error(&op->run, op->max_output));
 }
 
 static void scr_zlib_opts_destroy(void *payload) {
   ScrZlibOptsOp *op = payload;
-  scr_zlib_engine_free(op->eng);
+  scr_zlib_opts_dispose_signal(op);
+  if (op->error) scr_error_release(op->error);
+  if (op->eng) scr_zlib_engine_free(op->eng);
   free(op->data);
   free(op->run.data);
   /* An error settled the callback or promise before the result was built,
@@ -1085,6 +1217,17 @@ static void scr_zlib_opts_destroy(void *payload) {
   if (op->cb) scr_closure_release(op->cb);
   if (op->promise) scr_promise_release(op->promise);
   free(op);
+}
+
+void scr_zlib_error_later(ScrClosure *cb, ScrZlibBytesFn fn, ScrZlibDynFn dfn, ScrError *err) {
+  ScrZlibOptsOp *op = calloc(1, sizeof *op);
+  if (!op) scr_trap("scriptc: out of memory\n");
+  op->cb = cb;
+  op->fn = fn;
+  op->dfn = dfn;
+  op->error = err;
+  op->state = SCR_ZLIB_OP_FAILED;
+  scr_work_submit_done(op, &scr_zlib_opts_after, &scr_zlib_opts_destroy);
 }
 
 static void scr_zlib_async_submit(int mode, const ScrBytes *data, ScrZlibOptions *o_,
@@ -1098,7 +1241,7 @@ static void scr_zlib_async_submit_engine(ScrZlibEngine *eng, const ScrBytes *dat
                                          ScrZlibDynFn dfn);
 
 static bool scr_zlib_async_options(int mode, ScrDyn *opts, ScrZlibOptions *o, ScrClosure *cb) {
-  if (!scr_zlib_options_parse(mode, opts, o)) {
+  if (!scr_zlib_one_shot_options(mode, opts, o)) {
     scr_closure_release(cb);
     return false;
   }
@@ -1123,7 +1266,7 @@ void scr_zlib_codec_async_opts_dyn(ScrDyn *data, double mode_d, ScrDyn *opts, Sc
   int mode = (int)mode_d;
   ScrZlibOptions o;
   if (!scr_zlib_async_options(mode, opts, &o, cb)) return;
-  ScrBytes *input = scr_zlib_input_dyn(data, true);
+  ScrBytes *input = scr_zlib_input_dyn(data, true, o.encoding);
   if (!input) {
     scr_zlib_options_drop(&o);
     scr_closure_release(cb);
@@ -1154,7 +1297,7 @@ ScrPromise *scr_zlib_codec_promise_dyn(ScrDyn *data, double mode_d, ScrDyn *opts
     scr_promise_reject_pending(promise);
     return promise;
   }
-  ScrBytes *input = scr_zlib_input_dyn(data, true);
+  ScrBytes *input = scr_zlib_input_dyn(data, true, o.encoding);
   if (!input) {
     scr_zlib_options_drop(&o);
     scr_promise_reject_pending(promise);
@@ -1177,7 +1320,7 @@ void scr_zlib_info_async_submit(const ScrBytes *data, ScrZlibEngine *eng, const 
 void scr_zlib_info_async_submit_dyn(ScrDyn *data, ScrZlibEngine *eng, const ScrZlibOptions *o,
                                     ScrClosure *cb, ScrZlibDynFn fn, void *engine,
                                     ScrZlibInfoBuildFn build) {
-  ScrBytes *input = scr_zlib_input_dyn(data, true);
+  ScrBytes *input = scr_zlib_input_dyn(data, true, o->encoding);
   if (!input) {
     scr_zlib_engine_free(eng);
     build(engine, 0, NULL);
@@ -1201,7 +1344,7 @@ ScrPromise *scr_zlib_info_promise_submit_dyn(ScrDyn *data, ScrZlibEngine *eng,
                                              const ScrZlibOptions *o, void *engine,
                                              ScrZlibInfoBuildFn build) {
   ScrPromise *promise = scr_promise_new();
-  ScrBytes *input = scr_zlib_input_dyn(data, true);
+  ScrBytes *input = scr_zlib_input_dyn(data, true, o->encoding);
   if (!input) {
     scr_zlib_engine_free(eng);
     build(engine, 0, NULL);
@@ -1239,6 +1382,22 @@ static void scr_zlib_async_submit_engine(ScrZlibEngine *eng, const ScrBytes *dat
   op->info_engine = info_engine; /* moves */
   op->info_build = info_build;
   op->dfn = dfn;
+  if (o->signal) {
+    if (o->signal_aborted) {
+      op->error = scr_zlib_abort_error(o->signal);
+      op->state = SCR_ZLIB_OP_FAILED;
+      scr_work_submit_done(op, &scr_zlib_opts_after, &scr_zlib_opts_destroy);
+      return;
+    }
+    op->signal = scr_dyn_retain(o->signal);
+    ScrClosure *clo = scr_closure_new((void *)&scr_zlib_opts_abort_cb, 1);
+    ScrBox *box = scr_box_new_obj(&scr_zlib_ptr_keep_v, &scr_zlib_ptr_drop_v, NULL);
+    scr_box_set_ref(box, op);
+    clo->caps[0] = box;
+    ScrDyn *listener = scr_dyn_new_func(clo, &scr_zlib_opts_abort_cb, 0, "()", "onAbort");
+    op->dispose = scr_optional_event_target->add_abort_listener(o->signal, listener);
+    scr_dyn_release(listener);
+  }
   scr_work_submit(op, &scr_zlib_opts_work, &scr_zlib_opts_after, &scr_zlib_opts_destroy);
 }
 

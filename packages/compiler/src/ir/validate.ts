@@ -156,7 +156,17 @@ function validateNativeIntLiteral(
   const low = kind === "i64" ? -(2n ** 63n) : 0n;
   const high = kind === "i64" ? 2n ** 63n - 1n : 2n ** 64n - 1n;
   if (exact < low || exact > high) err(`${kind} literal ${spelling} is out of range`, loc);
-  if (!Number.isFinite(value)) err(`${kind} literal value must be a finite number`, loc);
+  if (!Number.isFinite(value)) {
+    err(`${kind} literal value must be a finite number`, loc);
+  } else {
+    const expected = Number(exact);
+    if (value !== expected || Object.is(value, -0)) {
+      err(
+        `${kind} literal value ${value} disagrees with spelling ${JSON.stringify(spelling)}`,
+        loc,
+      );
+    }
+  }
 }
 
 /** The arrIntrinsic methods an `i64`/`u64` element array supports: the raw

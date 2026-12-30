@@ -70,6 +70,9 @@ export interface NativeIntDenseLoop {
   kind: "i64" | "u64";
   start: IrExpr;
   limit: IrExpr;
+  /** Arrays whose `.length` is read by `start` or `limit` (must stay
+   * unmodified across the loop so the hoisted entry bound remains valid). */
+  limitArrays: readonly IrExpr[];
   inclusive: boolean;
   step: number;
 }
@@ -162,13 +165,105 @@ export function denseArrayKey(arr: IrExpr, allowField = false): string | null {
 
 function nativeIntLitValue(e: IrExpr): bigint | null {
   if (e.kind !== "numLit" || (e.type.kind !== "i64" && e.type.kind !== "u64")) return null;
-  if (e.spelling !== undefined) return BigInt(e.spelling);
-  return Number.isSafeInteger(e.value) ? BigInt(e.value) : null;
+  if (e.spelling === undefined || !/^-?(?:0|[1-9][0-9]*)$/.test(e.spelling)) return null;
+  const exact = BigInt(e.spelling);
+  if (Number(exact) !== e.value || Object.is(e.value, -0)) return null;
+  return exact;
+}
+
+/** Pure inline native-integer conversions allowed inside fail-closed dense
+ * loops over record/class array fields. */
+const PURE_DENSE_FIELD_LIB_CALLS: ReadonlySet<string> = new Set([
+  "int.i64ToU64",
+  "int.u64ToI64",
+  "int.i64ToF64",
+  "int.u64ToF64",
+  "int.f64ToI64",
+  "int.f64ToU64",
+  "int.f64BitsToU64",
+  "int.u64BitsToF64",
+]);
+
+/** Fail-closed purity check for dense loops that read or write arrays stored
+ * in record/class fields (or bound by a field array's `.length`). Only
+ * explicitly known-pure expressions and statements are admitted; keyed writes,
+ * calls, callbacks, dynamic ops, and field/record writes are all rejected. */
+function isPureDenseFieldLoop(
+  nodes: readonly (IrExpr | IrStmt)[],
+  isCounter: (id: string) => boolean,
+): boolean {
+  const expr = (e: IrExpr): boolean => {
+    switch (e.kind) {
+      case "numLit":
+      case "strLit":
+      case "boolLit":
+      case "unitLit":
+      case "varRef":
+        return true;
+      case "bin":
+      case "logical":
+      case "nullish":
+      case "strEq":
+      case "strCmp":
+        return expr(e.left) && expr(e.right);
+      case "unary":
+      case "toBool":
+        return expr(e.operand);
+      case "ternary":
+        return expr(e.cond) && expr(e.then) && expr(e.else_);
+      case "recordGet":
+      case "fieldGet":
+        return expr(e.obj);
+      case "arrayGet":
+        return expr(e.arr) && expr(e.index);
+      case "arrIntrinsic":
+        return e.method === "length" && e.args.length === 0 && expr(e.receiver);
+      case "strIntrinsic":
+        return (
+          (e.method === "length" || e.method === "charCodeAt") &&
+          expr(e.receiver) &&
+          e.args.every(expr)
+        );
+      case "libCall":
+        return PURE_DENSE_FIELD_LIB_CALLS.has(e.fn) && e.args.every(expr);
+      default:
+        return false;
+    }
+  };
+  const stmt = (s: IrStmt): boolean => {
+    switch (s.kind) {
+      case "varDecl":
+        return s.init === null || expr(s.init);
+      case "assign":
+        return expr(s.value);
+      case "exprStmt":
+        return expr(s.expr);
+      case "if":
+        return expr(s.cond) && s.then.every(stmt) && (s.else_ === null || s.else_.every(stmt));
+      case "block":
+        return s.body.every(stmt);
+      case "break":
+        return true;
+      case "return":
+        return s.value === null || expr(s.value);
+      case "arraySet":
+        return (
+          s.index.kind === "varRef" &&
+          isCounter(s.index.localId) &&
+          expr(s.arr) &&
+          expr(s.index) &&
+          expr(s.value)
+        );
+      default:
+        return false;
+    }
+  };
+  return nodes.every((node) => ("type" in node ? expr(node as IrExpr) : stmt(node as IrStmt)));
 }
 
 /** A pure, repeatable i64/u64 bound expression that can be evaluated in the
  * hoisted entry guard before the loop runs without observable side effects. */
-function collectPureIntBoundVars(e: IrExpr, vars: Set<string>): boolean {
+function collectPureIntBoundVars(e: IrExpr, vars: Set<string>, limitArrays: IrExpr[]): boolean {
   if (nativeIntLitValue(e) !== null) return true;
   if (e.kind === "varRef") {
     vars.add(e.localId);
@@ -188,6 +283,7 @@ function collectPureIntBoundVars(e: IrExpr, vars: Set<string>): boolean {
     ) {
       if (arg.receiver.kind === "varRef") {
         vars.add(arg.receiver.localId);
+        limitArrays.push(arg.receiver);
         return true;
       }
       if (
@@ -195,6 +291,7 @@ function collectPureIntBoundVars(e: IrExpr, vars: Set<string>): boolean {
         arg.receiver.obj.kind === "varRef"
       ) {
         vars.add(arg.receiver.obj.localId);
+        limitArrays.push(arg.receiver);
         return true;
       }
     }
@@ -203,7 +300,7 @@ function collectPureIntBoundVars(e: IrExpr, vars: Set<string>): boolean {
     e.kind === "bin" &&
     (e.op === "-" || e.op === "+") &&
     nativeIntLitValue(e.right) !== null &&
-    collectPureIntBoundVars(e.left, vars)
+    collectPureIntBoundVars(e.left, vars, limitArrays)
   ) {
     return true;
   }
@@ -267,7 +364,11 @@ export function matchNativeIntDenseShape(
   // Start and limit must be pure and never reference the counter or any
   // variable written inside the loop body.
   const boundVars = new Set<string>();
-  if (!collectPureIntBoundVars(start, boundVars) || !collectPureIntBoundVars(limit, boundVars))
+  const limitArrays: IrExpr[] = [];
+  if (
+    !collectPureIntBoundVars(start, boundVars, limitArrays) ||
+    !collectPureIntBoundVars(limit, boundVars, limitArrays)
+  )
     return null;
   if (boundVars.has(counter)) return null;
   for (const id of boundVars) {
@@ -301,7 +402,7 @@ export function matchNativeIntDenseShape(
   return {
     counter,
     length: null,
-    nativeInt: { counter, kind, start, limit, inclusive, step },
+    nativeInt: { counter, kind, start, limit, limitArrays, inclusive, step },
     range: { min: 0, max: INT32_MAX - 1 },
   };
 }
@@ -355,7 +456,8 @@ export function matchNativeIntDenseWhileShape(
   const step = Number(stepBig);
 
   const boundVars = new Set<string>();
-  if (!collectPureIntBoundVars(limit, boundVars)) return null;
+  const limitArrays: IrExpr[] = [];
+  if (!collectPureIntBoundVars(limit, boundVars, limitArrays)) return null;
   if (boundVars.has(counter)) return null;
   for (const id of boundVars) {
     const bv = locals.get(id);
@@ -398,6 +500,7 @@ export function matchNativeIntDenseWhileShape(
       kind,
       start: loop.cond.left,
       limit,
+      limitArrays,
       inclusive,
       step,
     },
@@ -539,8 +642,7 @@ export function matchDenseArrayLoop(
   if (shape.range.min < 0 || !loop.cond) return null;
   const isNative = shape.nativeInt !== undefined;
   let nodes = 0,
-    nested = false,
-    hasSideEffect = false;
+    nested = false;
   const candidates = new Map<string, IrExpr>();
   // Arrays written, resized, or indexed other than at the counter by an
   // element write.
@@ -559,17 +661,13 @@ export function matchDenseArrayLoop(
   const expr = (e: IrExpr): boolean => {
     if (++nodes > MAX_LOOP_NODES) return false;
     if (e.kind === "assignExpr" || e.kind === "incDec") disturbed.add(e.localId);
-    if (e.kind === "call" || e.kind === "virtualCall" || e.kind === "callValue" || e.kind === "new")
-      hasSideEffect = true;
     if (e.kind === "arrayGet") access(e.arr, e.index);
     const reader = elementReaderCall(e);
     if (reader) access(reader.arr, reader.index);
     if (e.kind === "arrIntrinsic") {
       if (e.method === "getNumber" && e.args[0]) access(e.receiver, e.args[0]);
-      else if (e.method !== "length") {
-        hasSideEffect = true;
-        if (e.receiver.kind === "varRef") disturbed.add(e.receiver.localId);
-      }
+      else if (e.method !== "length" && e.receiver.kind === "varRef")
+        disturbed.add(e.receiver.localId);
     }
     return everyExprChild(e, expr, stmt);
   };
@@ -578,19 +676,10 @@ export function matchDenseArrayLoop(
     if (s.kind === "for" || s.kind === "while" || s.kind === "doWhile" || s.kind === "forOf")
       nested = true;
     if (s.kind === "assign" || s.kind === "varDecl") disturbed.add(s.localId);
-    if (
-      s.kind === "recordSet" ||
-      s.kind === "fieldSet" ||
-      s.kind === "arraySetLength" ||
-      s.kind === "arrayDelete"
-    )
-      hasSideEffect = true;
     if (s.kind === "arraySet") {
       access(s.arr, s.index);
-      if (s.index.kind !== "varRef" || !isCounter(s.index.localId)) {
-        hasSideEffect = true;
-        if (s.arr.kind === "varRef") disturbed.add(s.arr.localId);
-      }
+      if (s.arr.kind === "varRef" && (s.index.kind !== "varRef" || !isCounter(s.index.localId)))
+        disturbed.add(s.arr.localId);
     }
     if (s.kind === "arraySetUndefined") {
       // A present undefined at a counter only where it stores a missing
@@ -629,16 +718,63 @@ export function matchDenseArrayLoop(
         ? arr.localId === id || (!unaliased.has(id) && !unaliased.has(arr.localId))
         : !unaliased.has(id),
     );
+  const pureFieldLoop = (): boolean =>
+    undefinedStores.length === 0 && isPureDenseFieldLoop(nodesOfLoop, isCounter);
+  let pureFieldChecked: boolean | null = null;
+  const isPureField = (): boolean => (pureFieldChecked ??= pureFieldLoop());
+
+  // Any array whose `.length` forms the hoisted native-int entry limit must
+  // keep its exact length across the loop (otherwise the loop could grow the
+  // limit array mid-loop and iterate past another indexed array's `filled`).
+  if (shape.nativeInt !== undefined) {
+    for (const limitArr of shape.nativeInt.limitArrays) {
+      if (limitArr.kind === "varRef") {
+        const lid = limitArr.localId;
+        const llocal = locals.get(lid);
+        if (
+          !llocal ||
+          llocal.type.kind !== "array" ||
+          llocal.boxed ||
+          llocal.tdz ||
+          disturbed.has(lid) ||
+          !initialized.has(lid) ||
+          !preservesArrayLength(
+            nodesOfLoop,
+            { receiver: lid, inRange: counter, inRangeHigh: high },
+            locals,
+            unaliased,
+          )
+        )
+          return null;
+      } else if (
+        (limitArr.kind === "recordGet" || limitArr.kind === "fieldGet") &&
+        limitArr.obj.kind === "varRef"
+      ) {
+        const owner = locals.get(limitArr.obj.localId);
+        if (
+          !owner ||
+          owner.boxed ||
+          owner.tdz ||
+          disturbed.has(limitArr.obj.localId) ||
+          !initialized.has(limitArr.obj.localId) ||
+          !isPureField()
+        )
+          return null;
+      } else {
+        return null;
+      }
+    }
+  }
+
   const arrays = new Map<string, IrExpr>();
   for (const [id, ref] of candidates) {
     if (ref.kind !== "varRef") {
       // Loop-invariant record/class field holding an array (native-int loops
-      // only): safe when the loop has no calls, field/record writes, or
-      // out-of-counter array mutations that could resize or rebind the field.
+      // only): fail closed with `isPureDenseFieldLoop`, admitting only
+      // known-pure expressions and counter-indexed array writes.
       if (
         !isNative ||
-        hasSideEffect ||
-        undefinedStores.length > 0 ||
+        !isPureField() ||
         (ref.kind !== "recordGet" && ref.kind !== "fieldGet") ||
         ref.obj.kind !== "varRef"
       )

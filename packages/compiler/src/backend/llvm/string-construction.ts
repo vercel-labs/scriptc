@@ -29,10 +29,15 @@ export function numberPart(part: IrExpr): IrExpr | null {
 }
 
 /** Evaluate string parts, and the operands of number parts, left to right. */
-export function emitConcatInputs(host: LlvmEmitterContext, parts: readonly IrExpr[]): LlValue[] {
+export function emitConcatInputs(
+  host: LlvmEmitterContext,
+  parts: readonly IrExpr[],
+  relinquished?: IrExpr & { kind: "varRef" },
+): LlValue[] {
   return emitStringInputs(
     host,
     parts.map((part) => numberPart(part) ?? part),
+    relinquished,
   );
 }
 

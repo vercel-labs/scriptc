@@ -40,6 +40,32 @@ function mutateAndReturn(): string {
 }
 reent = "" + reent + ":" + mutateAndReturn() + ".";
 
+// Reentrant RHS reassigns a captured string to a fresh heap string and then
+// rereads that captured variable (and a helper returning it) in later parts.
+function reentrantCaptured(): string {
+  let cap = "cap-init-" + String(100);
+  function replaceCap(): string {
+    cap = "cap-fresh-" + String(200);
+    return ":";
+  }
+  function readCap(): string {
+    return cap;
+  }
+  cap = "" + cap + replaceCap() + cap + "|" + readCap();
+  return cap;
+}
+
+// Same reentrant reassignment and reread on a module-level (global) string.
+let reentGlobal = "glob-init-" + String(300);
+function replaceGlobal(): string {
+  reentGlobal = "glob-fresh-" + String(400);
+  return ":";
+}
+function readGlobal(): string {
+  return reentGlobal;
+}
+reentGlobal = "" + reentGlobal + replaceGlobal() + reentGlobal + "|" + readGlobal();
+
 let throwing = "safe";
 function boom(): string {
   throw new Error("rhs-failed");
@@ -56,6 +82,8 @@ console.log(topBuf.slice(0, 20) + ":" + String(topBuf.length));
 console.log(topSingle.slice(0, 10) + ":" + String(topSingle.length));
 console.log(kept + "|" + preSlice + "|" + shared);
 console.log(reent);
+console.log(reentrantCaptured());
+console.log(reentGlobal);
 console.log(throwing + "|" + caughtMsg);
 `;
 

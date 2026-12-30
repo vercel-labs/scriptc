@@ -3785,10 +3785,14 @@ export function emitStringSelfConcatAssign(
   const parts = stringParts(suffix);
   const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
   const charCode = mixed ? null : emitter.emitSingleCharCode(suffix);
-  const inputs = mixed ? emitConcatInputs(emitter, parts) : [];
-  // The concat only reads the suffix; relinquishing the binding below
-  // runs no code that could rebind a borrowed local.
-  const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
+  // Relinquishing `localId` below clears and releases its post-suffix slot
+  // before the runtime reads the operands, so suffix operands that read from
+  // `localId` (directly or through a borrowed-return helper) must retain
+  // their own frame-owned snapshots rather than borrowing the slot.
+  const relinquished = left.kind === "varRef" ? left : undefined;
+  const inputs = mixed ? emitConcatInputs(emitter, parts, relinquished) : [];
+  const right =
+    mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix], relinquished)[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
   if (b.kind === "boxed") {

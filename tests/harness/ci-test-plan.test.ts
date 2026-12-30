@@ -192,9 +192,9 @@ test("the sanitized native frontend builds run in a dedicated required job", () 
   const job = jobs["native_frontend_san"]!;
   expect(job).toBeDefined();
   expect(job["runs-on"]).toBe("ubuntu-24.04");
-  // The queue leaves the sanitized shards to the push to main, which runs this job.
+  // The pull request's gate leaves the sanitized shards to the push to main, which runs this job.
   expect(job.if).toBe(
-    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}",
+    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' }}",
   );
   expect(job.needs).toEqual(expect.arrayContaining(["validation_scope", "lanes", "native_linux"]));
   expect(job["timeout-minutes"]).toBeGreaterThanOrEqual(30);
@@ -579,19 +579,15 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
   expect(linux.strategy.matrix.exclude).toEqual(
     Array.from({ length: 10 }, (_, index) => ({ flavor: "plain", shard: 21 + index })),
   );
-  // The matrix follows the run's tier: the queue runs the plain shards its plan reports, a push to main the
-  // sanitized shards, and a full run both flavors. Evaluate each expression for a tier.
-  const linuxMatrix = (tier: "queue" | "post" | "full") => {
-    const queue = tier === "queue" ? "true" : "false";
+  // The matrix follows the run's tier: a push to main runs the sanitized shards, a full run both flavors.
+  // Evaluate each expression for a tier.
+  const linuxMatrix = (tier: "post" | "full") => {
     const post = tier === "post" ? "true" : "false";
-    const plan = JSON.stringify(JSON.stringify(Array.from({ length: 20 }, (_, i) => i + 1)));
     const evaluate = (value: string): unknown => {
       const single = /^\$\{\{(.*)\}\}$/s.exec(value);
       expect(single, value).not.toBeNull();
       const expression = single![1]!
-        .replaceAll("needs.lanes.outputs.queue", JSON.stringify(queue))
         .replaceAll("needs.lanes.outputs.post", JSON.stringify(post))
-        .replaceAll("needs.queue_plan.outputs.plain_shards", plan)
         .replaceAll("fromJSON", "JSON.parse");
       return new Function(`return (${expression});`)();
     };
@@ -601,7 +597,6 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
     };
   };
   const all = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
-  expect(linuxMatrix("queue")).toEqual({ flavor: ["plain"], shard: all(20) });
   expect(linuxMatrix("post")).toEqual({ flavor: ["san"], shard: all(30) });
   expect(linuxMatrix("full")).toEqual({ flavor: ["plain", "san"], shard: all(30) });
   const shardsOf = (flavor: string): number[] =>

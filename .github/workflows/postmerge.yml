@@ -1,15 +1,15 @@
 name: Post-merge lanes
 
-# The lanes the merge queue does not run, on the newest green main commit: the complete macOS suite (ci.yml's macos
-# lane) and the release rehearsal (release-dry-run.yml). The queue's required check runs every other lane before a
-# batch lands, so main's own push run mostly confirms it; a macOS-only or release-only break used to wait for the
-# nightly sweep, and once went unseen for four days.
+# The lanes a push to main does not run, on the newest green main commit: the complete macOS suite (ci.yml's macos
+# lane) and the release rehearsal (release-dry-run.yml). A pull request's gate runs the light gate, and main's own
+# push run runs the global lanes, so a macOS-only or release-only break would wait for the nightly sweep; it once
+# went unseen for four days.
 #
 # A run starts whenever a CI push run on main succeeds, and every three hours in case none does. It tests the
 # newest commit whose CI push run is green, and does nothing when the previous run already tested that commit.
 #
 # When a lane job turns red (it was green at its last result), the run bisects the batches that landed on main
-# since that job's last green commit (each push to main: one merge queue merge) and then the commits of the first
+# since that job's last green commit (the pushes to main) and then the commits of the first
 # bad batch, on one runner per red job, and names the first bad commit in the job summary and in the
 # postmerge-blame artifact (scripts/postmerge.mjs). It opens no issue and no pull request.
 #
@@ -72,8 +72,7 @@ jobs:
     if: ${{ needs.pick.outputs.skip == 'false' }}
     uses: ./.github/workflows/ci.yml
     # This job's permissions are the ceiling for the whole called graph, and GitHub validates every job in it
-    # whether or not the job runs: the lane selector reads pull requests, the fast tier's merge-queue artifact
-    # reuse reads actions, and CI asks for nothing more.
+    # whether or not the job runs: the lane selector reads pull requests, and CI asks for nothing more.
     permissions:
       contents: read
       pull-requests: read

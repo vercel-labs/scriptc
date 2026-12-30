@@ -1,18 +1,18 @@
 name: Canary post-merge corpus
 
-# The plain differential corpus on every push to canary, after the merge queue has landed it. Canary's merge queue
-# and push runs take the light tier (ci.yml), which runs fast_tests and none of the plain shards, so a corpus
-# regression that only shows in a plain shard would land on canary unseen. This workflow runs the same twenty plain
-# shards a merge queue group runs on main (ci.yml's tests job, plain flavor), on the pushed commit.
+# The plain differential corpus on every push to canary. Canary's push runs take the light tier (ci.yml), which
+# runs fast_tests and the gate's sample and none of the plain shards, so a corpus regression that only shows in a
+# plain shard would land on canary unseen. This workflow runs the same twenty plain shards a full run spends on
+# main (ci.yml's tests job, plain flavor), on the pushed commit.
 #
-# It is not a required check. It does not run for pull requests or in the merge queue, and no branch rule or
-# merge-ready flow lists its jobs, so a red run reports a regression without blocking a merge. Each shard is its
+# It is not a required check. It does not run for pull requests, and no branch rule or merge-ready flow lists its
+# jobs, so a red run reports a regression without blocking a merge. Each shard is its
 # own job named by shard number; a failing shard uploads the tests it reported as failing
 # (scripts/ci-failure-reporter.mjs); and the summary job writes the run summary with the failing shards, a link to
 # each shard's log, and the corpus programs that failed.
 #
 # Runner cost: one native package build and twenty shards of at most 60 minutes each, the same count and caching a
-# merge queue group uses on main. One run at a time: a running run finishes, and of the pushes that land meanwhile
+# plain lane uses on main. One run at a time: a running run finishes, and of the pushes that land meanwhile
 # only the newest keeps a run (GitHub cancels the older pending ones).
 
 on:

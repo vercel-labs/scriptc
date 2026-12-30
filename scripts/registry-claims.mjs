@@ -251,20 +251,18 @@ mine.names.push({ number: Infinity, title: here });
 // untrusted and a foreign title can embed another checkout's branch string.
 mine.local = true;
 // Committed and uncommitted changes since the branch left the base branch, and
-// untracked files as wholly added. A merge queue group's synthetic head has
-// no history of its own in the shallow checkout; the pull request it came
-// from already ran this check, so the merge-group run compares the head with
-// itself instead of failing to find a merge base.
+// untracked files as wholly added. A push's shallow checkout may lack the
+// history a merge base with the integration branch needs, so it compares the
+// head with itself instead of failing to find one.
 const branchBase = (() => {
   try {
     return git("merge-base", BASE, "HEAD").trim();
   } catch (error) {
-    // A merge queue group's synthetic head has no history of its own, and a
-    // push has no branch under test: neither can have a merge base with the
-    // integration branch, and neither should fail the gate for it. A pull
+    // A push has no branch under test: it cannot have a merge base with the
+    // integration branch, and it should not fail the gate for it. A pull
     // request still requires one.
     const event = process.env["GITHUB_EVENT_NAME"];
-    if (event === "merge_group" || event === "push") return "HEAD";
+    if (event === "push") return "HEAD";
     throw error;
   }
 })();

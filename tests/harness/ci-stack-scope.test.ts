@@ -90,7 +90,6 @@ test.each([
   ],
   ["main push", "push", {}, true],
   ["push with stack metadata", "push", upper, true],
-  ["merge queue group", "merge_group", upper, true],
   ["missing PR", "pull_request", {}, true],
   ["missing repository", "pull_request", { pull_request: upper.pull_request }, true],
   ["empty repository", "pull_request", { ...upper, repository: { full_name: "" } }, true],
@@ -223,7 +222,7 @@ test("a pull request runs the fast tier unless the ci:full label asks for the fu
     pull_request: { ...ordinary.pull_request, head: { repo: { full_name: "someone/scriptc" } } },
   };
   expect(runScopeOutputs("pull_request", fork)).toBe("full=true\ntier=fast\n");
-  for (const eventName of ["push", "merge_group", "schedule"])
+  for (const eventName of ["push", "schedule"])
     expect(runScopeOutputs(eventName, { repository: ordinary.repository }), eventName).toBe(
       "full=true\ntier=full\n",
     );
@@ -264,7 +263,6 @@ test("every CI job is gated and included in the required test check", () => {
     expect(workflow.jobs.test!.needs, name).toContain(name);
   }
   expect(workflow.jobs.lanes!.if).toBe(`\${{ ${full} }}`);
-  expect(workflow.jobs.queue_plan!.if).toBe(`\${{ ${full} }}`);
   expect(workflow.jobs.code_quality!.if).toBeUndefined();
   expect(workflow.jobs.test!.needs).toContain("validation_scope");
   expect(workflow.jobs.test!.needs).toContain("code_quality");
@@ -272,46 +270,29 @@ test("every CI job is gated and included in the required test check", () => {
   expect(workflow.jobs.test!.if).toBe("${{ always() }}");
 });
 
-test("the queue runs the fast gate, and a push to main runs the global lanes it leaves out", () => {
-  // Every job whose lane the queue no longer runs is switched off there; the plain shards, their build and the
-  // checks above them are what is left.
-  const postOnly = [
-    "tests_macos_smoke",
-    "effects",
-    "island_conformance",
-    "coverage",
-    "three_nodes_san",
-    "native_frontend_san",
-    "bootstrap_seed_plain",
-    "bootstrap_seed_san",
-    "native_compiler",
-    "bootstrap_plain",
-    "bootstrap_san",
-    "linux_host_clang",
-    "checker_identity",
-    "llvm_artifacts_linux_x64",
-    "llvm_artifacts_linux_x64_musl",
-    "llvm_artifacts_linux_x64_wasi",
-    "windows_cli",
-    "llvm_artifacts_windows_x64",
-    "mobile_runtime_packs",
-  ];
-  for (const name of postOnly)
-    expect(workflow.jobs[name]!.if, name).toContain("needs.lanes.outputs.queue != 'true'");
-  // The merge queue runs the plain flavor only, with the shard list the plan job reports; a push to main runs the
-  // sanitized flavor the queue leaves out.
-  const tests = workflow.jobs.tests!;
-  expect(tests.if).not.toContain("post != 'true'");
-  expect(tests.strategy!.matrix!.flavor).toContain("needs.lanes.outputs.queue == 'true'");
-  expect(tests.strategy!.matrix!.flavor).toContain("needs.lanes.outputs.post == 'true'");
-  expect(tests.strategy!.matrix!.shard).toContain("needs.queue_plan.outputs.plain_shards");
-  expect(tests.needs).toContain("queue_plan");
-  // The full parity sweep is off in the queue; the baseline completeness pass runs in code_quality, which every
-  // tier needs.
-  expect(workflow.jobs.ts7_parity!.if).toContain("needs.lanes.outputs.queue != 'true'");
+test("a push to main runs the global lanes the gate leaves out, and merging starts no queue group", () => {
+  // A push to main runs every lane a pull request's gate leaves out; nothing switches a job off there.
+  expect("merge_group" in workflow.on!).toBe(false);
+  expect(workflow.jobs.tests!.if).not.toContain("post != 'true'");
+  // The sanitized flavor is the push's; a full run adds the plain one.
+  expect(workflow.jobs.tests!.strategy!.matrix!.flavor).toContain(
+    "needs.lanes.outputs.post == 'true'",
+  );
+  expect(workflow.jobs.tests!.strategy!.matrix!.flavor).toContain(`fromJSON('["plain", "san"]')`);
+  expect(workflow.jobs.tests!.needs).not.toContain("queue_plan");
+  // The baseline completeness pass runs in code_quality, which every tier needs; the full sweep runs with every
+  // lane, and in the gate when the change can move a build command.
   expect(workflow.jobs.code_quality!.steps!.map((step) => step.run)).toContain(
     "pnpm test:ts7 --baselines-only",
   );
+  expect(workflow.jobs.ts7_parity!.if).toContain(full);
+  // The gate's own job is the pull request's fast tier's, and a full run leaves it off. The corpus sample and the
+  // parity sweep report on a push instead, until canary's corpus and its two parity cases are green.
+  expect(workflow.jobs.gate_smoke_linux!.if).toContain("needs.lanes.outputs.fast == 'true'");
+  for (const name of ["gate_sample", "gate_ts7"])
+    expect(workflow.jobs[name]!.if, name).toContain("needs.lanes.outputs.post == 'true'");
+  for (const name of ["gate_smoke_linux", "gate_sample", "gate_ts7"])
+    expect(workflow.jobs[name]!.if, name).not.toContain("queue");
 });
 
 test("a lane the base revision's selector does not name leaves its job off", () => {
@@ -336,7 +317,6 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "macos_smoke",
     "post",
     "profile",
-    "queue",
     "self_build",
   ]);
   for (const [lane, output] of Object.entries(outputs))
@@ -345,17 +325,6 @@ test("a lane the base revision's selector does not name leaves its job off", () 
 
 // The jobs each tier requires. Everything else is skipped there, and a skip is not a failure unless the job is
 // in that tier's set.
-const queueJobs = new Set([
-  "validation_scope",
-  "lanes",
-  "queue_plan",
-  "code_quality",
-  "native_linux",
-  "tests",
-  "ir_contract",
-  "frontend_python",
-  "frontend_go",
-]);
 const postJobs = new Set([
   "validation_scope",
   "lanes",
@@ -404,25 +373,18 @@ function runGate(
     frontend_go: "true",
   },
   tier = "full",
-  mode: "full" | "queue" | "post" = "full",
+  mode: "full" | "post" = "full",
 ) {
-  const tierOutputs =
-    mode === "queue"
-      ? { queue: "true", post: "false" }
-      : mode === "post"
-        ? { queue: "false", post: "true" }
-        : { queue: "false", post: "false" };
+  const tierOutputs = mode === "post" ? { post: "true" } : { post: "false" };
   const needs = Object.fromEntries(
     (workflow.jobs.test!.needs as string[]).map((name) => {
       const lane = laneOf(name);
       const skipped =
         full === "false"
           ? heavyJobs.includes(name)
-          : mode === "queue"
-            ? !queueJobs.has(name)
-            : mode === "post"
-              ? !postJobs.has(name)
-              : lane !== undefined && lanes[lane] === "false";
+          : mode === "post"
+            ? !postJobs.has(name)
+            : lane !== undefined && lanes[lane] === "false";
       return [
         name,
         {
@@ -603,7 +565,7 @@ test("a selected contract or frontend lane failing fails the required check in e
     frontend_python: "true",
     frontend_go: "true",
   };
-  for (const mode of ["full", "queue", "post"] as const)
+  for (const mode of ["full", "post"] as const)
     for (const job of ["ir_contract", "frontend_python", "frontend_go"])
       expect(
         runGate("true", { [job]: "failure" }, selected, "full", mode).status,
@@ -616,29 +578,8 @@ test("a selected contract or frontend lane failing fails the required check in e
     frontend_python: "false",
     frontend_go: "false",
   };
-  for (const mode of ["full", "queue", "post"] as const)
+  for (const mode of ["full", "post"] as const)
     expect(runGate("true", {}, off, "full", mode).status, mode).toBe(0);
-});
-
-test("the merge queue's required check passes on the fast gate alone", () => {
-  const queue = {
-    linux: "true",
-    macos: "false",
-    effects: "false",
-    bootstrap: "false",
-    profile: "false",
-    islands: "false",
-    macos_smoke: "false",
-    fast: "false",
-    ir_contract: "true",
-    frontend_python: "true",
-    frontend_go: "true",
-  };
-  expect(runGate("true", {}, queue, "full", "queue").status).toBe(0);
-  for (const job of ["queue_plan", "native_linux", "tests"])
-    expect(runGate("true", { [job]: "failure" }, queue, "full", "queue").status, job).toBe(1);
-  // A job the queue leaves to the post-merge run is skipped there, and a skip is not a failure.
-  expect(runGate("true", { effects: "failure" }, queue, "full", "queue").status).toBe(0);
 });
 
 test("a push to main requires the global lanes, including the sanitized shards", () => {

@@ -182,12 +182,6 @@
  {
   "file": "scr_bytes_io.c",
   "function": "scr_fs_cb_invoke",
-  "message": "fs.copyFile clone flags have no native lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_bytes_io.c",
-  "function": "scr_fs_cb_invoke",
   "message": "Native filesystem callback fs.%s with these options has no lowering",
   "code": "SC2020"
  },

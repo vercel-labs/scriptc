@@ -5294,6 +5294,7 @@ static const char *scr_errno_text(int e) {
   case ELOOP: return "too many levels of symbolic links";
   case ENXIO: return "no such device or address";
   case ENOSYS: return "function not implemented";
+  case ENOTSUP: return "operation not supported on socket";
   default: return strerror(e);
   }
 }

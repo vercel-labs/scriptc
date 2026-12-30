@@ -3575,6 +3575,15 @@ const RUNTIME_FEATURE_RULES = {
       "fsp.copyFileFlags",
       "fsp.writeFileFlags",
     ],
+    libCall: (node) =>
+      (node.fn === "fs.callbackValue" &&
+        node.args[0]?.kind === "strLit" &&
+        node.args[0].value === "copyFile") ||
+      (node.fn === "fs.callbackCall" &&
+        node.args[0]?.kind === "strLit" &&
+        node.args[0].value === "copyFile" &&
+        node.args[1]?.kind === "dynArrLit" &&
+        node.args[1].elems.length >= 4),
   }),
   inspPromise: rule({
     fns: [

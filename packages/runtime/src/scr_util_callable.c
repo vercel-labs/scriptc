@@ -565,7 +565,7 @@ ScrDyn *scr_util_callbackify(ScrDyn *original) {
     scr_dyn_new_func(closure, uc_callbackified_call, 0, "native:util.callbackify", "callbackified");
   /* original's own descriptors, with a numeric length one longer and a
    * string name suffixed "Callbackified". */
-  ScrDyn *descriptors = scr_dyn_get_own_property_descriptors(original);
+  ScrDyn *descriptors = scr_dyn_get_own_property_descriptors_traps(original);
   if (!descriptors) {
     scr_dyn_release(callbackified);
     return NULL;

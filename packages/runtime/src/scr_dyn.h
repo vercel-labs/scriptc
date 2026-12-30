@@ -1727,6 +1727,7 @@ bool scr_dyn_is_class_capsule(const ScrDyn *d);
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object);
 bool scr_dyn_is_plain_object(ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_descriptors(ScrDyn *object);
+ScrDyn *scr_dyn_get_own_property_descriptors_traps(ScrDyn *object);
 ScrDyn *scr_dyn_set_prototype(ScrDyn *object, ScrDyn *prototype);
 ScrDyn *scr_dyn_prevent_extensions(ScrDyn *object);
 bool scr_dyn_is_extensible(ScrDyn *object);

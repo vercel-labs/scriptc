@@ -1,6 +1,3 @@
-// Callable Proxy values passed to util.callbackify, util.debounce and
-// util.throttle run their traps and report Node's errors for revoked and
-// non-callable Proxies.
 import { callbackify, debounce, throttle } from "node:util";
 
 function attempt(label, run) {

@@ -12895,7 +12895,10 @@ static ScrDyn *scr_dyn_bound_call(ScrClosure *closure, ScrDyn *const *args, size
  * that order and a throwing first read leaves the second unasked. */
 static void scr_dyn_bound_members(ScrDyn *target, ScrStr **name_out, uint32_t *length_out) {
   double length = 0;
-  ScrDyn *length_value = scr_dyn_obj_read(target, "length", 6);
+  ScrStr *length_key = scr_str_new("length", 6);
+  bool has_length = scr_dyn_has_own(target, length_key);
+  scr_str_release(length_key);
+  ScrDyn *length_value = has_length && !scr_exc_pending() ? scr_dyn_obj_read(target, "length", 6) : NULL;
   if (length_value != NULL && length_value->kind == SCR_DYN_NUM && length_value->v.num > 0) {
     length = length_value->v.num;
     if (length > 4294967295.0) length = 4294967295.0;
@@ -12919,6 +12922,11 @@ ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc) {
   }
   ScrDyn *bound = scr_dyn_new_arr();
   for (size_t i = 1; i < argc; i++) scr_dyn_arr_push(bound, scr_dyn_retain(args[i]));
+  ScrDyn *prototype = scr_dyn_get_prototype(target);
+  if (prototype == NULL) {
+    scr_dyn_release(bound);
+    return NULL;
+  }
   /* A callable Proxy is not a native function closure: reading its
    * v.fn fields would reinterpret the proxy, so name and length come from
    * the ordinary properties and only a native function's identity supplies
@@ -12929,6 +12937,7 @@ ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc) {
   if (scr_exc_pending()) {
     scr_dyn_release(bound);
     scr_str_release(original);
+    scr_dyn_release(prototype);
     return NULL;
   }
   ScrStr *prefix = scr_str_new("bound ", 6);
@@ -12948,7 +12957,23 @@ ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc) {
   size_t bound_count = argc ? argc - 1 : 0;
   uint32_t arity =
       bound_count < target_arity ? target_arity - (uint32_t)bound_count : 0;
-  return scr_dyn_new_func(closure, &scr_dyn_bound_call, arity, "%bound", name->data);
+  ScrDyn *result = scr_dyn_new_func(closure, &scr_dyn_bound_call, arity, "%bound", name->data);
+  bool custom_prototype = false;
+  if (scr_dyn_function_proto_hook) {
+    ScrDyn *ordinary = scr_dyn_function_proto_hook();
+    custom_prototype = ordinary == NULL || ordinary != prototype;
+    scr_dyn_release(ordinary);
+  }
+  if (custom_prototype) {
+    ScrDyn *table = scr_dyn_function_properties(result);
+    ScrDyn *replacement = prototype->kind == SCR_DYN_NULL ? NULL : scr_dyn_retain(prototype);
+    scr_dyn_region_store(table, replacement ? replacement : scr_dyn_undefined());
+    table->prototype = replacement;
+    table->null_proto = replacement == NULL;
+    scr_dyn_release(table);
+  }
+  scr_dyn_release(prototype);
+  return result;
 }
 
 /* ── native handles in the checked-dynamic tree (SCR_DYN_HANDLE) ───────────────────────
@@ -27646,6 +27671,12 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
       scr_dyn_class_reflection_fence(current);
       return NULL;
     }
+    if (current->kind == SCR_DYN_PROXY) {
+      ScrStr *name = scr_str_new(key, key_len);
+      ScrDyn *value = scr_dyn_proxy_get_receiver(current, name, receiver != NULL ? receiver : d);
+      scr_str_release(name);
+      return value;
+    }
     if (current->kind == SCR_DYN_HANDLE) {
       /* A native handle answers through its class (the ops' getters, its
        * methods as values and its prototype members). An island object keeps
@@ -28812,29 +28843,6 @@ ScrDyn *scr_dyn_get_own_property_descriptors(ScrDyn *object) {
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return NULL;
   }
-#ifdef SCR_NATIVE_PROXY
-  if (object->kind == SCR_DYN_PROXY) {
-    ScrDyn *keys = scr_dyn_proxy_key_list(object);
-    if (!keys) return NULL;
-    ScrDyn *result = scr_dyn_new_obj();
-    for (size_t i = 0; i < keys->v.arr.len; i++) {
-      ScrDyn *key = keys->v.arr.items[i];
-      ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(object, key);
-      if (!descriptor) {
-        scr_dyn_release(keys);
-        scr_dyn_release(result);
-        return NULL;
-      }
-      if (descriptor->kind == SCR_DYN_UNDEF) scr_dyn_release(descriptor);
-      else if (key->kind == SCR_DYN_SYMBOL) {
-        scr_dyn_symbol_key_set(result, key, descriptor);
-        scr_dyn_release(descriptor);
-      } else scr_dyn_obj_set(result, key->v.str->data, key->v.str->len, descriptor);
-    }
-    scr_dyn_release(keys);
-    return result;
-  }
-#endif
 #ifdef SCR_JS_OBJECT_MODEL
   if (SCR_HP(object)) {
     ScrDyn *names;
@@ -28910,6 +28918,33 @@ ScrDyn *scr_dyn_get_own_property_descriptors(ScrDyn *object) {
   }
   scr_dyn_release(symbols);
   return result;
+}
+
+ScrDyn *scr_dyn_get_own_property_descriptors_traps(ScrDyn *object) {
+#ifdef SCR_NATIVE_PROXY
+  if (object->kind == SCR_DYN_PROXY) {
+    ScrDyn *keys = scr_dyn_proxy_key_list(object);
+    if (!keys) return NULL;
+    ScrDyn *result = scr_dyn_new_obj();
+    for (size_t i = 0; i < keys->v.arr.len; i++) {
+      ScrDyn *key = keys->v.arr.items[i];
+      ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(object, key);
+      if (!descriptor) {
+        scr_dyn_release(keys);
+        scr_dyn_release(result);
+        return NULL;
+      }
+      if (descriptor->kind == SCR_DYN_UNDEF) scr_dyn_release(descriptor);
+      else if (key->kind == SCR_DYN_SYMBOL) {
+        scr_dyn_symbol_key_set(result, key, descriptor);
+        scr_dyn_release(descriptor);
+      } else scr_dyn_obj_set(result, key->v.str->data, key->v.str->len, descriptor);
+    }
+    scr_dyn_release(keys);
+    return result;
+  }
+#endif
+  return scr_dyn_get_own_property_descriptors(object);
 }
 
 ScrDyn *scr_dyn_own_keys(const ScrDyn *value) {

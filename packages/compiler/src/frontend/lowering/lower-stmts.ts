@@ -162,7 +162,7 @@ import {
   processStreamValueMember,
   programReadsExitCode,
 } from "./builtins/process.js";
-import { heldEnvValueType, refuseHeldEnvCopyHold } from "./builtins/environment.js";
+import { heldEnvValueType, refuseHeldEnvCopyHold, withEnvValue } from "./builtins/environment.js";
 import { isRebindableRequireDecl } from "./rebindable-requires.js";
 import { requireInitFlagStmt } from "./require-initialization.js";
 import { isJsonRequireDecl } from "./json-require.js";
@@ -11971,19 +11971,19 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
       lowerer.mapTypeOf(lowerer.typeOf(target.argumentExpression))?.kind !== "string"
     ) {
       const key = lowerer.lowerExprExpecting(target.argumentExpression, DYN);
-      return {
+      return withEnvValue(lowerer, target.expression, {
         kind: "exprStmt",
         expr: { kind: "libCall", fn: "process.envUnsetDyn", args: [key], type: VOID, loc },
         loc,
-      };
+      });
     }
     const key = lowerKey();
     refuseDefinedEnvWrite(lowerer, key, target);
-    return {
+    return withEnvValue(lowerer, target.expression, {
       kind: "exprStmt",
       expr: { kind: "libCall", fn: "process.envUnset", args: [key], type: VOID, loc },
       loc,
-    };
+    });
   }
   // `delete u.f` on a union of records that every arm declares `f` optional
   // on: dispatch over the arms and write each slot's ABSENT state (the
@@ -13852,18 +13852,18 @@ export function lowerExprStatement(
           // Node ToStrings the assigned value (a Symbol throws).
           if (lowerer.mapTypeOf(lowerer.typeOf(expr.right))?.kind === "string") {
             const value = lowerer.lowerExpr(expr.right);
-            return {
+            return withEnvValue(lowerer, expr.left.expression, {
               kind: "exprStmt",
               expr: { kind: "libCall", fn: "process.envSet", args: [key, value], type: VOID, loc },
               loc,
-            };
+            });
           }
           const value = lowerer.lowerExprExpecting(expr.right, DYN);
-          return {
+          return withEnvValue(lowerer, expr.left.expression, {
             kind: "exprStmt",
             expr: { kind: "libCall", fn: "process.envSetDyn", args: [key, value], type: VOID, loc },
             loc,
-          };
+          });
         }
         if (expr.left.expression.kind === ts.SyntaxKind.SuperKeyword) {
           // `super.x = v`: the base chain's SETTER, called directly over

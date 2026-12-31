@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/process-env-define-property.ts"
+ ],
+ "diags": []
+}

@@ -25,6 +25,7 @@ import { locOf } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 import {
   denotesEnvironment,
+  envValueEffects,
   refuseDefinedEnvKey,
   refuseDefinedEnvWrite,
 } from "./builtins/environment.js";
@@ -213,9 +214,9 @@ function isEnvironmentReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
  * configurable, sloppy or strict. Lowering the receiver as the value its type
  * gives would delete the member from a SNAPSHOT record instead, answering
  * `true` while the actual variable stayed set. The delete therefore takes
- * the same unset the statement form does (lower-stmts.ts), and the receiver
- * — the ambient object or a binding read, neither of which runs program code
- * — is not evaluated at all. */
+ * the same unset the statement form does (lower-stmts.ts), after the
+ * receiver's own expression when it is an effectful definition call
+ * (envValueEffects); the ambient object and a binding read have none. */
 function lowerEnvironmentDeleteExpr(
   lowerer: Lowerer,
   expr: ts.DeleteExpression,
@@ -236,6 +237,7 @@ function lowerEnvironmentDeleteExpr(
   return {
     kind: "seqExpr",
     stmts: [
+      ...envValueEffects(lowerer, target.expression),
       {
         kind: "exprStmt",
         expr: {

@@ -3774,6 +3774,12 @@ void scr_promise_combine_begin(ScrCombine *c, int mode, size_t n, ScrArr *values
   scr_combine_begin(c, mode, n, values, store, fail);
 }
 void scr_promise_combine_add(ScrCombine *c, ScrPromise *in) { scr_combine_add(c, in); }
+void scr_promise_combine_add_growing(ScrCombine *c, ScrPromise *in) {
+  ScrAllState *st = c->st;
+  if (st->values) scr_arr_set_len(st->values, (double)(c->next + 1));
+  st->remaining++;
+  scr_combine_add(c, in);
+}
 void scr_promise_combine_flush(ScrCombine *c) { scr_combine_flush(c); }
 ScrPromise *scr_promise_combine_end(ScrCombine *c) { return scr_combine_end(c); }
 

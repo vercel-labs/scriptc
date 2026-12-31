@@ -46,20 +46,29 @@ export function thenReader(lowerer: Lowerer, loc: SrcLoc): IrExpr {
 
 /** JavaScript builds Promise.all, Promise.allSettled and Promise.any
  * inputs at runtime. Iterator failures reject the result instead of
- * escaping the synchronous call. */
+ * escaping the synchronous call.
+ *
+ * `live` keeps the iterable for the runtime to read one entry at a time:
+ * Node resolves and subscribes each entry before it advances the iterator,
+ * so a thenable whose getter grows the source still has its new entries
+ * read. The default drains the source here and passes the values array. */
 export function checkedPromiseAll(
   lowerer: Lowerer,
   source: IrExpr,
   loc: SrcLoc,
   member: keyof typeof COMBINATOR_LIB_CALLS = "all",
+  options: { live?: boolean } = {},
 ): IrExpr {
-  const name = `%promise.${member}.checked`;
+  const live = options.live === true;
+  const name = `%promise.${member}.${live ? "live" : "checked"}`;
   const type: IrType = { kind: "promise", inner: DYN };
   if (lowerer.liftedFnNamed(name) === undefined) {
     const context = newFnCtx(false, null, null, type);
     lowerer.fnStack.push(context);
     try {
-      const entries = checkedIterableSpread(lowerer, varRef("source", DYN, loc), "", loc);
+      const entries = live
+        ? varRef("source", DYN, loc)
+        : checkedIterableSpread(lowerer, varRef("source", DYN, loc), "", loc);
       lowerer.liftedFns.push({
         name,
         params: [{ localId: "source", name: "source", type: DYN }],

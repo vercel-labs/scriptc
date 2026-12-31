@@ -1201,6 +1201,14 @@ export function lowerPromiseStaticCall(
     // are the values iteration reads, and the countdown combinator treats
     // them as the array's entries.
     if (entries.type.kind === "set") {
+      // A Set whose element type names no promise (untyped JavaScript, or
+      // TypeScript's `new Set()` inferring `Set<unknown>`) has no drain to
+      // that array form. Node reads any iterable and resolves each entry
+      // before it advances, so the runtime keeps the live set: a thenable
+      // whose getter adds to it still has its new entries read.
+      if (entries.type.elem.kind === "dyn") {
+        return checkedPromiseAll(lowerer, entries, loc, "all", { live: true });
+      }
       entries = {
         kind: "setIntrinsic",
         method: "toArray",

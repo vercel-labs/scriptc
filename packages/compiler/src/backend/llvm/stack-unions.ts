@@ -30,6 +30,8 @@ export function canStackUnion(
   return (
     isRefCounted(arm) ||
     arm.kind === "f64" ||
+    arm.kind === "i64" ||
+    arm.kind === "u64" ||
     arm.kind === "bool" ||
     arm.kind === "procStream" ||
     (isUnitType(arm) && value.value.kind === "unitLit")
@@ -92,6 +94,8 @@ export function emitStackUnion(host: LlvmEmitterContext, expr: UnionWrap): Stack
       const bits = B.tmp();
       B.line(`${bits} = zext i1 ${value.name} to i64`);
       B.line(`store i64 ${bits}, ptr ${slot}`);
+    } else if (type.kind === "i64" || type.kind === "u64") {
+      B.line(`store i64 ${value.name}, ptr ${slot}`);
     } else {
       B.line(`store double ${value.name}, ptr ${slot}`);
     }

@@ -35,7 +35,11 @@ export function scalarRecordShape(
     !shape.tuple &&
     shape.fields.every(
       (field) =>
-        field.type.kind === "f64" || field.type.kind === "bool" || inline.record(field.type),
+        field.type.kind === "f64" ||
+        field.type.kind === "i64" ||
+        field.type.kind === "u64" ||
+        field.type.kind === "bool" ||
+        inline.record(field.type),
     )
   );
 }
@@ -85,6 +89,8 @@ export function scalarStandaloneClass(
     !cls.fields.every(
       (field) =>
         field.type.kind === "f64" ||
+        field.type.kind === "i64" ||
+        field.type.kind === "u64" ||
         field.type.kind === "bool" ||
         inline.classField(cls.name, field.name),
     )

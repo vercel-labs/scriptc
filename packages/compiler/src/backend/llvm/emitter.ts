@@ -7505,7 +7505,7 @@ export class LlEmitter {
     layout: EnvironmentLayout,
     closure: string,
     index: number,
-  ): { ptr: string; type: "ptr" | "double" | "i8" } {
+  ): { ptr: string; type: "ptr" | "double" | "i64" | "i8" } {
     const slot = layout.slots[index]!;
     if (slot.kind === "box")
       throw new InternalCompilerError("llvm emitter bug: a boxed capture has no value slot");
@@ -7571,6 +7571,10 @@ export class LlEmitter {
     const value = this.emitExpr(read);
     if (slot.type === "double") {
       B.line(`store double ${value.name}, ptr ${slot.ptr}`);
+      return;
+    }
+    if (slot.type === "i64") {
+      B.line(`store i64 ${value.name}, ptr ${slot.ptr}`);
       return;
     }
     const byte = B.tmp();

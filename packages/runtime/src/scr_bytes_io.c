@@ -164,6 +164,15 @@ static bool scr_fs_read_encoding_check(const ScrDyn *encoding) {
   return false;
 }
 
+/* Node exempts 'buffer' only on getOptions' FIRST encoding read; a later read
+ * that answers 'buffer' is not an encoding name and assertEncoding throws. */
+static bool scr_fs_read_encoding_check_strict(const ScrDyn *encoding) {
+  if (!encoding || !scr_dyn_truthy(encoding)) return true;
+  if (encoding->kind == SCR_DYN_STR && scr_bytes_is_encoding(encoding->v.str)) return true;
+  scr_dyn_arg_value_fail("encoding", "is invalid encoding", encoding);
+  return false;
+}
+
 /* getOptions' validateAbortSignal over the member: only undefined skips it,
  * and the synchronous read validates the signal without acting on an
  * aborted one (no checkAborted in readFileSync). */
@@ -853,6 +862,35 @@ static bool scr_fs_cb_stat_options(const ScrDyn *options, const ScrDyn **normali
  * for the 'buffer' comparison and, unless it is that name, read again for
  * assertEncoding; a `signal` member that is not undefined is validated
  * after the encoding (Node's order), with `options.signal` read twice. */
+static ScrDyn *scr_fs_cb_options_copy(const ScrDyn *options, bool inherited) {
+  if (scr_fs_dyn_absent(options) || options->kind == SCR_DYN_FUNC ||
+      options->kind == SCR_DYN_STR)
+    return NULL;
+  ScrDyn *object = options->kind == SCR_DYN_TYPED_REF
+                       ? scr_dyn_typed_ref_materialize(options)
+                       : scr_dyn_retain((ScrDyn *)options);
+  if (!object) return NULL;
+  ScrArr *keys = inherited ? scr_dyn_for_in_key_strs(object) : scr_dyn_obj_key_strs(object);
+  if (!keys) {
+    scr_dyn_release(object);
+    return NULL;
+  }
+  ScrDyn *copy = scr_dyn_new_obj();
+  for (size_t i = 0; i < (size_t)scr_arr_len(keys) && !scr_exc_pending(); i++) {
+    ScrStr *key = scr_arr_get_ref(keys, (double)i); /* +1 */
+    ScrDyn *value = scr_dyn_obj_read(object, key->data, key->len);
+    if (value != NULL) scr_dyn_obj_set(copy, key->data, key->len, value);
+    scr_str_release(key);
+  }
+  scr_arr_release(keys);
+  scr_dyn_release(object);
+  if (scr_exc_pending()) {
+    scr_dyn_release(copy);
+    return NULL;
+  }
+  return copy;
+}
+
 static bool scr_fs_cb_write_options(const ScrDyn *options) {
   if (scr_fs_dyn_absent(options) || options->kind == SCR_DYN_FUNC) return true;
   if (options->kind == SCR_DYN_STR) return scr_fs_read_encoding_check(options);
@@ -872,7 +910,7 @@ static bool scr_fs_cb_write_options(const ScrDyn *options) {
   if (!buffer) {
     ScrDyn *value = scr_fs_cb_option(options, "encoding");
     if (!value) return false;
-    bool valid = scr_fs_read_encoding_check(value);
+    bool valid = scr_fs_read_encoding_check_strict(value);
     scr_dyn_release(value);
     if (!valid) return false;
   }
@@ -919,23 +957,34 @@ static void scr_fs_cb_write_unknown_buffer(const ScrStr *encoding) {
  * a value that is not an ArrayBufferView must be a string (Node's
  * validateStringAfterArrayBufferView), and a string encoded through
  * "buffer" throws at Buffer.from before the path is seen. */
-static bool scr_fs_cb_write_data(const ScrDyn *data, const ScrDyn *options) {
-  if (data->kind == SCR_DYN_STR) {
-    ScrDyn *encoding = options->kind == SCR_DYN_STR
-                           ? scr_dyn_retain((ScrDyn *)options)
-                           : scr_fs_cb_option(options, "encoding");
-    if (!encoding) return false;
-    bool buffer = encoding->kind == SCR_DYN_STR && encoding->v.str->len == 6 &&
-                  memcmp(encoding->v.str->data, "buffer", 6) == 0;
-    if (buffer) scr_fs_cb_write_unknown_buffer(encoding->v.str);
-    scr_dyn_release(encoding);
-    if (buffer) return false;
-    return true;
+static ScrBytes *scr_fs_dyn_view(const ScrDyn *value);
+static bool scr_fs_cb_write_data(const ScrDyn *data, const ScrDyn *options, ScrBytes **out) {
+  *out = NULL;
+  if (data->kind == SCR_DYN_BYTES) {
+    *out = scr_fs_dyn_view(data);
+    return *out != NULL;
   }
-  if (data->kind == SCR_DYN_BYTES) return true;
-  scr_dyn_arg_type_fail("data", "of type string or an instance of Buffer, TypedArray, or DataView",
-                        data);
-  return false;
+  if (data->kind != SCR_DYN_STR) {
+    scr_dyn_arg_type_fail("data", "of type string or an instance of Buffer, TypedArray, or DataView",
+                          data);
+    return false;
+  }
+  ScrDyn *encoding = options->kind == SCR_DYN_STR
+                         ? scr_dyn_retain((ScrDyn *)options)
+                         : scr_fs_cb_option(options, "encoding");
+  if (!encoding) return false;
+  /* Buffer.from's `encoding || 'utf8'`: only a non-empty string names a
+   * decoder. Every other value, including a truthy non-string, takes UTF-8. */
+  bool buffer = encoding->kind == SCR_DYN_STR && encoding->v.str->len == 6 &&
+                memcmp(encoding->v.str->data, "buffer", 6) == 0;
+  ScrStr *codec = encoding->kind == SCR_DYN_STR && encoding->v.str->len > 0
+                      ? scr_str_retain(encoding->v.str)
+                      : scr_str_new("utf8", 4);
+  if (buffer) scr_fs_cb_write_unknown_buffer(encoding->v.str);
+  scr_dyn_release(encoding);
+  if (!buffer) *out = scr_buffer_from_dyn(data, codec);
+  scr_str_release(codec);
+  return *out != NULL;
 }
 
 /* Node's isFd = isInt32: an int32 path is the descriptor the write targets
@@ -1825,27 +1874,67 @@ static ScrDyn *scr_fs_cb_readdir(const ScrDyn *options, ScrStr *path, bool *thro
     /* A record reaches the ladder as a plain object or as a typed-ref box
      * (scr_fs_cb_option materializes either); the callback itself is the
      * two-argument form's second slot. */
+    /* getOptions reads encoding twice: the first answer decides whether the
+     * 'buffer' spelling is in play, the second runs assertEncoding. The
+     * decoder then reads it once more, which is the third read Node's
+     * readdir makes of a stateful getter (readdir third encoding). */
     ScrDyn *enc = scr_fs_cb_option(options, "encoding");
     if (enc == NULL) {
       /* The member read threw: getOptions runs at the call, so it throws. */
       *throw_now = true;
       return NULL;
     }
-    /* assertEncoding: only a truthy value is checked, and every truthy
-     * value that is not an encoding name is Node's ERR_INVALID_ARG_VALUE at
-     * the call — a non-string one is the same error, not a type error. */
-    if (scr_dyn_truthy(enc)) {
-      if (enc->kind != SCR_DYN_STR) {
-        scr_dyn_arg_value_fail("encoding", "is invalid encoding", enc);
+    bool buffer_first = enc->kind == SCR_DYN_STR && enc->v.str->len == 6 &&
+                        memcmp(enc->v.str->data, "buffer", 6) == 0;
+    scr_dyn_release(enc);
+    if (buffer_first) {
+      encoding = scr_str_new("buffer", 6);
+    } else {
+      ScrDyn *validated = scr_fs_cb_option(options, "encoding");
+      if (validated == NULL) {
         *throw_now = true;
-        scr_dyn_release(enc);
         return NULL;
       }
-      encoding = scr_str_retain(enc->v.str);
+      if (scr_dyn_truthy(validated)) {
+        if (validated->kind != SCR_DYN_STR) {
+          scr_dyn_arg_value_fail("encoding", "is invalid encoding", validated);
+          scr_dyn_release(validated);
+          *throw_now = true;
+          return NULL;
+        }
+        bool valid = scr_fs_read_encoding_check_strict(validated);
+        if (!valid) {
+          scr_dyn_release(validated);
+          *throw_now = true;
+          return NULL;
+        }
+      }
+      scr_dyn_release(validated);
     }
-    scr_dyn_release(enc);
+    /* Node reads withFileTypes in getOptions, then recursive, then
+     * withFileTypes again: the recursive flag is what lets the second read
+     * switch a stateful codec to 'hex' (readdir stateful codec). */
     with_types = scr_fs_cb_option_bool(options, "withFileTypes");
     recursive = scr_fs_cb_option_bool(options, "recursive");
+    with_types = scr_fs_cb_option_bool(options, "withFileTypes");
+  }
+  /* The decoder reads options.encoding once more, after recursive and
+   * withFileTypes: a stateful getter that switches the codec from those flags
+   * is seen by this read (readdir stateful codec). */
+  if (options != NULL && options->kind != SCR_DYN_STR && !scr_fs_dyn_absent(options) &&
+      options->kind != SCR_DYN_FUNC) {
+    ScrDyn *decoder = scr_fs_cb_option(options, "encoding");
+    if (decoder == NULL) {
+      if (encoding != NULL) scr_str_release(encoding);
+      *throw_now = true;
+      return NULL;
+    }
+    if (encoding != NULL) scr_str_release(encoding);
+    encoding = NULL;
+    if (scr_dyn_truthy(decoder) && decoder->kind == SCR_DYN_STR) {
+      encoding = scr_str_retain(decoder->v.str);
+    }
+    scr_dyn_release(decoder);
   }
   if (encoding != NULL) {
     const bool buffer = encoding->len == 6 && memcmp(encoding->data, "buffer", 6) == 0;
@@ -2165,18 +2254,46 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   bool write_descriptor = false;
   double write_fd = -1;
   bool write_flush = false;
+  ScrBytes *write_data = NULL;
+  ScrDyn *write_opts_copy = NULL;
+  ScrDyn *write_flag = NULL;
   if (!strcmp(op, "writeFile") || !strcmp(op, "appendFile")) {
     const ScrDyn *options = ARG(2);
-    if (!scr_fs_cb_write_options(options) || !scr_fs_cb_write_flush(options, &write_flush) ||
-        !scr_fs_cb_write_data(ARG(1), options))
+    if (!scr_fs_cb_write_options(options)) return NULL;
+    /* appendFile copies the enumerable members once and hands the copy to
+     * writeFile, which reads the encoding again from it: Node's order is two
+     * reads in getOptions, the copy, then the conversion's read. */
+    if (!strcmp(op, "appendFile")) {
+      write_opts_copy = scr_fs_cb_options_copy(options, true);
+      if (write_opts_copy == NULL && scr_exc_pending()) return NULL;
+    }
+    const ScrDyn *write_options = write_opts_copy != NULL ? write_opts_copy : options;
+    /* Node reads options.flag once, after getOptions and the flush check and
+     * before it converts the payload: the value read here is the one the open
+     * uses, so a stateful getter answers once (`a`, then `w`, would otherwise
+     * truncate where Node appends), and the descriptor form reads it too. */
+    if (write_options->kind != SCR_DYN_STR && write_options->kind != SCR_DYN_FUNC) {
+      write_flag = scr_fs_cb_option(write_options, "flag");
+      if (write_flag == NULL) return NULL;
+    }
+    /* writeFile's own getOptions runs over the copy: its members are plain
+     * values, so this validates the copied encoding without running any
+     * getter again. */
+    if (write_opts_copy != NULL && !scr_fs_cb_write_options(write_options)) return NULL;
+    if (!scr_fs_cb_write_flush(write_options, &write_flush) ||
+        !scr_fs_cb_write_data(ARG(1), write_options, &write_data))
       return NULL;
     write_descriptor = scr_fs_cb_write_fd(ARG(0), &write_fd);
-    if (scr_fs_cb_write_aborted(options, callback)) return scr_dyn_retain(scr_dyn_undefined());
+    if (scr_fs_cb_write_aborted(write_options, callback)) {
+      scr_dyn_release(write_opts_copy);
+      scr_bytes_release(write_data);
+      return scr_dyn_retain(scr_dyn_undefined());
+    }
     if (write_descriptor) {
       ScrDyn *value = scr_dyn_new_num(write_fd);
       bool ok = scr_fs_int_range_chk(value, "fd", 0, 2147483647.0, ">= 0 && <= 2147483647");
       scr_dyn_release(value);
-      if (!ok) return NULL;
+      if (!ok) { scr_dyn_release(write_opts_copy); scr_bytes_release(write_data); return NULL; }
     }
   }
   ScrStr *path = descriptor || write_descriptor ? NULL : timestamp ? scr_fs_timestamp_path(ARG(0)) : scr_fs_cb_path(ARG(0), !strcmp(op, "mkdtemp") ? "prefix" : !strcmp(op, "copyFile") ? "src" : !strcmp(op, "rename") ? "oldPath" : "path");
@@ -2195,16 +2312,16 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
                 scr_fs_parse_file_mode(value, "mode", true, 0666, &write_mode);
       scr_dyn_release(value);
       if (!ok) { scr_str_release(path); return NULL; }
-      ScrDyn *flag = scr_fs_cb_option(object, "flag");
+      ScrDyn *flag = write_flag;
       ok = !scr_exc_pending() &&
            scr_fs_cb_open_bits(flag && scr_dyn_truthy(flag) ? flag : NULL,
                                !strcmp(op, "appendFile") ? "a" : "w", &write_bits);
-      scr_dyn_release(flag);
       if (!ok) { scr_str_release(path); return NULL; }
     } else {
       scr_fs_cb_open_bits(NULL, !strcmp(op, "appendFile") ? "a" : "w", &write_bits);
     }
   }
+  scr_dyn_release(write_flag);
   /* fs.stat's checkAborted runs after the path check and before the
    * request: an aborted signal runs the callback synchronously and the
    * call answers undefined. */
@@ -2290,22 +2407,11 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     scr_dyn_release(flag);
     scr_dyn_release(encoding);
   } else if (!strcmp(op, "writeFile") || !strcmp(op, "appendFile")) {
-    const ScrDyn *options = ARG(2);
-    /* A Buffer or view writes its raw window: the conversion reads no option
-     * at all (Node's writeFile reads options.encoding exactly twice, in
-     * getOptions, for view data — a third read here would run a stateful
-     * getter one time too many, and a throw from it must never reach the
-     * open below). A string re-reads the encoding for Buffer.from, as Node
-     * does at the call. */
-    ScrDyn *encoding = NULL;
-    ScrStr *codec = NULL;
-    if (ARG(1)->kind != SCR_DYN_BYTES) {
-      encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options) : scr_fs_cb_option(options, "encoding");
-      codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str) : scr_str_new("utf8", 4);
-    }
-    ScrBytes *data = scr_fs_write_data_bytes(ARG(1), encoding, codec);
-    if (codec) scr_str_release(codec);
-    if (encoding) scr_dyn_release(encoding);
+    const ScrDyn *options = write_opts_copy != NULL ? write_opts_copy : ARG(2);
+    /* The payload came from the ladder above, where Node converts it: a
+     * second conversion here would read options.encoding a third time and
+     * run a stateful getter one time too many. */
+    ScrBytes *data = write_data;
     /* Never open (and, for the path form, truncate) the target when the
      * conversion left an exception pending. */
     if (data && !scr_exc_pending()) {
@@ -4518,36 +4624,61 @@ static ScrDyn *scr_fs_sync_read_file(const ScrDyn *path_arg, const ScrDyn *optio
 static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data,
                                       const ScrDyn *options) {
   bool flush = false;
-  if (!scr_fs_cb_write_options(options) || !scr_fs_cb_write_flush(options, &flush) ||
-      !scr_fs_cb_write_data(data, options))
-    return NULL;
+  ScrBytes *write_data = NULL;
   double fd = -1;
-  bool descriptor = scr_fs_cb_write_fd(path_arg, &fd);
+  const bool descriptor = scr_fs_cb_write_fd(path_arg, &fd);
+  if (!scr_fs_cb_write_options(options)) return NULL;
+  /* `flush` is read before `flag`, in Node's order: a flush getter that
+   * changes the flag must be seen by the open. */
+  if (!scr_fs_cb_write_flush(options, &flush)) return NULL;
+  const ScrDyn *object =
+      options->kind == SCR_DYN_STR || options->kind == SCR_DYN_FUNC ? NULL : options;
+  /* Node reads options.flag once, before it converts the payload: a flag
+   * getter that changes options.encoding is seen by the conversion, and a
+   * stateful getter answers once, so `a` never becomes a `w` truncation.
+   * The value read here is the one the open uses. */
+  ScrDyn *flag = NULL;
+  if (!descriptor && object != NULL) {
+    flag = scr_fs_cb_option(object, "flag");
+    if (scr_exc_pending()) {
+      scr_dyn_release(flag);
+      return NULL;
+    }
+  }
+  if (!scr_fs_cb_write_data(data, options, &write_data)) {
+    scr_dyn_release(flag);
+    return NULL;
+  }
   if (descriptor) {
     ScrDyn *value = scr_dyn_new_num(fd);
     bool ok = scr_fs_int_range_chk(value, "fd", 0, 2147483647.0, ">= 0 && <= 2147483647");
     scr_dyn_release(value);
-    if (!ok) return NULL;
+    if (!ok) {
+      scr_dyn_release(flag);
+      scr_bytes_release(write_data);
+      return NULL;
+    }
   }
   ScrStr *path = NULL;
   if (!descriptor) {
     path = scr_fs_checked_path(path_arg, "path");
-    if (!path) return NULL;
+    if (!path) {
+      scr_dyn_release(flag);
+      scr_bytes_release(write_data);
+      return NULL;
+    }
   }
   int bits = 0;
   double mode = 0666;
   /* The descriptor form never reads the flag or the mode (Node writes the
    * caller's fd and only fs.writeSync's own check runs). */
   if (!descriptor) {
-    const ScrDyn *object =
-        options->kind == SCR_DYN_STR || options->kind == SCR_DYN_FUNC ? NULL : options;
     if (object != NULL) {
-      /* stringToFlags over options.flag (a falsy value is the 'w' default),
-       * then parseFileMode over options.mode — Node's openSync order. */
-      ScrDyn *flag = scr_fs_cb_option(object, "flag");
+      /* stringToFlags over the flag read above (a falsy value is the 'w'
+       * default), then parseFileMode over options.mode — Node's openSync
+       * order. */
       bool ok = !scr_exc_pending() &&
                 scr_fs_cb_open_bits(flag && scr_dyn_truthy(flag) ? flag : NULL, "w", &bits);
-      scr_dyn_release(flag);
       if (ok) {
         ScrDyn *mode_value = scr_fs_cb_option(object, "mode");
         ok = !scr_exc_pending() &&
@@ -4555,6 +4686,8 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
         scr_dyn_release(mode_value);
       }
       if (!ok) {
+        scr_dyn_release(flag);
+        scr_bytes_release(write_data);
         scr_str_release(path);
         return NULL;
       }
@@ -4562,26 +4695,9 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
       scr_fs_cb_open_bits(NULL, "w", &bits);
     }
   }
-  ScrDyn *encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options)
-                                                  : scr_fs_cb_option(options, "encoding");
-  if (encoding == NULL) {
-    /* The encoding member's read threw: no open, so the path is untouched. */
-    if (path) scr_str_release(path);
-    return NULL;
-  }
-  ScrStr *codec = encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str)
-                                                : scr_str_new("utf8", 4);
-  ScrBytes *bytes = scr_fs_write_data_bytes(data, encoding, codec);
-  scr_str_release(codec);
-  scr_dyn_release(encoding);
+  scr_dyn_release(flag);
+  ScrBytes *bytes = write_data;
   if (!bytes) {
-    if (path) scr_str_release(path);
-    return NULL;
-  }
-  if (!descriptor && scr_exc_pending()) {
-    /* An option member read above threw: the call fails before the open
-     * truncates the file. */
-    scr_bytes_release(bytes);
     if (path) scr_str_release(path);
     return NULL;
   }

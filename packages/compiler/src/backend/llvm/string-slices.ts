@@ -753,7 +753,13 @@ export function findScratchStringSlices(
 }
 
 /** Write a scratch slice into its own stack buffer. The result is owned:
- * releasing the scratch copy does nothing, and a heap fallback is freed. */
+ * releasing the scratch copy does nothing, and a heap fallback is freed.
+ *
+ * Proven-ASCII receivers with non-negative bounds yielding `2..capacity` bytes
+ * fill the stack buffer inline (matching `scr_str_scratch_fill` bit-for-bit)
+ * so the call and its immortal-sentinel release fold away; non-ASCII receivers,
+ * negative/NaN bounds, reversed substring bounds, 0/1-byte interned results,
+ * and over-capacity slices take the cold runtime helper. */
 export function emitScratchStringSlice(
   host: LlvmEmitterContext,
   slice: Slice,
@@ -761,14 +767,142 @@ export function emitScratchStringSlice(
   args: readonly LlValue[],
 ): LlValue {
   const B = host.B;
+  const st = host.sizeType;
   const buffer = B.slot();
   B.entryAllocas.push(`${buffer} = alloca [${SCRATCH_SLICE_BYTES} x i8], align 8`);
-  host.declare(
-    `declare ptr @scr_str_slice_scratch(ptr, double, double, i1 zeroext, ptr, ${host.sizeType})`,
-  );
-  const result = B.tmp();
+  host.declare(`declare ptr @scr_str_slice_scratch(ptr, double, double, i1 zeroext, ptr, ${st})`);
+  const startArg = args[0]?.name ?? f64Lit(0);
+  const endArg = args[1]?.name ?? F64_INF;
+  const isSubstr = slice.method === "substring" ? "true" : "false";
+  const headerBytes = st === "i64" ? 24 : 12;
+  const capacity = SCRATCH_SLICE_BYTES - headerBytes - 1;
+
+  const isAscii = emitStringAsciiFlag(host, receiver.name);
+  const len = emitStringByteLength(host, receiver.name);
+  let lenD: string | null = null;
+  const needLenD = (): string => {
+    if (lenD === null) {
+      lenD = B.tmp();
+      B.line(`${lenD} = ${sizeToDouble(st)} ${st} ${len} to double`);
+    }
+    return lenD;
+  };
+  const constNonNegInt = (expr: IrExpr | undefined): number | null =>
+    expr?.kind === "numLit" &&
+    Number.isInteger(expr.value) &&
+    expr.value >= 0 &&
+    expr.value <= 0x7fffffff
+      ? expr.value
+      : null;
+
+  // Non-negative ordered bounds clamp to `len` without running `fptoui` on
+  // out-of-range doubles (`>= len` or NaN).
+  const emitBound = (
+    expr: IrExpr | undefined,
+    arg: LlValue | undefined,
+    defaultVal: string,
+  ): { val: string; ok: string | null } => {
+    if (arg === undefined) return { val: defaultVal, ok: null };
+    const k = constNonNegInt(expr);
+    if (k !== null) {
+      if (k === 0) return { val: "0", ok: null };
+      const cmp = B.tmp(),
+        clamped = B.tmp();
+      B.line(`${cmp} = icmp ult ${st} ${k}, ${len}`);
+      B.line(`${clamped} = select i1 ${cmp}, ${st} ${k}, ${st} ${len}`);
+      return { val: clamped, ok: null };
+    }
+    const ld = needLenD();
+    const ok = B.tmp(),
+      geLen = B.tmp(),
+      inRange = B.tmp(),
+      clampedD = B.tmp(),
+      safeD = B.tmp(),
+      raw = B.tmp(),
+      val = B.tmp();
+    B.line(`${ok} = fcmp oge double ${arg.name}, 0.0`);
+    B.line(`${geLen} = fcmp oge double ${arg.name}, ${ld}`);
+    B.line(`${inRange} = and i1 ${ok}, ${geLen}`);
+    B.line(`${clampedD} = select i1 ${ok}, double ${arg.name}, double 0.0`);
+    B.line(`${safeD} = select i1 ${inRange}, double 0.0, double ${clampedD}`);
+    B.line(`${raw} = fptoui double ${safeD} to ${st}`);
+    B.line(`${val} = select i1 ${inRange}, ${st} ${len}, ${st} ${raw}`);
+    return { val, ok };
+  };
+
+  const fromBound = emitBound(slice.args[0], args[0], "0");
+  const toBound = emitBound(slice.args[1], args[1], len);
+  const fromVal = fromBound.val;
+  const toVal = toBound.val;
+  const startOk = fromBound.ok;
+  const endOk = toBound.ok;
+
+  // `units >= 1` preserves `scr_str_is_scratch` (`cap == 0 < len`) so Map/Set
+  // insertions still promote the stack buffer safely; `units == 0` takes the
+  // slow path to return the static empty string.
+  const ordered = B.tmp(),
+    units = B.tmp(),
+    adj = B.tmp(),
+    fits = B.tmp();
+  B.line(`${ordered} = icmp ule ${st} ${fromVal}, ${toVal}`);
+  B.line(`${units} = sub ${st} ${toVal}, ${fromVal}`);
+  B.line(`${adj} = sub ${st} ${units}, 1`);
+  B.line(`${fits} = icmp ule ${st} ${adj}, ${capacity - 1}`);
+
+  let canFast = B.tmp();
+  B.line(`${canFast} = and i1 ${isAscii}, ${ordered}`);
+  const canFast2 = B.tmp();
+  B.line(`${canFast2} = and i1 ${canFast}, ${fits}`);
+  canFast = canFast2;
+  if (startOk !== null) {
+    const next = B.tmp();
+    B.line(`${next} = and i1 ${canFast}, ${startOk}`);
+    canFast = next;
+  }
+  if (endOk !== null) {
+    const next = B.tmp();
+    B.line(`${next} = and i1 ${canFast}, ${endOk}`);
+    canFast = next;
+  }
+
+  const lfast = B.newLabel("sslice.fast"),
+    lslow = B.newLabel("sslice.slow"),
+    ljoin = B.newLabel("sslice.join");
+  B.condBr(canFast, lfast, lslow);
+
+  B.startBlock(lfast);
+  // Mirror scr_str_scratch_fill: rc = SIZE_MAX, len = units, cap = 0, ascii = 1, hash = 0.
+  const lenPtr = B.tmp(),
+    capPtr = B.tmp(),
+    dst = B.tmp(),
+    srcBase = B.tmp(),
+    src = B.tmp(),
+    nulPtr = B.tmp();
+  B.line(`store ${st} -1, ptr ${buffer}, align 8`);
+  B.line(`${lenPtr} = getelementptr inbounds %ScrStr, ptr ${buffer}, i32 0, i32 1`);
+  B.line(`store ${st} ${units}, ptr ${lenPtr}`);
+  B.line(`${capPtr} = getelementptr inbounds %ScrStr, ptr ${buffer}, i32 0, i32 2`);
+  B.line(`store ${st} 2147483648, ptr ${capPtr}`);
+  B.line(`${dst} = getelementptr inbounds %ScrStr, ptr ${buffer}, i64 1`);
+  B.line(`${srcBase} = getelementptr inbounds %ScrStr, ptr ${receiver.name}, i64 1`);
+  B.line(`${src} = getelementptr inbounds i8, ptr ${srcBase}, ${st} ${fromVal}`);
+  host.declare(`declare void @llvm.memcpy.p0.p0.${st}(ptr, ptr, ${st}, i1 immarg)`);
   B.line(
-    `${result} = call ptr @scr_str_slice_scratch(ptr ${receiver.name}, double ${args[0]?.name ?? f64Lit(0)}, double ${args[1]?.name ?? F64_INF}, i1 ${slice.method === "substring" ? "true" : "false"}, ptr ${buffer}, ${host.sizeType} ${SCRATCH_SLICE_BYTES})`,
+    `call void @llvm.memcpy.p0.p0.${st}(ptr align 1 ${dst}, ptr align 1 ${src}, ${st} ${units}, i1 false)`,
   );
+  B.line(`${nulPtr} = getelementptr inbounds i8, ptr ${dst}, ${st} ${units}`);
+  B.line(`store i8 0, ptr ${nulPtr}`);
+  B.br(ljoin);
+
+  B.startBlock(lslow);
+  const slow = B.tmp();
+  B.line(
+    `${slow} = call ptr @scr_str_slice_scratch(ptr ${receiver.name}, double ${startArg}, double ${endArg}, i1 ${isSubstr}, ptr ${buffer}, ${st} ${SCRATCH_SLICE_BYTES}) cold`,
+  );
+  B.br(ljoin);
+
+  B.startBlock(ljoin);
+  const result = B.tmp();
+  B.line(`${result} = phi ptr [ ${buffer}, %${lfast} ], [ ${slow}, %${lslow} ]`);
   return host.own({ name: result, type: slice.type });
 }

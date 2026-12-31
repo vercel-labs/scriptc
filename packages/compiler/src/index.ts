@@ -1550,6 +1550,9 @@ async function prepareExecutableInput(
         ...debugOptions,
         positionSources: sourceTexts,
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
+        ...(opts.verifyCheckedFacts === true || opts.sanitize === true
+          ? { verifyCheckedFacts: true }
+          : {}),
         ...traceOptions,
         ...(await readFunctionLayout(opts)),
         pointerBits: buildPlatform === "wasi" ? 32 : 64,
@@ -1655,6 +1658,9 @@ async function prepareExecutableInput(
       ...debugOptions,
       positionSources: sourceTexts,
       ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
+      ...(opts.verifyCheckedFacts === true || opts.sanitize === true
+        ? { verifyCheckedFacts: true }
+        : {}),
       ...traceOptions,
       ...(await readFunctionLayout(opts)),
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
@@ -2408,6 +2414,7 @@ async function compileTracked(
       emitIr: opts.emitIr ?? false,
       ...(opts.fromModule === undefined ? {} : { moduleDigest: opts.fromModule.digest }),
       sanitize: opts.sanitize ?? false,
+      ...(opts.verifyCheckedFacts === true ? { verifyCheckedFacts: true as const } : {}),
       backend: "llvm",
       ...optimizationField(opts.optimization),
       ...(opts.debugInfo === undefined ? {} : { debugInfo: opts.debugInfo }),

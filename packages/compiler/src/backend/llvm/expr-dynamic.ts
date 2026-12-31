@@ -467,7 +467,7 @@ export function emitDynamicExpr(
       const arm = e.type;
       if (isUnitType(arm))
         throw new InternalCompilerError(`llvm emitter bug: unionNarrow to unit arm ${arm.kind}`);
-      emitUnionNarrowGuard(host, u.name, e.unionId, e.tag);
+      emitUnionNarrowGuard(host, u.name, e.unionId, e.tag, e.uncheckedTag === true);
       const v = host.unionExtract(u.name, e.unionId, arm);
       return host.own({ name: v, type: arm });
     }

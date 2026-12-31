@@ -18,6 +18,7 @@ import { ReferenceEffects } from "./reference-effects.js";
 import { SCR_ARR_FIELD, loadArrCount, scrArrStateAt } from "./common.js";
 import { indexInteger } from "./integer-values.js";
 import { READ_FALLBACK } from "./dense-array-access.js";
+import { emitDenseBoundsFactGuard } from "./narrow-guards.js";
 import { emitPointerRetype, pointerRetypeSteps } from "./pointer-retype.js";
 import { compactRefLoadLines } from "./classes.js";
 
@@ -716,10 +717,19 @@ export function emitBorrowedArrayRead(
     }
   }
   const array = host.emitStableReceiver(read.arr, [read.index]);
+  const inBounds = read.inBounds === true;
   const loopIndex = host.emitIntegerLoopIndex(read.index);
-  if (loopIndex !== null && host.provenDenseIndex(read.arr, read.index)) {
-    // In a dense array loop's fast copy, the entry test proved the counter
-    // below the array's hole-free prefix: the slot holds a present value.
+  if (loopIndex !== null && (inBounds || host.provenDenseIndex(read.arr, read.index))) {
+    if (inBounds && host.verifyCheckedFacts) {
+      let wide = loopIndex;
+      if (host.sizeType !== "i64") {
+        wide = B.tmp();
+        B.line(`${wide} = zext ${host.sizeType} ${loopIndex} to i64`);
+      }
+      emitDenseBoundsFactGuard(host, array.name, { name: wide, type: { kind: "i64" } }, read.index);
+    }
+    // In a dense array loop's fast copy (or a frontend-asserted in-bounds
+    // read), the index is proven below the array's hole-free prefix.
     const dataPtr = B.tmp(),
       data = B.tmp(),
       valuePtr = B.tmp(),
@@ -751,6 +761,9 @@ export function emitBorrowedArrayRead(
     return;
   }
   const index = host.emitExpr(read.index);
+  if (inBounds && host.verifyCheckedFacts) {
+    emitDenseBoundsFactGuard(host, array.name, index, read.index);
+  }
   // A proven integer index (an int32 local, say), or a wide view exact at
   // every index below the capacity, needs no double round-trip; a negative
   // one compares above the capacity as unsigned.

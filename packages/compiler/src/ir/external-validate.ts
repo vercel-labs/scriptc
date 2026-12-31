@@ -396,6 +396,12 @@ function noteUses(walk: Walk, value: unknown, path: string): void {
       if (value["fn"].startsWith("int.")) noteCapability(walk, path, "ints");
       if (value["fn"] === "traceback.capture") noteCapability(walk, path, "exceptions");
     }
+    if (
+      ((kind === "arrayGet" || kind === "arraySet") && value["inBounds"] === true) ||
+      (kind === "unionNarrow" && value["uncheckedTag"] === true)
+    ) {
+      noteCapability(walk, path, "checked-facts");
+    }
   }
   for (const key of Object.keys(value)) {
     const child = value[key];

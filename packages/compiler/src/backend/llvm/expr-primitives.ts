@@ -18,6 +18,7 @@ import { mangleRecordClone, mangleRecordNew } from "../mangle.js";
 import { arrNewCall, elemAccess } from "./shapes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { offsetIndex } from "./expr-bytes.js";
+import { emitDenseBoundsFactGuard } from "./narrow-guards.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 
 import {
@@ -1684,8 +1685,12 @@ export function emitContainerExpr(
       // Ref-element reads return +1 (the inline dense path retains like
       // the runtime getter); own registers the owned temp in the frame.
       const elem = e.arr.type.elem;
+      const inBounds = e.inBounds === true;
+      if (inBounds && host.verifyCheckedFacts) {
+        emitDenseBoundsFactGuard(host, arr.name, idx, e.index);
+      }
       if (host.checkedInt32Array(e.arr)) {
-        const proven = host.provenDenseIndex(e.arr, e.index);
+        const proven = inBounds || host.provenDenseIndex(e.arr, e.index);
         const value = host.emitByElementKind(
           arr.name,
           "double",
@@ -1714,7 +1719,7 @@ export function emitContainerExpr(
         elem,
         `scr_arr_get_${runtimeAccess(acc)}`,
         true,
-        host.provenDenseIndex(e.arr, e.index),
+        inBounds || host.provenDenseIndex(e.arr, e.index),
       );
       if (read.int32 !== null)
         // An int32 array's element: its i32 is exact for index consumers.

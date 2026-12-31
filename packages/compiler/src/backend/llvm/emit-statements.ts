@@ -20,6 +20,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { emitStringSliceSnapshot } from "./string-slices.js";
+import { emitDenseBoundsFactGuard } from "./narrow-guards.js";
 import {
   emitStringCursorAdvance,
   emitStringCursorLoop,
@@ -647,6 +648,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       const v = emitter.emitExpr(s.value);
       if (s.arr.type.kind !== "array")
         throw new InternalCompilerError("llvm emitter bug: arraySet on non-array");
+      const inBounds = s.inBounds === true;
+      if (inBounds && emitter.verifyCheckedFacts) {
+        emitDenseBoundsFactGuard(emitter, arr.name, idx, s.index);
+      }
       if (emitter.checkedInt32Array(s.arr)) {
         // An int32 array with checked stores: the int32 arm stores an int32
         // value, and widens the array for any other first.
@@ -660,7 +665,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
         );
         const elem = s.arr.type.elem;
-        const proven = emitter.provenDenseIndex(s.arr, s.index);
+        const proven = inBounds || emitter.provenDenseIndex(s.arr, s.index);
         emitter.emitByElementKind(arr.name, null, (acc, widened) => {
           if (acc === "i32") emitter.emitCheckedInt32Store(arr.name, v.name, s.value, widened);
           emitDenseArraySet(emitter, arr.name, idx, s.index, acc, elem, v.name, proven);
@@ -689,7 +694,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           acc,
           s.arr.type.elem,
           v.name,
-          emitter.provenDenseIndex(s.arr, s.index),
+          inBounds || emitter.provenDenseIndex(s.arr, s.index),
           int32,
         );
         break;

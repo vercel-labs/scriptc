@@ -458,6 +458,7 @@ import {
 } from "./record-views.js";
 import { LlvmUnsupportedError, anchorRefusal } from "./unsupported.js";
 import { singleOwnerErrors } from "./single-owner.js";
+import { denseArrayKey } from "./dense-array-loops.js";
 import { LlWalkers } from "./walkers.js";
 import {
   isObjectArm,
@@ -1754,26 +1755,38 @@ export class LlEmitter {
     if (arr.kind === "varRef") {
       const length = this.constLengthParams.get(arr.localId);
       if (length !== undefined) {
-        if (
-          index.kind === "numLit" &&
-          Number.isInteger(index.value) &&
-          index.value >= 0 &&
-          index.value < length
-        )
-          return true;
+        if (index.kind === "numLit") {
+          if (
+            index.type.kind === "f64" &&
+            Number.isInteger(index.value) &&
+            index.value >= 0 &&
+            index.value < length
+          ) {
+            return true;
+          }
+          if (
+            (index.type.kind === "i64" || index.type.kind === "u64") &&
+            index.spelling !== undefined &&
+            /^-?(?:0|[1-9][0-9]*)$/.test(index.spelling)
+          ) {
+            const exact = BigInt(index.spelling);
+            if (Number(exact) === index.value && exact >= 0n && exact < BigInt(length)) return true;
+          }
+        }
         const range = this.integerRanges.get(index);
         if (range !== null && range !== undefined && range.min >= 0 && range.max < length)
           return true;
       }
     }
     const loop = LOOPS.of(this).denseLoop;
+    if (loop === null) return false;
+    const key = denseArrayKey(arr, loop.nativeInt !== null);
     return (
-      loop !== null &&
-      arr.kind === "varRef" &&
-      loop.arrays.has(arr.localId) &&
+      key !== null &&
+      loop.arrays.has(key) &&
       index.kind === "varRef" &&
       (index.localId === loop.counter || index.localId === loop.pair?.high) &&
-      this.integerLoopBindings.has(index.localId)
+      (this.integerLoopBindings.has(index.localId) || loop.nativeInt !== null)
     );
   }
 

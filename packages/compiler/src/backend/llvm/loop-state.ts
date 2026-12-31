@@ -39,7 +39,10 @@ export function beginFunctionLoops(
   loops.denseLoopsEnabled = loops.countedLoopsEnabled && !loops.plainLoops;
   loops.denseLoop = null;
   loops.denseLoopEntries =
-    loops.denseLoopsEnabled && numericFn.locals.some((l) => l.type.kind === "array")
+    loops.denseLoopsEnabled &&
+    numericFn.locals.some(
+      (l) => l.type.kind === "array" || l.type.kind === "record" || l.type.kind === "object",
+    )
       ? findInitializedByteLoopBindings(fn)
       : new Map();
   loops.byteWindowEntries =

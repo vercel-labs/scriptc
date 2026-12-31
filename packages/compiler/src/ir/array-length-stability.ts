@@ -22,6 +22,19 @@ const READING_STRING_METHODS = new Set<string>(["length", "charCodeAt", "codePoi
 const READING_MAP_METHODS = new Set<string>(["get", "has", "size"]);
 const READING_SET_METHODS = new Set<string>(["has", "size"]);
 
+/** Pure inline native-integer conversions: run no user code and touch no
+ * heap state. */
+const PURE_INT_CONVERSIONS = new Set<string>([
+  "int.i64ToU64",
+  "int.u64ToI64",
+  "int.i64ToF64",
+  "int.u64ToF64",
+  "int.f64ToI64",
+  "int.f64ToU64",
+  "int.f64BitsToU64",
+  "int.u64BitsToF64",
+]);
+
 /** Expressions that compute from their operands and run no user code. Their
  * children are checked separately. */
 const PLAIN_EXPRESSIONS = new Set<string>([
@@ -246,6 +259,7 @@ export function preservesArrayLength(
       case "libCall":
         // The TypeError of an assertion past a union arm leaves the loop.
         if (e.fn === "error.nodeThrow") return e.args.every(expr);
+        if (PURE_INT_CONVERSIONS.has(e.fn)) return e.args.every(expr);
         return (
           isBorrowSafeMath(e.fn) &&
           e.args.every((arg) => arg.type.kind === "f64") &&
@@ -285,11 +299,14 @@ export function preservesArrayLength(
       case "return":
         return s.value === null || expr(s.value);
       case "fieldSet":
-        // A number or boolean stored into a class field: accessors are
-        // calls, not field writes, and the old value holds no reference to
-        // release, so the write runs no user code.
+        // A value type stored into a class field: accessors are calls, not
+        // field writes, and the old value holds no reference to release, so
+        // the write runs no user code.
         return (
-          (s.value.type.kind === "f64" || s.value.type.kind === "bool") &&
+          (s.value.type.kind === "f64" ||
+            s.value.type.kind === "bool" ||
+            s.value.type.kind === "i64" ||
+            s.value.type.kind === "u64") &&
           expr(s.obj) &&
           expr(s.value)
         );

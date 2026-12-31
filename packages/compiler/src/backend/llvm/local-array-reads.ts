@@ -17,7 +17,7 @@ import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { ReferenceEffects } from "./reference-effects.js";
 import { SCR_ARR_FIELD, loadArrCount, scrArrStateAt } from "./common.js";
 import { indexInteger } from "./integer-values.js";
-import { READ_FALLBACK } from "./dense-array-access.js";
+import { indexAsDouble, READ_FALLBACK } from "./dense-array-access.js";
 import { emitPointerRetype, pointerRetypeSteps } from "./pointer-retype.js";
 import { compactRefLoadLines } from "./classes.js";
 
@@ -779,7 +779,7 @@ export function emitBorrowedArrayRead(
   // The fallback only reads the array (a hole or an out-of-range index
   // traps), so loops keep the array's header loads hoisted past it.
   B.line(
-    `${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})${READ_FALLBACK}`,
+    `${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${indexAsDouble(host, index)})${READ_FALLBACK}`,
   );
   host.guardRetargetedElem(value, elem);
   B.line(`store ptr ${value}, ptr ${slot}`);
@@ -895,26 +895,29 @@ export function emitLocalArrayRead(
       const state = B.tmp(),
         found = B.tmp();
       host.declare(`declare double @scr_arr_state(ptr, double)`);
+      const idxF64 = indexAsDouble(host, index);
       B.line(
-        `${state} = call double @scr_arr_state(ptr ${array.name}, double ${index.name})${READ_FALLBACK}`,
+        `${state} = call double @scr_arr_state(ptr ${array.name}, double ${idxF64})${READ_FALLBACK}`,
       );
       B.line(`${found} = fcmp oeq double ${state}, 1.0`);
       B.condBr(found, present, no);
       B.startBlock(present);
       const value = B.tmp();
       host.declare("declare ptr @scr_arr_borrow_ref(ptr, double)");
-      B.line(`${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(`${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${idxF64})`);
       store(value);
     } else if (host.retargetedView(arrayElem) !== undefined) {
       // A shared array's present slot may hold NULL (a unit arm a union
       // view stored): the slot's state decides presence, and the element
       // check rejects the NULL instead of reading it as missing.
-      emitPresentSlotRead(host, array.name, index.name, present, no, store);
+      emitPresentSlotRead(host, array.name, indexAsDouble(host, index), present, no, store);
     } else {
       host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
       const value = B.tmp(),
         found = B.tmp();
-      B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(
+        `${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${indexAsDouble(host, index)})`,
+      );
       B.line(`${found} = icmp ne ptr ${value}, null`);
       B.condBr(found, present, no);
       B.startBlock(present);

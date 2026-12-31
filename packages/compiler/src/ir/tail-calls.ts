@@ -113,6 +113,21 @@ function analyzeSelfTailCalls(
   return { tailCalls, valid };
 }
 
+function rewriteValueLocals(value: unknown, rename: ReadonlyMap<string, string>): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => rewriteValueLocals(item, rename));
+  }
+  if ("kind" in value && "type" in value) {
+    return rewriteExprLocals(value as IrExpr, rename);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = rewriteValueLocals(v, rename);
+  }
+  return out;
+}
+
 function rewriteExprLocals(e: IrExpr, rename: ReadonlyMap<string, string>): IrExpr {
   if (e.kind === "varRef") {
     const mapped = rename.get(e.localId);
@@ -121,26 +136,7 @@ function rewriteExprLocals(e: IrExpr, rename: ReadonlyMap<string, string>): IrEx
   const out: Record<string, unknown> = { ...e };
   for (const [k, v] of Object.entries(e)) {
     if (v === null || typeof v !== "object") continue;
-    if (Array.isArray(v)) {
-      out[k] = v.map((item) => {
-        if (item && typeof item === "object" && "kind" in item) {
-          return "type" in item ? rewriteExprLocals(item as IrExpr, rename) : item;
-        }
-        if (
-          item &&
-          typeof item === "object" &&
-          "value" in item &&
-          item.value &&
-          typeof item.value === "object" &&
-          "kind" in item.value
-        ) {
-          return { ...item, value: rewriteExprLocals(item.value as IrExpr, rename) };
-        }
-        return item;
-      });
-    } else if ("kind" in v && "type" in v) {
-      out[k] = rewriteExprLocals(v as IrExpr, rename);
-    }
+    out[k] = rewriteValueLocals(v, rename);
   }
   return out as IrExpr;
 }
@@ -261,7 +257,12 @@ function rewriteFunctionTailCalls(fn: IrFunction): IrFunction {
     }
   };
 
-  const loopBody = fn.body.flatMap((st) => rewriteStmt(st, true));
+  // Falling off the end of a void function's base-case path must exit the
+  // synthesized loop and return instead of repeating the body forever.
+  const loopBody: IrStmt[] = [
+    ...fn.body.flatMap((st) => rewriteStmt(st, true)),
+    { kind: "break", loc: fn.loc },
+  ];
   const newBody: IrStmt[] = [
     ...initStmts,
     {

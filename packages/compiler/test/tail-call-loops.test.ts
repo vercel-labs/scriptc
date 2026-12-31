@@ -39,6 +39,15 @@ test("pure self-tail-recursive functions lower to O(1) loops without stack check
         "  if (n <= 1) return 1;",
         "  return n * fact(n - 1);",
         "}",
+        "let voidSum = 0;",
+        "function walkVoid(n: number): void {",
+        "  if (n > 0) {",
+        "    voidSum += n;",
+        "    return walkVoid(n - 1);",
+        "  }",
+        "  // Falls off base-case path without an explicit return.",
+        "  voidSum += 1000;",
+        "}",
         "let head: Node | null = null;",
         "for (let i = 0; i < 64; i++) head = new Node(i, i * 10, head);",
         "const r1 = gcd(1071, 462);",
@@ -46,11 +55,12 @@ test("pure self-tail-recursive functions lower to O(1) loops without stack check
         "const r3 = findKey(head, 17);",
         "const r4 = findKey(head, 999);",
         "const r5 = fact(10);",
-        "console.log(r1 + ',' + r2 + ',' + r3 + ',' + r4 + ',' + r5);",
+        "walkVoid(5);",
+        "console.log(r1 + ',' + r2 + ',' + r3 + ',' + r4 + ',' + r5 + ',' + voidSum);",
       ].join("\n"),
     );
 
-    const expected = "21,1750000,170,-1,3628800\n";
+    const expected = "21,1750000,170,-1,3628800,1015\n";
 
     // Release build: verify tail-recursive functions have no stack guard and no recursive call.
     const outPath = join(dir, "app");

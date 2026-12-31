@@ -4208,6 +4208,37 @@ void scr_dyn_promise_resolve_with(ScrPromise *target, ScrDyn *value) {
   scr_dyn_resolve_value(target, value, NULL);
 }
 
+/* ── scr_async.c's return() argument await ───────────────────────────
+ * AsyncGeneratorYield awaits a return completion's value, so a
+ * checked-dynamic argument that is a promise or thenable settles the
+ * request with what it fulfils with. A plain dynamic value answers NULL:
+ * the generator runtime spends its one await turn on it as it always has. */
+static ScrPromise *scr_async_gen_dyn_promise(ScrDyn *value) {
+  ScrPromise *inner = scr_dyn_promise_of(value);
+  if (inner != NULL) return scr_promise_retain(inner);
+  /* One read of `then`: a callable one adopts through the thenable job, and
+   * a read that throws rejects the request, as PromiseResolve does. */
+  ScrDyn *then = scr_dyn_thenable_function(value, NULL);
+  if (then == NULL) return scr_exc_pending() ? scr_promise_rejected_pending() : NULL;
+  ScrPromise *adopted = scr_promise_new();
+  scr_dyn_thenable_schedule(adopted, value, then, NULL);
+  scr_dyn_release(then);
+  return adopted;
+}
+
+static ScrDyn *scr_async_gen_dyn_value(ScrPromise *settled) {
+  return scr_dyn_promise_payload(settled);
+}
+
+static const ScrAsyncGenDynAwait scr_async_gen_dyn_await_impl = {
+    scr_async_gen_dyn_promise,
+    scr_async_gen_dyn_value,
+};
+
+__attribute__((constructor)) static void scr_async_gen_install_dyn_await(void) {
+  scr_async_gen_dyn_await = &scr_async_gen_dyn_await_impl;
+}
+
 static void scr_dyn_settled_store(ScrArr *a, double i, ScrPromise *src) {
   ScrDyn *record = scr_dyn_new_obj();
   bool fulfilled = !scr_promise_is_rejected(src);

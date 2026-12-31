@@ -14,6 +14,7 @@ import {
   BYTES_U8,
   DYN,
   F64,
+  funcOf,
   type IrExpr,
   type IrLocal,
   type IrStmt,
@@ -857,6 +858,29 @@ function encodeIntoResultShape(
   );
 }
 
+/** The function type a `.bind` call on `encoder.encodeInto` produces, read
+ * from the `encodeInto` declaration on the receiver. Unchecked JavaScript
+ * infers the method's own value, and so the bind's result, as `any`, and the
+ * declaration is then the only signature the bound value carries:
+ * `OmitThisParameter<T>` of a method with no explicit `this` parameter is the
+ * method's own function type. (#5705) */
+function declaredEncodeIntoBoundType(
+  lowerer: Lowerer,
+  methodAccess: ts.PropertyAccessExpression,
+  boundCount: number,
+): (IrType & { kind: "func" }) | null {
+  const symbol = lowerer.checker.getPropertyOfType(
+    lowerer.typeOf(methodAccess.expression),
+    methodAccess.name.text,
+  );
+  if (symbol === undefined) return null;
+  const mapped = lowerer.mapTypeOf(
+    lowerer.checker.getTypeOfSymbolAtLocation(symbol, methodAccess.name),
+  );
+  if (mapped === null || mapped.kind !== "func" || mapped.params.length < boundCount) return null;
+  return funcOf(mapped.params.slice(boundCount), mapped.ret) as IrType & { kind: "func" };
+}
+
 /** `encoder.encodeInto.bind(encoder[, src[, dst]])`: a lifted closure whose
  * body runs the same typed encodeInto entry a direct call takes, with the
  * values the bind call already evaluated. The bind's this value must be a
@@ -891,12 +915,19 @@ function lowerTextCodecMethodBind(
       "bind a TextEncoder: encoder.encodeInto.bind(encoder)",
     );
   }
-  const boundType = lowerer.mapTypeOf(lowerer.typeOf(call));
+  // Checked code gives the bound method its own function type. Unchecked
+  // JavaScript gives the method's value, and so the bind's result, the type
+  // `any`; that case takes the declaration's signature, which the shape check
+  // below still holds to the typed encodeInto entry.
+  const bindType = lowerer.mapTypeOf(lowerer.typeOf(call));
+  const boundType =
+    bindType !== null && bindType.kind === "func"
+      ? bindType
+      : declaredEncodeIntoBoundType(lowerer, methodAccess, args.length - 1);
   const fullParams: readonly IrType[] = [STRING, BYTES_U8];
   const boundArgs = args.slice(1);
   const exactShape =
     boundType !== null &&
-    boundType.kind === "func" &&
     encodeIntoResultShape(lowerer, boundType.ret) &&
     boundType.params.length === fullParams.length - boundArgs.length &&
     boundType.params.every((type, i) => typeEquals(type, fullParams[boundArgs.length + i]!));

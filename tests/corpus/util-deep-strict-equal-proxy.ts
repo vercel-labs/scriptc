@@ -5,7 +5,7 @@ function make(log: Log, name: string, target: object, hidden = false): object {
   return new Proxy(target, {
     get(t, k, r) {
       log.push(`${name}.get:${String(k)}`);
-      return hidden && k === "constructor" ? undefined : Reflect.get(t, k, r);
+      return hidden && k === "constructor" ? undefined : (t as any)[k];
     },
     has(t, k) {
       log.push(`${name}.has:${String(k)}`);
@@ -60,6 +60,44 @@ mixed("arr-plain", [1, 2], [1, 2]);
 pair("arr-hole", [1, , 3], [1, , 3]);
 mixed("obj-arrproxy-skip", [], {}, true, true);
 pair("proxy-hidden-proto", { x: 1 }, inherited(), false, true);
+mixed("tag-array-skip", { [Symbol.toStringTag]: "Array" }, [], true);
+{
+  const symbol = Symbol("same");
+  const left: any = { [symbol]: 1 };
+  const right: any = { [symbol]: 1 };
+  console.log("symbol-equal", isDeepStrictEqual(make([], "a", left), make([], "b", right)));
+  const hiddenSymbol: any = {};
+  Object.defineProperty(hiddenSymbol, symbol, { value: 1, enumerable: false });
+  console.log("symbol-non-enumerable", isDeepStrictEqual(make([], "a", hiddenSymbol), make([], "b", {})));
+  const onlyOne: any = { [symbol]: 1 };
+  console.log("symbol-one-side", isDeepStrictEqual(make([], "a", onlyOne), make([], "b", {})));
+}
+{
+  const nested = isDeepStrictEqual(
+    { x: make([], "a", { a: 1 }) },
+    { x: make([], "b", { a: 1 }) },
+  );
+  console.log("nested-proxies", nested);
+}
+{
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  try {
+    console.log("revoked-skip", isDeepStrictEqual(revoked.proxy, {}, true));
+  } catch (error) {
+    console.log("revoked-skip", (error as Error).name, (error as Error).message);
+  }
+  try {
+    console.log("revoked-strict", isDeepStrictEqual(revoked.proxy, {}));
+  } catch (error) {
+    console.log("revoked-strict", (error as Error).name, (error as Error).message);
+  }
+}
+{
+  const promise = Promise.resolve(1);
+  console.log("promise-proxy-skip", isDeepStrictEqual(promise, new Proxy(promise, {}), true));
+  console.log("proxy-plain-promise", isDeepStrictEqual(new Proxy({}, {}), promise, true));
+}
 {
   const log: Log = [];
   const p = make(log, "a", { x: 1 });

@@ -137,6 +137,9 @@ export interface EarlyLibraryNativeFeatures {
    * scr_dyn_proxy_ops.c and its initializer installs the table. Absent
    * (false) otherwise. */
   proxy?: boolean;
+  /** An untyped array iterated by index: the archive carries
+   * scr_dyn_array_iter.c. Absent (false) otherwise. */
+  dynArrayIter?: boolean;
   /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
    * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
   assertIfErrorDyn?: boolean;

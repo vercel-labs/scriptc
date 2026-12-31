@@ -2910,6 +2910,9 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // initializer installs the table (scr_dyn_proxy_ops.h); the executable
   // lane selects the same unit from the same fact.
   if (features.proxy) out.proxy = true;
+  // An untyped array iterated by index selects scr_dyn_array_iter.c; the
+  // archive must carry the unit or the embedder's link fails on its steps.
+  if (features.dynArrayIter) out.dynArrayIter = true;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
@@ -3055,6 +3058,7 @@ async function compileLibraryNative(
   // create a proxy, so the archive must carry scr_dyn_proxy_ops.c or the
   // embedder's link fails on the symbol.
   if (features.proxy === true) archiveOptions.proxy = true;
+  if (features.dynArrayIter === true) archiveOptions.dynArrayIter = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   // A library whose program calls util.isDeepStrictEqual (or another util
   // entry) names the comparison unit; the archive must carry it or the

@@ -711,6 +711,9 @@ export interface LibArchiveOptions {
    * initializer installs the descriptor and set table, and the archive
    * carries scr_dyn_proxy_ops.c. */
   proxy?: boolean;
+  /** An untyped array iterated by index, whose steps are in
+   * scr_dyn_array_iter.c. */
+  dynArrayIter?: boolean;
 }
 
 export interface NativeArtifactDependency {

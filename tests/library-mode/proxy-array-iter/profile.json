@@ -1,0 +1,16 @@
+{
+  "profile_format": 1,
+  "name": "proxy-array-iter",
+  "entry": "lib.js",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "pa_",
+    "init_symbol": "pa_init",
+    "sink_register_symbol": "pa_set_panic_sink",
+    "collect_symbol": "pa_collect",
+    "result_reset_symbol": null
+  },
+  "exports": [
+    { "export": "proxiedSum", "symbol": "pa_proxied_sum", "params": [], "returns": "f64" }
+  ]
+}

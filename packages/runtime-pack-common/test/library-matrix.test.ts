@@ -226,3 +226,25 @@ test("host-loop flavors carry the scheduler, pump, and checked-dynamic promise u
     }
   }
 });
+
+test("library flavors keep the proxy and untyped array iterator units", () => {
+  // A library's initializer installs the proxy table and an untyped array
+  // iterated by index steps through scr_dyn_array_iter.c, so both units must
+  // ride the library flavors or the embedder's link fails on their symbols.
+  for (const optimization of ["release", "dev"]) {
+    for (const mode of [
+      "library",
+      "library-thread",
+      "library-host-loop",
+      "library-thread-host-loop",
+    ]) {
+      const units = matrix.flavors[`${mode}-${optimization}`].runtime_units;
+      expect(units.find((entry) => entry.source === "scr_dyn_proxy_ops.c")?.predicate).toBe(
+        "proxy",
+      );
+      expect(units.find((entry) => entry.source === "scr_dyn_array_iter.c")?.predicate).toBe(
+        "dynArrayIter",
+      );
+    }
+  }
+});

@@ -835,9 +835,7 @@ export function emitScratchStringSlice(
   B.line(`${dst} = getelementptr inbounds %ScrStr, ptr ${buffer}, i64 1`);
   B.line(`${srcBase} = getelementptr inbounds %ScrStr, ptr ${receiver.name}, i64 1`);
   B.line(`${src} = getelementptr inbounds i8, ptr ${srcBase}, ${st} ${fromVal}`);
-  host.declare(
-    `declare void @llvm.memcpy.p0.p0.${st}(ptr noalias writeonly, ptr noalias readonly, ${st}, i1 immarg)`,
-  );
+  host.declare(`declare void @llvm.memcpy.p0.p0.${st}(ptr, ptr, ${st}, i1 immarg)`);
   B.line(
     `call void @llvm.memcpy.p0.p0.${st}(ptr align 1 ${dst}, ptr align 1 ${src}, ${st} ${units}, i1 false)`,
   );

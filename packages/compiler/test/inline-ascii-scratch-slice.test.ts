@@ -25,6 +25,10 @@ test("inline ASCII scratch slice fast path matches Node across all edge cases un
         "  const k = s.slice(a, b);",
         "  return m.get(k) ?? -1;",
         "}",
+        "function regexReplaceAndSlice(s: string): string {",
+        "  const replaced = s.replace(/[0-9]+/g, 'N');",
+        "  return replaced.slice(0, 5) === 'itemN' ? replaced : 'no';",
+        "}",
         "const m = new Map<string, number>([",
         "  ['hello', 10],",
         "  ['x', 20],",
@@ -62,6 +66,7 @@ test("inline ASCII scratch slice fast path matches Node across all edge cases un
         "  hashProbe(m, 'xx' + ascii71 + 'yy', 2, 73),",
         "  hashProbe(m, 'xx' + ascii72 + 'yy', 2, 74),",
         "  hashProbe(m, 'xxcaféyy', 2, 6),",
+        "  regexReplaceAndSlice('item123-end456'),",
         "].join(','));",
       ].join("\n"),
     );
@@ -84,6 +89,8 @@ test("inline ASCII scratch slice fast path matches Node across all edge cases un
     expect(bodies).toContain("sslice.fast");
     expect(bodies).toContain("@llvm.memcpy.p0.p0.i64");
     expect(bodies).toContain("cold");
+    const memcpyDecls = llvm.match(/^declare .*@llvm\.memcpy\.p0\.p0\.i64\(/gm) ?? [];
+    expect(memcpyDecls.length).toBe(1);
 
     const sanPath = join(dir, "app-san");
     const san = await compile(src, { outPath: sanPath, outDir: dir, sanitize: true });

@@ -42,6 +42,48 @@ static ScrDyn *scr_webcrypto_get_random_values_call(ScrClosure *closure, ScrDyn 
   return scr_crypto_get_random_values_dyn(args[0]);
 }
 
+static ScrDyn *scr_webcrypto_promise_call(ScrPromise *(*fn)(ScrDyn *), ScrDyn *const *args,
+                                          size_t argc) {
+  ScrDyn *argv = scr_dyn_new_arr();
+  for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(argv, scr_dyn_retain(args[i]));
+  ScrPromise *promise = fn(argv);
+  scr_dyn_release(argv);
+  ScrDyn *result = scr_dyn_new_promise(promise);
+  scr_promise_release(promise);
+  return result;
+}
+
+static ScrDyn *scr_webcrypto_import_key_call(ScrClosure *closure, ScrDyn *const *args,
+                                             size_t argc) {
+  (void)closure;
+  return scr_webcrypto_promise_call(scr_webcrypto_import_key, args, argc);
+}
+
+static ScrDyn *scr_webcrypto_generate_key_call(ScrClosure *closure, ScrDyn *const *args,
+                                               size_t argc) {
+  (void)closure;
+  return scr_webcrypto_promise_call(scr_webcrypto_generate_key, args, argc);
+}
+
+static ScrDyn *scr_webcrypto_export_key_call(ScrClosure *closure, ScrDyn *const *args,
+                                             size_t argc) {
+  (void)closure;
+  return scr_webcrypto_promise_call(scr_webcrypto_export_key, args, argc);
+}
+
+static ScrDyn *scr_webcrypto_get_public_key_call(ScrClosure *closure, ScrDyn *const *args,
+                                                 size_t argc) {
+  (void)closure;
+  return scr_webcrypto_promise_call(scr_webcrypto_get_public_key, args, argc);
+}
+
+static void scr_webcrypto_subtle_method(ScrDyn *subtle, const char *name, ScrDynThunk thunk,
+                                        uint32_t length) {
+  scr_dyn_obj_set(subtle, name, strlen(name),
+                  scr_dyn_new_func(scr_closure_new(NULL, 0), thunk, length, "crypto.subtle.method",
+                                   name));
+}
+
 static SCR_TL ScrDyn *scr_webcrypto_object_value;
 
 static void scr_webcrypto_object_cleanup(void) {
@@ -56,6 +98,10 @@ ScrDyn *scr_webcrypto_object(void) {
   scr_dyn_obj_set(subtle, "digest", 6,
                   scr_dyn_new_func(scr_closure_new(NULL, 0), scr_webcrypto_digest_call, 2,
                                    "crypto.subtle.digest", "digest"));
+  scr_webcrypto_subtle_method(subtle, "importKey", scr_webcrypto_import_key_call, 5);
+  scr_webcrypto_subtle_method(subtle, "generateKey", scr_webcrypto_generate_key_call, 3);
+  scr_webcrypto_subtle_method(subtle, "exportKey", scr_webcrypto_export_key_call, 2);
+  scr_webcrypto_subtle_method(subtle, "getPublicKey", scr_webcrypto_get_public_key_call, 2);
   scr_dyn_release(subtle);
   scr_dyn_obj_set(result, "randomUUID", 10,
                   scr_dyn_new_func(scr_closure_new(NULL, 0), scr_webcrypto_random_uuid_call, 0,

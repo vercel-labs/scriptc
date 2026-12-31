@@ -418,17 +418,7 @@ typedef struct ScrRegexInput {
 } ScrRegexInput;
 
 static bool scr_text_ascii(const ScrStr *s) {
-  if (scr_str_known_ascii(s)) return true;
-  size_t i = 0;
-  for (; s->len - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
-    uint64_t word;
-    memcpy(&word, s->data + i, sizeof word);
-    if (word & UINT64_C(0x8080808080808080)) return false;
-  }
-  for (; i < s->len; i++) {
-    if ((unsigned char)s->data[i] >= 0x80) return false;
-  }
-  return true;
+  return scr_str_known_ascii(s) || scr_bytes_all_ascii(s->data, s->len);
 }
 
 /* Whether a subject is ASCII. A string that was built ASCII says so in its

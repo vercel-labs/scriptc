@@ -2666,7 +2666,12 @@ static void scr_assert_cf_value_body(ScrAssertBuf *b, const ScrDyn *d, size_t in
       return;
     }
     case SCR_DYN_PROXY: {
-      ScrDyn *target = scr_dyn_retain(d->v.proxy.target);
+      ScrDyn *target = scr_dyn_proxy_target(d, NULL);
+      if (target == NULL) {
+        ab_cstr(b, "<Revoked Proxy>");
+        return;
+      }
+      target = scr_dyn_retain(target);
       scr_assert_cf_value(b, target, indent, depth);
       scr_dyn_release(target);
       return;
@@ -3771,8 +3776,9 @@ static void scr_av_expects_err_fail(ScrDyn *actual, ScrDyn *expected, const ScrA
   }
   bool array_matcher = expected->kind == SCR_DYN_ARR;
   const ScrDyn *error_probe =
-      expected->kind == SCR_DYN_PROXY ? expected->v.proxy.target : expected;
-  bool is_error = !array_matcher && scr_dyn_obj_get(error_probe, "%error", 6) != NULL;
+      expected->kind == SCR_DYN_PROXY ? scr_dyn_proxy_target(expected, NULL) : expected;
+  bool is_error = !array_matcher && error_probe != NULL &&
+                  scr_dyn_obj_get(error_probe, "%error", 6) != NULL;
   ScrDyn *key_values = scr_dyn_obj_keys(expected);
   if (key_values == NULL) return;
   size_t total = key_values->v.arr.len;

@@ -335,7 +335,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
  * the ipv6Only/reusePort flags). `fence` reports the parts still
  * unmodeled (an adopted handle) after their validation. `cb` moves. */
 void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, const ScrDyn *a2,
-                        ScrClosure *cb /*moves, nullable*/,
+                        double argc, ScrClosure *cb /*moves, nullable*/,
                         ScrDyn *(*add_abort)(ScrDyn *, ScrDyn *), const ScrStr *fence);
 /* The port of listen(arg[, ...]) for a checked-dynamic first argument
  * (Node's normalizeArgs and validatePort): 0 for a function, undefined or

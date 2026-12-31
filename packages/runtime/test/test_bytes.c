@@ -30,6 +30,7 @@ void scr_bytes_test_buffer_pool(void);
 void scr_bytes_test_copy_bytes_from(void);
 void scr_bytes_test_copy_ladder(void);
 void scr_bytes_test_search_offsets(void);
+void scr_bytes_test_f32_to_u8c_rounding(void);
 
 static void check(bool ok, const char *what) {
   total++;
@@ -745,6 +746,7 @@ int main(int argc, char **argv) {
   scr_bytes_test_copy_bytes_from();
   scr_bytes_test_copy_ladder();
   scr_bytes_test_search_offsets();
+  scr_bytes_test_f32_to_u8c_rounding();
   test_encodings();
   test_raw_storage_encodings();
   test_write_str_latin1();

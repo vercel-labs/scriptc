@@ -22,6 +22,7 @@ import { describe, expect, test } from "vitest";
 import ts5 from "typescript5";
 import { compile } from "@scriptc/compiler";
 import { icuAvailable } from "./icu.js";
+import { corpusSample } from "./corpus-sample.js";
 import { corpusSelect, shardSuffix } from "./shard.js";
 import { recentCrashReport } from "./crash-report.js";
 import { spawnFailure } from "./spawn-failure.js";
@@ -50,13 +51,17 @@ const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests");
 // file-granular --shard alone cannot split it. Slices are balanced by each
 // program's measured cost (corpus-costs.json and corpus-costs/). Unset = everything.
 const ENTRY_EXTS = ["ts", "js", "mjs", "cjs"];
-const files = corpusSelect(
-  ENTRY_EXTS.flatMap((ext) => [
-    ...globSync(join(corpusDir, `*.${ext}`)),
-    ...globSync(join(corpusDir, `*/main.${ext}`)),
-  ]).sort(),
-  (f) => f.slice(corpusDir.length + 1),
-  process.env["SCRIPTC_SAN"] === "1",
+const corpusKey = (file: string) => file.slice(corpusDir.length + 1);
+const files = corpusSample(
+  corpusSelect(
+    ENTRY_EXTS.flatMap((ext) => [
+      ...globSync(join(corpusDir, `*.${ext}`)),
+      ...globSync(join(corpusDir, `*/main.${ext}`)),
+    ]).sort(),
+    corpusKey,
+    process.env["SCRIPTC_SAN"] === "1",
+  ),
+  corpusKey,
 );
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
 const laneOptimization = process.env["SCRIPTC_TEST_OPTIMIZATION"];

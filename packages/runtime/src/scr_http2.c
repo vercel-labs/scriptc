@@ -9055,8 +9055,9 @@ void scr_http2_session_on_goaway(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH
  * not an array. A typed reference is scriptc's record object; null, a
  * primitive, a function, and an array are not. */
 static bool scr_h2_settings_is_record(const ScrDyn *value) {
+  while (value != NULL && value->kind == SCR_DYN_PROXY)
+    value = scr_dyn_proxy_target(value, "IsArray");
   if (value == NULL) return false;
-  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
   return scr_dyn_is_object(value) && value->kind != SCR_DYN_NULL && value->kind != SCR_DYN_ARR;
 }
 
@@ -9145,7 +9146,12 @@ static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
     if (view == NULL) return NULL;
     source = view;
   }
-  if (!scr_h2_settings_is_record(source)) {
+  bool record = scr_h2_settings_is_record(source);
+  if (scr_exc_pending()) {
+    scr_dyn_release(view);
+    return NULL;
+  }
+  if (!record) {
     ScrDyn *out = scr_dyn_retain((ScrDyn *)source);
     scr_dyn_release(view);
     return out;
@@ -9395,6 +9401,7 @@ static bool scr_h2_settings_guard_snapshot(const ScrDyn *spread) {
 
 /* Node's ERR_INVALID_ARG_TYPE for a settings argument that is not an object. */
 static void scr_h2_settings_type_error(const ScrDyn *value) {
+  if (scr_exc_pending()) return;
   char received[256];
   scr_h2_received_text(received, sizeof received, value);
   char text[512];

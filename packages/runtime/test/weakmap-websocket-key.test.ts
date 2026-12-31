@@ -26,6 +26,11 @@ const omittedSources = new Set([
   // build of scr_json.c, and this fixture links no own-property path of a
   // handle, so the unit and its flavor stay out.
   "scr_dyn_handle_props.c",
+  // The Proxy build of the dynamic runtime: it includes scr_json.c with
+  // SCR_NATIVE_PROXY and is linked in its place only by nativeProxy
+  // programs. This fixture is not one, so the base scr_json.c above is the
+  // single definition.
+  "scr_dyn_proxy.c",
   "scr_brotli.c",
   "scr_zstd.c",
   "scr_zlib.c",

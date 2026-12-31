@@ -258,12 +258,14 @@ static bool scr_perf_nullish(const ScrDyn *v) {
  * names a callable through the original value (scr_perf_options_type_fail),
  * because a Proxy's `name` trap is observably part of the Received tail. */
 static const ScrDyn *scr_perf_options_shape(const ScrDyn *options) {
-  while (options->kind == SCR_DYN_PROXY) options = options->v.proxy.target;
+  while (options != NULL && options->kind == SCR_DYN_PROXY)
+    options = scr_dyn_proxy_target(options, "IsArray");
   return options;
 }
 
 static bool scr_perf_options_bad(const ScrDyn *options) {
   const ScrDyn *shape = scr_perf_options_shape(options);
+  if (scr_exc_pending()) return true;
   return shape->kind == SCR_DYN_NULL || shape->kind == SCR_DYN_ARR ||
          scr_dyn_ref_is_array(shape) || !scr_dyn_is_object(shape);
 }
@@ -277,7 +279,9 @@ static bool scr_perf_options_bad(const ScrDyn *options) {
  * shape (null, an array, a typed ref answering an array) is named directly
  * on the unwrapped shape, which is also what the Received tail shows. */
 static void scr_perf_options_type_fail(const ScrDyn *options) {
+  if (scr_exc_pending()) return;
   const ScrDyn *shape = scr_perf_options_shape(options);
+  if (scr_exc_pending()) return;
   if (shape->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("options", "of type object", shape);
     return;
@@ -1803,13 +1807,15 @@ static void scr_perf_observe_function(const ScrStr *name, double start, double d
  * duration is below the histogram's range) leaves no entry. */
 static bool scr_perf_timerified_record(ScrDyn *histogram, const ScrStr *name, double start,
                                        double duration, ScrDyn *detail) {
+  /* Node measures the call with its nanosecond clock, so a completed call
+   * always measures at least 1ns. This runtime times calls with the
+   * monotonic clock in milliseconds, whose tick can be coarser than the
+   * call: a trivial call then measures 0, which the histogram's own range
+   * check (integer >= 1, as Node's) would turn into an uncaught
+   * ERR_OUT_OF_RANGE, and which the entry's duration would report as a bare
+   * 0. Take the minimum for both. */
+  if (!(duration > 1e-6)) duration = 1e-6;
   if (histogram != NULL) {
-    /* Node measures the call with its nanosecond clock, so a completed call
-     * always records at least 1ns. This runtime times calls with the
-     * monotonic clock in milliseconds, whose tick can be coarser than the
-     * call: a trivial call then measures 0, and the histogram's own range
-     * check (integer >= 1, as Node's) would turn it into an uncaught
-     * ERR_OUT_OF_RANGE. Record the minimum instead. */
     double recorded = ceil(duration * 1e6);
     scr_histo_record_checked(histogram, recorded < 1 ? 1 : recorded);
     if (scr_exc_pending()) return false;

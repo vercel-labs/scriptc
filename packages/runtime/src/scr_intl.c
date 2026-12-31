@@ -3944,11 +3944,11 @@ ScrStr *scr_intl_date_to_locale_dyn(double ms, double kind, ScrDyn *locale, ScrD
 }
 
 /* ── Intl.ListFormat ──────────────────────────────────────────────────
- * format(list) takes an ITERABLE whose elements must already be strings
- * (Node 24 / ECMA-402): the runtime steps the iterator and throws the
- * TypeError "Iterable yielded <text> which is not a string" for any other
- * element, quoting V8's side-effect-free text for the value. type and style
- * map to ICU's list formatter. */
+ * format(list) and formatToParts(list) take an ITERABLE whose elements must
+ * already be strings (Node 24 / ECMA-402): the runtime steps the iterator
+ * and throws the TypeError "Iterable yielded <text> which is not a string"
+ * for any other element, quoting V8's side-effect-free text for the value.
+ * type and style map to ICU's list formatter. */
 
 typedef struct {
   size_t rc;
@@ -4114,32 +4114,38 @@ static void scr_intl_list_format_close(ScrDyn *iterator) {
   }
 }
 
-static ScrStr *scr_intl_list_format_run(const ScrIntlListFormat *format, ScrDyn *list) {
-  if (list == NULL || list->kind == SCR_DYN_UNDEF) return scr_str_new("", 0);
+static bool scr_intl_list_format_collect(ScrDyn *list, UChar ***outStrings, int32_t **outLengths,
+                                         int32_t *outCount) {
+  *outStrings = NULL;
+  *outLengths = NULL;
+  *outCount = 0;
+  if (list == NULL || list->kind == SCR_DYN_UNDEF) return true;
   /* Intl.ListFormat takes a SYNCHRONOUS iterable: Symbol.iterator, never a
    * dual-protocol object's async iterator. */
   ScrDyn *iterator = scr_dyn_iterator(list, NULL);
   if (iterator == NULL) {
     if (!scr_exc_pending()) scr_dyn_throw_not_iterable(list);
-    return NULL;
+    return false;
   }
   ScrDyn *next = scr_dyn_iterator_member(iterator, "next");
   if (next == NULL) {
     scr_dyn_release(iterator);
-    return NULL;
+    return false;
   }
-  ScrStr **parts = NULL;
-  size_t count = 0;
-  size_t cap = 0;
+  UChar **strings = NULL;
+  int32_t *lengths = NULL;
+  int32_t count = 0;
+  int32_t cap = 0;
   for (;;) {
     bool done = false;
     ScrDyn *item = NULL;
     if (!scr_intl_list_format_step(iterator, next, &done, &item)) {
       scr_dyn_release(next);
       scr_dyn_release(iterator);
-      for (size_t i = 0; i < count; i++) scr_str_release(parts[i]);
-      free(parts);
-      return NULL;
+      for (int32_t i = 0; i < count; i++) free(strings[i]);
+      free(strings);
+      free(lengths);
+      return false;
     }
     if (done) {
       scr_dyn_release(item);
@@ -4151,63 +4157,123 @@ static ScrStr *scr_intl_list_format_run(const ScrIntlListFormat *format, ScrDyn 
       scr_intl_list_format_close(iterator);
       scr_dyn_release(next);
       scr_dyn_release(iterator);
-      for (size_t i = 0; i < count; i++) scr_str_release(parts[i]);
-      free(parts);
-      return NULL;
+      for (int32_t i = 0; i < count; i++) free(strings[i]);
+      free(strings);
+      free(lengths);
+      return false;
     }
     if (count == cap) {
-      size_t grown_cap = cap != 0 ? cap * 2 : 4;
-      ScrStr **grown = realloc(parts, grown_cap * sizeof *parts);
-      if (grown == NULL) scr_trap("scriptc: out of memory\n");
-      parts = grown;
+      int32_t grown_cap = cap != 0 ? cap * 2 : 4;
+      UChar **grown_strings = realloc(strings, (size_t)grown_cap * sizeof *strings);
+      if (grown_strings == NULL) scr_trap("scriptc: out of memory\n");
+      strings = grown_strings;
+      int32_t *grown_lengths = realloc(lengths, (size_t)grown_cap * sizeof *lengths);
+      if (grown_lengths == NULL) scr_trap("scriptc: out of memory\n");
+      lengths = grown_lengths;
       cap = grown_cap;
     }
-    parts[count++] = scr_str_retain(item->v.str);
+    strings[count] = scr_intl_to_utf16(item->v.str, &lengths[count]);
+    count++;
     scr_dyn_release(item);
   }
   scr_dyn_release(next);
   scr_dyn_release(iterator);
+  *outStrings = strings;
+  *outLengths = lengths;
+  *outCount = count;
+  return true;
+}
+
+static ScrStr *scr_intl_list_format_run(const ScrIntlListFormat *format, ScrDyn *list) {
+  UChar **strings;
+  int32_t *lengths;
+  int32_t count;
+  if (!scr_intl_list_format_collect(list, &strings, &lengths, &count)) return NULL;
   if (count == 0) {
-    free(parts);
-    return scr_str_new("", 0);
-  }
-  {
-    UChar **strings = calloc(count, sizeof *strings);
-    int32_t *lengths = calloc(count, sizeof *lengths);
-    if (strings == NULL || lengths == NULL) scr_trap("scriptc: out of memory\n");
-    for (size_t i = 0; i < count; i++) {
-      lengths[i] =
-        (int32_t)scr_intl_utf16_units((const unsigned char *)parts[i]->data, parts[i]->len);
-      strings[i] = malloc((size_t)(lengths[i] > 0 ? lengths[i] : 1) * sizeof(UChar));
-      if (strings[i] == NULL) scr_trap("scriptc: out of memory\n");
-      scr_intl_utf16_fill((const unsigned char *)parts[i]->data, parts[i]->len,
-                          (uint16_t *)strings[i]);
-      scr_str_release(parts[i]);
-    }
-    free(parts);
-    UErrorCode status = U_ZERO_ERROR;
-    int32_t capacity = 64;
-    UChar *text = malloc((size_t)capacity * sizeof(UChar));
-    if (text == NULL) scr_trap("scriptc: out of memory\n");
-    int32_t length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths,
-                                     (int32_t)count, text, capacity, &status);
-    if (status == U_BUFFER_OVERFLOW_ERROR) {
-      status = U_ZERO_ERROR;
-      capacity = length + 1;
-      UChar *grown = realloc(text, (size_t)capacity * sizeof(UChar));
-      if (grown == NULL) scr_trap("scriptc: out of memory\n");
-      text = grown;
-      length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths,
-                               (int32_t)count, text, capacity, &status);
-    }
-    for (size_t i = 0; i < count; i++) free(strings[i]);
     free(strings);
     free(lengths);
-    ScrStr *result = U_SUCCESS(status) ? scr_intl_from_utf16(text, length) : NULL;
-    free(text);
-    if (result == NULL) scr_intl_no_data();
-    return result;
+    return scr_str_new("", 0);
   }
+  UErrorCode status = U_ZERO_ERROR;
+  int32_t capacity = 64;
+  UChar *text = malloc((size_t)capacity * sizeof(UChar));
+  if (text == NULL) scr_trap("scriptc: out of memory\n");
+  int32_t length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths, count,
+                                   text, capacity, &status);
+  if (status == U_BUFFER_OVERFLOW_ERROR) {
+    status = U_ZERO_ERROR;
+    capacity = length + 1;
+    UChar *grown = realloc(text, (size_t)capacity * sizeof(UChar));
+    if (grown == NULL) scr_trap("scriptc: out of memory\n");
+    text = grown;
+    length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths, count, text,
+                             capacity, &status);
+  }
+  for (int32_t i = 0; i < count; i++) free(strings[i]);
+  free(strings);
+  free(lengths);
+  ScrStr *result = U_SUCCESS(status) ? scr_intl_from_utf16(text, length) : NULL;
+  free(text);
+  if (result == NULL) scr_intl_no_data();
+  return result;
+}
+
+static ScrDyn *scr_intl_list_format_parts(const ScrIntlListFormat *format, ScrDyn *list) {
+  UChar **strings;
+  int32_t *lengths;
+  int32_t count;
+  if (!scr_intl_list_format_collect(list, &strings, &lengths, &count)) return NULL;
+  if (count == 0) {
+    free(strings);
+    free(lengths);
+    return scr_dyn_new_arr();
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  UFormattedList *formatted = ulistfmt_openResult(&status);
+  if (U_SUCCESS(status) && formatted != NULL) {
+    ulistfmt_formatStringsToResult(format->formatter, (const UChar *const *)strings, lengths, count,
+                                   formatted, &status);
+  }
+  const UFormattedValue *value =
+    U_SUCCESS(status) && formatted != NULL ? ulistfmt_resultAsValue(formatted, &status) : NULL;
+  const UChar *text = NULL;
+  int32_t len = 0;
+  if (U_SUCCESS(status) && value != NULL) text = ufmtval_getString(value, &len, &status);
+  UConstrainedFieldPosition *pos = NULL;
+  if (U_SUCCESS(status) && text != NULL) {
+    pos = ucfpos_open(&status);
+    if (U_SUCCESS(status) && pos != NULL)
+      ucfpos_constrainCategory(pos, UFIELD_CATEGORY_LIST, &status);
+  }
+  for (int32_t i = 0; i < count; i++) free(strings[i]);
+  free(strings);
+  free(lengths);
+  if (U_FAILURE(status) || text == NULL || pos == NULL) {
+    if (pos != NULL) ucfpos_close(pos);
+    if (formatted != NULL) ulistfmt_closeResult(formatted);
+    scr_intl_no_data();
+    return NULL;
+  }
+  ScrDyn *parts = scr_dyn_new_arr();
+  int32_t position = 0;
+  while (ufmtval_nextPosition(value, pos, &status)) {
+    int32_t field = ucfpos_getField(pos, &status);
+    int32_t begin = 0;
+    int32_t end = 0;
+    ucfpos_getIndexes(pos, &begin, &end, &status);
+    if (U_FAILURE(status)) break;
+    if (begin < position) continue;
+    if (begin > position)
+      scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begin));
+    scr_dyn_arr_push(
+      parts,
+      scr_intl_part_object(field == ULISTFMT_ELEMENT_FIELD ? "element" : "literal", text, begin, end));
+    if (end > position) position = end;
+  }
+  ucfpos_close(pos);
+  if (position < len) scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, len));
+  ulistfmt_closeResult(formatted);
+  return parts;
 }
 
 static ScrIntlListFormat *scr_intl_list_format_of(ScrDyn *value) {
@@ -4231,10 +4297,10 @@ static ScrDyn *scr_intl_list_format_invoke(void *ptr, ScrDyn *self, const char *
     scr_str_release(text);
     return boxed;
   }
-  if (strcmp(method, "formatToParts") == 0 || strcmp(method, "resolvedOptions") == 0) {
-    scr_intl_refuse(strcmp(method, "formatToParts") == 0
-                      ? "Intl.ListFormat.prototype.formatToParts"
-                      : "Intl.ListFormat.prototype.resolvedOptions");
+  if (strcmp(method, "formatToParts") == 0)
+    return scr_intl_list_format_parts(format, argc ? args[0] : NULL);
+  if (strcmp(method, "resolvedOptions") == 0) {
+    scr_intl_refuse("Intl.ListFormat.prototype.resolvedOptions");
     return NULL;
   }
   ScrJsonBuf message;

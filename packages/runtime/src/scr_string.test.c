@@ -2,7 +2,12 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #ifdef SCR_RC_AUDIT
 long scr_str_live_count(void);
@@ -332,6 +337,244 @@ static void trims_balance_their_strings(void) {
 #endif
 }
 
+/* Exhaustive length, alignment, mismatch-position, and left/right guard-page
+ * checks for scr_bytes_ascii_span and scr_bytes_all_ascii (including 63 B and
+ * every overlapping-load boundary). */
+static void ascii_span_matches_exact_positions_and_guard_pages(void) {
+  static const unsigned char non_ascii[] = {0x80, 0xbf, 0xc3, 0xff};
+  char buf[8256];
+  for (size_t i = 0; i < sizeof buf; i++) buf[i] = (char)(i & 0x7f);
+
+  for (size_t n = 0; n <= 260; n++) {
+    assert(scr_bytes_ascii_span(buf, n) == n);
+    assert(scr_bytes_all_ascii(buf, n));
+    for (size_t pos = 0; pos < n; pos++) {
+      char saved = buf[pos];
+      buf[pos] = (char)non_ascii[pos & 3];
+      assert(scr_bytes_ascii_span(buf, n) == pos);
+      assert(!scr_bytes_all_ascii(buf, n));
+      if (pos + 1 < n) {
+        char saved2 = buf[n - 1];
+        buf[n - 1] = (char)0xff;
+        assert(scr_bytes_ascii_span(buf, n) == pos);
+        assert(!scr_bytes_all_ascii(buf, n));
+        buf[n - 1] = saved2;
+      }
+      buf[pos] = saved;
+    }
+  }
+
+  /* Misaligned base offsets across overlapping-load boundaries. */
+  for (size_t align = 0; align < 32; align++) {
+    char *p = buf + align;
+    static const size_t lens[] = {0, 1, 3, 4, 7, 8, 15, 16, 24, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 160};
+    for (size_t k = 0; k < sizeof lens / sizeof lens[0]; k++) {
+      size_t n = lens[k];
+      assert(scr_bytes_ascii_span(p, n) == n);
+      assert(scr_bytes_all_ascii(p, n));
+      if (n > 0) {
+        char s0 = p[0], sl = p[n - 1];
+        p[n - 1] = (char)0x80;
+        assert(scr_bytes_ascii_span(p, n) == n - 1);
+        assert(!scr_bytes_all_ascii(p, n));
+        p[0] = (char)0xff;
+        assert(scr_bytes_ascii_span(p, n) == 0);
+        assert(!scr_bytes_all_ascii(p, n));
+        p[0] = s0;
+        p[n - 1] = sl;
+      }
+    }
+  }
+
+  /* Multi-kilobyte spans. */
+  static const size_t big_lens[] = {4095, 4096, 4097, 8192};
+  for (size_t k = 0; k < sizeof big_lens / sizeof big_lens[0]; k++) {
+    size_t n = big_lens[k];
+    assert(scr_bytes_ascii_span(buf, n) == n);
+    assert(scr_bytes_all_ascii(buf, n));
+    size_t probes[] = {0, 63, 127, 4094, n - 1};
+    for (size_t j = 0; j < sizeof probes / sizeof probes[0]; j++) {
+      size_t pos = probes[j];
+      if (pos >= n) continue;
+      char saved = buf[pos];
+      buf[pos] = (char)0x80;
+      assert(scr_bytes_ascii_span(buf, n) == pos);
+      assert(!scr_bytes_all_ascii(buf, n));
+      buf[pos] = saved;
+    }
+  }
+
+  /* String construction and lazy ASCII proof across medium and long spans. */
+  static const size_t str_lens[] = {0, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 4096};
+  for (size_t k = 0; k < sizeof str_lens / sizeof str_lens[0]; k++) {
+    size_t n = str_lens[k];
+    ScrStr *a = scr_str_new(buf, n);
+    assert(a->ascii);
+    scr_str_release(a);
+    if (n > 0) {
+      char saved = buf[n - 1];
+      buf[n - 1] = (char)0xc3;
+      ScrStr *u = scr_str_new(buf, n);
+      assert(!u->ascii);
+      assert(!scr_str_prove_ascii(u));
+      scr_str_release(u);
+      buf[n - 1] = saved;
+    }
+  }
+
+#if defined(__unix__) || defined(__APPLE__)
+  /* Separate left-edge and right-edge guard-page placements prove overlapping
+   * vector and word loads never under-read or over-read past the span. */
+  long ps = sysconf(_SC_PAGESIZE);
+  assert(ps > 0);
+  size_t page = (size_t)ps;
+  char *region = mmap(NULL, page * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(region != MAP_FAILED);
+  assert(mprotect(region, page, PROT_NONE) == 0);
+  assert(mprotect(region + page * 2, page, PROT_NONE) == 0);
+  char *rw = region + page;
+  memset(rw, 'a', page);
+  for (size_t n = 0; n <= 300; n++) {
+    /* Left-edge: starts at byte 0 right after PROT_NONE page. */
+    assert(scr_bytes_ascii_span(rw, n) == n);
+    assert(scr_bytes_all_ascii(rw, n));
+    if (n > 0) {
+      rw[n - 1] = (char)0x80;
+      assert(scr_bytes_ascii_span(rw, n) == n - 1);
+      assert(!scr_bytes_all_ascii(rw, n));
+      rw[n - 1] = 'a';
+    }
+    /* Right-edge: ends flush against trailing PROT_NONE page. */
+    char *tail = rw + page - n;
+    assert(scr_bytes_ascii_span(tail, n) == n);
+    assert(scr_bytes_all_ascii(tail, n));
+    if (n > 0) {
+      tail[0] = (char)0x80;
+      assert(scr_bytes_ascii_span(tail, n) == 0);
+      assert(!scr_bytes_all_ascii(tail, n));
+      tail[0] = 'a';
+    }
+  }
+  assert(munmap(region, page * 3) == 0);
+#endif
+}
+
+/* Reference UTF-16 code-unit count over canonical WTF-8 bytes. */
+static size_t ref_utf16_units(const char *p, size_t n) {
+  size_t u = 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)p[i];
+    if ((c & 0xC0) == 0x80) continue;
+    u += c >= 0xF0 ? 2 : 1;
+  }
+  return u;
+}
+
+/* Exhaustive UTF-16 length tests over ASCII, 2-byte, 3-byte (BMP + lone
+ * surrogates), 4-byte astral, and mixed strings across short/medium/long SIMD
+ * boundaries (including 63 B and > 4096 B) plus guard-page over-read checks. */
+static void utf16_length_matches_reference_and_guard_pages(void) {
+  static const char *const atoms[] = {
+      "a",              /* 1 B ASCII -> 1 unit */
+      "\xC3\xA9",       /* 2 B BMP -> 1 unit */
+      "\xE6\x9D\xB1",   /* 3 B BMP -> 1 unit */
+      "\xED\xA0\x80",   /* 3 B lone high surrogate -> 1 unit */
+      "\xF0\x9F\x98\x80", /* 4 B astral -> 2 units */
+  };
+  char buf[8400];
+
+  /* Pure patterns of each atom plus mixed sequences across 0..260 chars and 4096+ B. */
+  for (size_t mode = 0; mode < 6; mode++) {
+    size_t pos = 0;
+    for (size_t step = 0; step < 300; step++) {
+      const char *atom = mode < 5 ? atoms[mode] : atoms[(step * 7 + 3) % 5];
+      size_t alen = strlen(atom);
+      memcpy(buf + pos, atom, alen);
+      pos += alen;
+      /* Build an unflagged heap string so scr_str_utf16_len scans it directly. */
+      ScrStr *s = scr_str_alloc_raw(pos, pos);
+      memcpy(s->data, buf, pos);
+      s->data[pos] = '\0';
+      s->ascii = 0;
+      size_t expected = ref_utf16_units(buf, pos);
+      assert((size_t)scr_str_utf16_len(s) == expected);
+      assert(s->ascii == (mode == 0 ? 1u : 0u));
+      /* Repeat read hits cache / proven ASCII bit cleanly. */
+      assert((size_t)scr_str_utf16_len(s) == expected);
+      scr_str_release(s);
+    }
+    /* Multi-kilobyte spans (> 4096 B, exercising batched psadbw/NEON flushes). */
+    while (pos < 8200) {
+      const char *atom = mode < 5 ? atoms[mode] : atoms[(pos * 5 + 1) % 5];
+      size_t alen = strlen(atom);
+      memcpy(buf + pos, atom, alen);
+      pos += alen;
+    }
+    ScrStr *big = scr_str_alloc_raw(pos, pos);
+    memcpy(big->data, buf, pos);
+    big->data[pos] = '\0';
+    big->ascii = 0;
+    size_t exp_big = ref_utf16_units(buf, pos);
+    assert((size_t)scr_str_utf16_len(big) == exp_big);
+    assert(big->ascii == (mode == 0 ? 1u : 0u));
+    scr_str_release(big);
+  }
+
+  /* Exact 63 B medium-size checks for ASCII and mixed UTF-8. */
+  memset(buf, 'k', 63);
+  ScrStr *a63 = scr_str_alloc_raw(63, 63);
+  memcpy(a63->data, buf, 63);
+  a63->data[63] = '\0';
+  a63->ascii = 0;
+  assert((size_t)scr_str_utf16_len(a63) == 63 && a63->ascii);
+  scr_str_release(a63);
+
+  /* 15 x 4-byte emoji (60 B, 30 units) + 3-byte CJK (3 B, 1 unit) = 63 B, 31 units. */
+  for (size_t i = 0; i < 15; i++) memcpy(buf + i * 4, "\xF0\x9F\x98\x80", 4);
+  memcpy(buf + 60, "\xE6\x9D\xB1", 3);
+  ScrStr *u63 = scr_str_alloc_raw(63, 63);
+  memcpy(u63->data, buf, 63);
+  u63->data[63] = '\0';
+  u63->ascii = 0;
+  assert((size_t)scr_str_utf16_len(u63) == 31 && !u63->ascii);
+  scr_str_release(u63);
+
+#if defined(__unix__) || defined(__APPLE__)
+  /* Right-edge guard page: immortal ScrStr flush against PROT_NONE page proves
+   * masked overlapping final loads never over-read past the string. Use 8
+   * separate guarded mappings (indexed by n & 7) so every length gets a unique
+   * ScrStr address and never collides in the immortal length cache. */
+  long ps = sysconf(_SC_PAGESIZE);
+  assert(ps > 0);
+  size_t page = (size_t)ps;
+  char *regions[8];
+  for (size_t k = 0; k < 8; k++) {
+    regions[k] = mmap(NULL, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(regions[k] != MAP_FAILED);
+    assert(mprotect(regions[k] + page, page, PROT_NONE) == 0);
+  }
+  for (size_t n = 0; n <= 300; n++) {
+    size_t total = sizeof(ScrStr) + n + 1;
+    size_t aligned_off = (page - total) & ~(size_t)7;
+    ScrStr *s = (ScrStr *)(regions[n & 7] + aligned_off);
+    s->rc = SIZE_MAX;
+    s->len = n;
+    s->cap = n;
+    s->ascii = 0;
+    /* Fill with valid 2-byte UTF-8 pairs + optional trailing ASCII byte. */
+    size_t j = 0;
+    for (; j + 2 <= n; j += 2) {
+      s->data[j] = (char)0xC3;
+      s->data[j + 1] = (char)0xA9;
+    }
+    if (j < n) s->data[j] = 'x';
+    s->data[n] = '\0';
+    assert((size_t)scr_str_utf16_len(s) == (n / 2) + (n & 1));
+  }
+  for (size_t k = 0; k < 8; k++) assert(munmap(regions[k], page * 2) == 0);
+#endif
+}
+
 int main(void) {
   scr_init();
   no_op_trim_returns_the_receiver();
@@ -343,6 +586,8 @@ int main(void) {
   ends_with_from_ascii_positions();
   non_ascii_positions_are_utf16();
   trims_balance_their_strings();
+  ascii_span_matches_exact_positions_and_guard_pages();
+  utf16_length_matches_reference_and_guard_pages();
   assert(!scr_exc_pending());
   puts("string trim and from-position checks passed");
   return 0;

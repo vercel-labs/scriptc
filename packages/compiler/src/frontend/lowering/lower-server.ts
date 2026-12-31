@@ -2469,9 +2469,12 @@ function lowerNetServerMethodCall(
       );
       for (let i = count - 1; i >= 3; i--)
         fence = afterIgnoredListenArg(lowerer, lowerer.lowerExprExpecting(nodes[i]!, DYN), fence);
+      const argc = numLit(count, loc);
       return listenResult(
         cb === null ? "net.listenDyn" : "net.listenDynCb",
-        cb === null ? [receiver, ...positional, fence] : [receiver, ...positional, cb, fence],
+        cb === null
+          ? [receiver, ...positional, argc, fence]
+          : [receiver, ...positional, argc, cb, fence],
       );
     };
     if (args.length > 4) {

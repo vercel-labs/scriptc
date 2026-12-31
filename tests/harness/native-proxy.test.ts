@@ -51,7 +51,6 @@ console.log("after");
         // A trap-less assignment to an extensible target now succeeds
         // (OrdinarySet through the Proxy), so it prints nothing either.
         "Object.assign on a native Proxy is not supported yet",
-        "JSON.stringify on a native Proxy is not supported yet",
         "DataCloneError",
         "'set' on proxy: trap returned falsish for property 'value'",
         "'deleteProperty' on proxy: trap returned falsish for property 'value'",

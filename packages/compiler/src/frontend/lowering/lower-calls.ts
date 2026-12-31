@@ -455,7 +455,11 @@ import {
   genericCallInstance,
 } from "./generic-functions.js";
 
-import { codeGenerationCalleeOf, lowerCodeGenerationCall } from "./code-generation.js";
+import {
+  codeGenerationCalleeOf,
+  lowerCodeGenerationCall,
+  lowerReturnThisProbeCall,
+} from "./code-generation.js";
 import { lowerRecordInheritedCall } from "./record-inherited.js";
 import { builtinConstructorNames, builtinConstructorText } from "./held-constructors.js";
 import { fenceDatePrototypeWriteCall } from "./expressions/property-access.js";
@@ -1033,6 +1037,13 @@ function callableHybridClosure(lowerer: Lowerer, value: IrExpr): IrExpr | null {
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
+  // `Function("return this")()`: the receiver-free immediate call of the
+  // global-object probe answers the global object (code-generation.ts). A
+  // probe whose result escapes keeps Node's EvalError below.
+  {
+    const probe = lowerReturnThisProbeCall(lowerer, expr);
+    if (probe !== null) return probe;
+  }
   // node:cluster's own event registration (`cluster.on('exit', ...)`) is a
   // method of the exports object, not one of the module's named exports, so
   // it is claimed before the checked-dynamic member path can read the
@@ -8559,6 +8570,21 @@ function lowerClassHasOwnPropertyCall(
   const info = sym ? lowerer.classBySymbol.get(sym) : undefined;
   if (!info || !info.decl) return null; // builtin/runtime classes keep the fence
   const key = argNode.text;
+  // A reflective class's own properties are its live table, not the
+  // declared member list: a key reflection added or replaced is own.
+  if (info.reflectiveStatics) {
+    const loc = locOf(call);
+    return {
+      kind: "libCall",
+      fn: "dyn.hasOwn",
+      args: [
+        lowerer.lowerExprExpecting(access.expression, DYN),
+        { kind: "strLit", value: key, type: STRING, loc },
+      ],
+      type: BOOL,
+      loc,
+    };
+  }
   const own = new Set(["prototype", "name", "length"]);
   for (const m of info.decl.members.nodes) {
     const isStatic =
@@ -12146,9 +12172,15 @@ function lowerObjectStaticCall(
       !call.arguments.nodes.some(ts.isSpreadElement)
     ) {
       const target = tryLowerExpression(lowerer, call.arguments.nodes[0]!);
+      // A class value's own statics are a dynamic property table: assigning
+      // onto the constructor defines the source's keys on it, exactly as
+      // Node does (`Object.assign(C, { [key]: value })`).
       if (
         target &&
-        ((target.type.kind === "func" && lowerer.dynConvertible(target.type)) ||
+        ((target.type.kind === "classval" &&
+          lowerer.classes.get(target.type.className) !== undefined &&
+          lowerer.classes.get(target.type.className)!.def.runtime !== true) ||
+          (target.type.kind === "func" && lowerer.dynConvertible(target.type)) ||
           (target.type.kind === "object" && lowerer.dynConvertible(target.type)))
       ) {
         const loc = locOf(call);

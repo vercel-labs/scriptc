@@ -5415,7 +5415,11 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
 }
 
 static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
-  if (d->kind == SCR_DYN_PROXY) return insp_dyn_walk(d->v.proxy.target, recurse, depth);
+  if (d->kind == SCR_DYN_PROXY) {
+    ScrDyn *target = scr_dyn_proxy_target(d, NULL);
+    if (target == NULL) return insp_styled_lit("<Revoked Proxy>", 15, INSP_SPECIAL);
+    return insp_dyn_walk(target, recurse, depth);
+  }
   if ((scr_dyn_perf_entry_is_instance(d) ||
        (d->kind == SCR_DYN_TYPED_REF ? g_ncustom_classes > 0
                                      : scr_dyn_inspect_custom_symbol() != NULL)) &&
@@ -7042,7 +7046,11 @@ ScrStr *scr_insp_table_cell(ScrDyn *value, ScrDyn *inspect_options, int colors_m
    * over a typed record is still the record. */
   for (;;) {
     if (view->kind == SCR_DYN_PROXY) {
-      view = view->v.proxy.target;
+      view = scr_dyn_proxy_target(view, "IsArray");
+      if (view == NULL) {
+        scr_dyn_release(view_hold);
+        return NULL;
+      }
       continue;
     }
     if (view->kind == SCR_DYN_TYPED_REF) {

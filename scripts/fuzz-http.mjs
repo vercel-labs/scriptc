@@ -5,6 +5,7 @@
 // (seed, index), and how a case is cut into writes and timed depends only on its salt, so a failure is replayed
 // from the case file alone.
 import { readFileSync } from "node:fs";
+import http2 from "node:http2";
 import net from "node:net";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -146,6 +147,71 @@ export function responseCase(seed, index, seeds) {
   return [String(ri(3) === 0 ? 1 : 0), String(ri(0x7fffffff)), text];
 }
 
+/** One HTTP/2 frame as it appears on the wire, in Latin-1: the nine-byte header and its payload. */
+function frame(type, flags, stream, payload = "") {
+  const n = payload.length;
+  return (
+    String.fromCharCode((n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, type, flags) +
+    String.fromCharCode(
+      (stream >>> 24) & 0xff,
+      (stream >>> 16) & 0xff,
+      (stream >>> 8) & 0xff,
+      stream & 0xff,
+    ) +
+    payload
+  );
+}
+
+const requestBlock = "\x82\x86\x84\x01\x01a";
+const http2Dictionary = [
+  "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+  "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\x00",
+  frame(4, 0, 0),
+  frame(4, 1, 0),
+  frame(4, 1, 0, "\x00\x00\x00\x01"),
+  frame(4, 0, 0, "\x00\x01\x00\x00\xff\xff"),
+  frame(4, 0, 0, "\x00\x05\x00\x00\x10\x00"),
+  frame(4, 0, 0, "\x00\x06\x00\x00\xff\xff"),
+  frame(4, 0, 0, "\x00\x02\x00\x00\x00\x02"),
+  frame(4, 0, 0, "\x00\x0c\x00\x00\x00\x00"),
+  frame(6, 0, 0, "12345678"),
+  frame(6, 0, 0, "1234"),
+  frame(6, 1, 0, "12345678"),
+  frame(8, 0, 0, "\x00\x00\x00\x00"),
+  frame(8, 0, 0, "\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x01"),
+  frame(3, 0, 1, "\x00\x00\x00\x00"),
+  frame(3, 0, 1, "\x00\x00\x00\x01"),
+  frame(3, 0, 2, "\x00\x00\x00\x00"),
+  frame(2, 0, 1, "\x00\x00\x00\x00\x10"),
+  frame(2, 0, 1, "\x00\x00\x00\x00"),
+  frame(2, 0, 1, "\x00\x00"),
+  frame(5, 0, 2, "\x00\x00\x00\x01"),
+  frame(9, 4, 1, "\x82"),
+  frame(1, 4, 1, requestBlock),
+  frame(1, 5, 1, requestBlock),
+  frame(1, 0x0d, 1, "\x03" + requestBlock + "\x00\x00\x00"),
+  frame(0, 1, 1, "abc"),
+  frame(0, 0, 0, "abc"),
+  frame(7, 0, 1, "\x00gzip"),
+  frame(0x0a, 0, 1, "\x00\x04\x00\x00ort"),
+  frame(0x0c, 0, 0, ""),
+  "\xff\xff\xff",
+  "\x80\x00\x00\x00\x00",
+  "\xc0",
+  "\x80",
+  "\x3f\xe1\x1f",
+  "\x20",
+  "\x40\x8f\xe4\xff\x83\x8b\xb6",
+  "\x01\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+];
+
+/** The HTTP/2 case of (seed, index): a seed stream with one to five edits. */
+export function http2Case(seed, index, seeds) {
+  const ri = generator(seed, index);
+  const text = mutate(ri, seeds[ri(seeds.length)][2], http2Dictionary, seeds, ri(5) + 1);
+  return [String(ri(4)), String(ri(0x7fffffff)), text];
+}
+
 /**
  * Send one request case on a new connection and resolve with the client's port and everything the server
  * answered. Mode 0 sends the bytes in one write; the other modes cut them at places the salt chooses, a few
@@ -219,6 +285,31 @@ export function alive(port) {
     socket.on("connect", () =>
       socket.write("GET /probe HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"),
     );
+  });
+}
+
+/** Whether the HTTP/2 server still answers a well-formed request with 200. */
+export function aliveHttp2(port) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const session = http2.connect(`http://127.0.0.1:${port}`);
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      session.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), 3000);
+    session.on("error", () => done(false));
+    session.on("close", () => done(false));
+    session.on("connect", () => {
+      const request = session.request({ ":path": "/probe", ":authority": "a" });
+      request.on("response", (headers) => done(headers[":status"] === 200));
+      request.on("error", () => done(false));
+      request.resume();
+      request.end();
+    });
   });
 }
 

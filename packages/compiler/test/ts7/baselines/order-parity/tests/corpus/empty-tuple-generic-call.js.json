@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/empty-tuple-generic-call.js"
+ ],
+ "diags": []
+}

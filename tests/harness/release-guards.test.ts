@@ -70,6 +70,17 @@ test("the publishing jobs the supersede guard protects exist in release.yml", ()
   // No workflow-wide group: a run waiting for approval must not hold every later run.
   expect(release.concurrency).toBeUndefined();
   expect(release.jobs["publish"]!.concurrency).toMatchObject({ "cancel-in-progress": false });
+  // The publishing workflow never triggers automatically on pushes to main (so ordinary PR merges to main do not
+  // start release runs); releases run only on explicit workflow_dispatch from main or a release/* branch.
+  const gated = load(readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8")) as {
+    on: Record<string, unknown>;
+    jobs: Record<string, { if?: string }>;
+  };
+  expect(Object.keys(gated.on)).toEqual(["workflow_dispatch"]);
+  for (const job of ["check-release", "frontend-go-tag", "frontend-pypi"]) {
+    expect(gated.jobs[job]!.if, job).toContain("refs/heads/main");
+    expect(gated.jobs[job]!.if, job).toContain("refs/heads/release/");
+  }
 });
 
 test("preflight passes on the tree and names each problem it finds", () => {

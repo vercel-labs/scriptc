@@ -237,11 +237,13 @@ const LENDING_METHODS: ReadonlySet<IrStrIntrinsicMethod> = new Set([
   "endsWith",
 ]);
 
-/** Numeric parsers read their text during the call. */
+/** Numeric parsers and string searches read their text only during the call. */
 const LENDING_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "num.fromString",
   "num.parseInt",
   "num.parseFloat",
+  "string.lastIndexOf",
+  "string.lastIndexOfFrom",
 ]);
 
 /** Searches of string arrays compare the needle with the elements during
@@ -273,6 +275,8 @@ function lentOperands(value: IrExpr, parameters: LentStringParameters): readonly
     case "strIntrinsic":
       return LENDING_METHODS.has(value.method) ? [value.receiver, ...value.args] : [];
     case "libCall":
+      if (value.fn === "string.lastIndexOf" || value.fn === "string.lastIndexOfFrom")
+        return value.args.slice(0, 2);
       return LENDING_LIB_FNS.has(value.fn) ? value.args.slice(0, 1) : [];
     case "mapIntrinsic":
     case "setIntrinsic":
@@ -333,6 +337,9 @@ interface LendingScan {
   keptFields: Map<string, Set<string>>;
   /** Direct callees, for the parameter fixpoints. */
   callees: Set<string>;
+  /** When candidate `B` is initialized by slicing candidate `A`, invalidating
+   * `B` (so `B` falls back to heap `scr_str_slice`) must also invalidate `A`. */
+  sliceDependents: Map<string, Set<string>>;
 }
 
 /** One pass over `fn`: which candidate bindings only lending consumers read
@@ -357,8 +364,14 @@ function scanLending(
     invalidRecords: new Set(),
     keptFields: new Map(),
     callees: new Set(),
+    sliceDependents: new Map(),
   };
   const owned = new Set<IrExpr>();
+  const addDependent = (child: string, receiver: string): void => {
+    let set = scan.sliceDependents.get(child);
+    if (!set) scan.sliceDependents.set(child, (set = new Set()));
+    set.add(receiver);
+  };
   const keep = (record: string, field: string): void => {
     let fields = scan.keptFields.get(record);
     if (!fields) scan.keptFields.set(record, (fields = new Set()));
@@ -371,7 +384,12 @@ function scanLending(
     if (projected(value)) return true;
     if (!isSlice(value)) return expr(value);
     scan.scratch.add(value);
-    return everyExprChild(value, expr, stmt);
+    // A scratch slice copies ASCII bytes (<= capacity) into its own stack
+    // buffer or returns a static 0/1-char string, so it never returns a
+    // scratch receiver. Its bounds still evaluate normally.
+    lent(value.receiver);
+    for (const arg of value.args) expr(arg);
+    return true;
   }
   /** A call's arguments: lent string parameters lend, lent record
    * parameters project their record, and `stored` arguments (a producer's
@@ -419,9 +437,22 @@ function scanLending(
     );
   }
   function stmt(value: IrStmt): boolean {
-    // A candidate's single declaration initializes it with its slice.
-    if (value.kind === "varDecl" && value.init !== null && initializers.has(value.localId))
-      return everyExprChild(value.init, expr, stmt);
+    // A candidate's single declaration initializes it with its slice. If its
+    // receiver is another candidate local, record a dependency so the receiver
+    // stays scratch only when this binding stays scratch.
+    if (value.kind === "varDecl" && value.init !== null && initializers.has(value.localId)) {
+      const init = value.init;
+      if (isSlice(init)) {
+        if (init.receiver.kind === "varRef" && candidates.has(init.receiver.localId)) {
+          addDependent(value.localId, init.receiver.localId);
+        } else {
+          expr(init.receiver);
+        }
+        for (const arg of init.args) expr(arg);
+        return true;
+      }
+      return everyExprChild(init, expr, stmt);
+    }
     const container = value.kind === "varDecl" ? containers.get(value.localId) : undefined;
     if (container && value.kind === "varDecl" && value.init !== null) {
       const init = value.init;
@@ -447,7 +478,15 @@ function scanLending(
     return everyStmtChild(value, expr, stmt);
   }
   fn.body.forEach(stmt);
-  for (const node of owned) scan.scratch.delete(node);
+  for (const node of owned) {
+    scan.scratch.delete(node);
+    if (isSlice(node)) {
+      if (node.receiver.kind === "varRef" && candidates.has(node.receiver.localId))
+        scan.invalid.add(node.receiver.localId);
+      if (projected(node.receiver) && node.receiver.type.kind === "string")
+        keep((node.receiver.obj as { localId: string }).localId, node.receiver.field);
+    }
+  }
   return scan;
 }
 
@@ -697,12 +736,30 @@ export function findScratchStringSlices(
     for (const { field, slice } of container.stored.values())
       if (scan.invalidRecords.has(record) || scan.keptFields.get(record)?.has(field))
         scan.invalid.add(slice);
+  // Propagate invalidation backward through chained scratch slice locals.
+  const queue = [...scan.invalid];
+  for (let i = 0; i < queue.length; i++) {
+    const deps = scan.sliceDependents.get(queue[i]!);
+    if (!deps) continue;
+    for (const receiver of deps) {
+      if (!scan.invalid.has(receiver)) {
+        scan.invalid.add(receiver);
+        queue.push(receiver);
+      }
+    }
+  }
   for (const [id, init] of locals) if (!scan.invalid.has(id)) scan.scratch.add(init);
   return scan.scratch;
 }
 
 /** Write a scratch slice into its own stack buffer. The result is owned:
- * releasing the scratch copy does nothing, and a heap fallback is freed. */
+ * releasing the scratch copy does nothing, and a heap fallback is freed.
+ *
+ * Proven-ASCII receivers with non-negative bounds yielding `2..capacity` bytes
+ * fill the stack buffer inline (matching `scr_str_scratch_fill` bit-for-bit)
+ * so the call and its immortal-sentinel release fold away; non-ASCII receivers,
+ * negative/NaN bounds, reversed substring bounds, 0/1-byte interned results,
+ * and over-capacity slices take the cold runtime helper. */
 export function emitScratchStringSlice(
   host: LlvmEmitterContext,
   slice: Slice,
@@ -710,14 +767,142 @@ export function emitScratchStringSlice(
   args: readonly LlValue[],
 ): LlValue {
   const B = host.B;
+  const st = host.sizeType;
   const buffer = B.slot();
   B.entryAllocas.push(`${buffer} = alloca [${SCRATCH_SLICE_BYTES} x i8], align 8`);
-  host.declare(
-    `declare ptr @scr_str_slice_scratch(ptr, double, double, i1 zeroext, ptr, ${host.sizeType})`,
-  );
-  const result = B.tmp();
+  host.declare(`declare ptr @scr_str_slice_scratch(ptr, double, double, i1 zeroext, ptr, ${st})`);
+  const startArg = args[0]?.name ?? f64Lit(0);
+  const endArg = args[1]?.name ?? F64_INF;
+  const isSubstr = slice.method === "substring" ? "true" : "false";
+  const headerBytes = st === "i64" ? 24 : 12;
+  const capacity = SCRATCH_SLICE_BYTES - headerBytes - 1;
+
+  const isAscii = emitStringAsciiFlag(host, receiver.name);
+  const len = emitStringByteLength(host, receiver.name);
+  let lenD: string | null = null;
+  const needLenD = (): string => {
+    if (lenD === null) {
+      lenD = B.tmp();
+      B.line(`${lenD} = ${sizeToDouble(st)} ${st} ${len} to double`);
+    }
+    return lenD;
+  };
+  const constNonNegInt = (expr: IrExpr | undefined): number | null =>
+    expr?.kind === "numLit" &&
+    Number.isInteger(expr.value) &&
+    expr.value >= 0 &&
+    expr.value <= 0x7fffffff
+      ? expr.value
+      : null;
+
+  // Non-negative ordered bounds clamp to `len` without running `fptoui` on
+  // out-of-range doubles (`>= len` or NaN).
+  const emitBound = (
+    expr: IrExpr | undefined,
+    arg: LlValue | undefined,
+    defaultVal: string,
+  ): { val: string; ok: string | null } => {
+    if (arg === undefined) return { val: defaultVal, ok: null };
+    const k = constNonNegInt(expr);
+    if (k !== null) {
+      if (k === 0) return { val: "0", ok: null };
+      const cmp = B.tmp(),
+        clamped = B.tmp();
+      B.line(`${cmp} = icmp ult ${st} ${k}, ${len}`);
+      B.line(`${clamped} = select i1 ${cmp}, ${st} ${k}, ${st} ${len}`);
+      return { val: clamped, ok: null };
+    }
+    const ld = needLenD();
+    const ok = B.tmp(),
+      geLen = B.tmp(),
+      inRange = B.tmp(),
+      clampedD = B.tmp(),
+      safeD = B.tmp(),
+      raw = B.tmp(),
+      val = B.tmp();
+    B.line(`${ok} = fcmp oge double ${arg.name}, 0.0`);
+    B.line(`${geLen} = fcmp oge double ${arg.name}, ${ld}`);
+    B.line(`${inRange} = and i1 ${ok}, ${geLen}`);
+    B.line(`${clampedD} = select i1 ${ok}, double ${arg.name}, double 0.0`);
+    B.line(`${safeD} = select i1 ${inRange}, double 0.0, double ${clampedD}`);
+    B.line(`${raw} = fptoui double ${safeD} to ${st}`);
+    B.line(`${val} = select i1 ${inRange}, ${st} ${len}, ${st} ${raw}`);
+    return { val, ok };
+  };
+
+  const fromBound = emitBound(slice.args[0], args[0], "0");
+  const toBound = emitBound(slice.args[1], args[1], len);
+  const fromVal = fromBound.val;
+  const toVal = toBound.val;
+  const startOk = fromBound.ok;
+  const endOk = toBound.ok;
+
+  // `units >= 1` preserves `scr_str_is_scratch` (`cap == 0 < len`) so Map/Set
+  // insertions still promote the stack buffer safely; `units == 0` takes the
+  // slow path to return the static empty string.
+  const ordered = B.tmp(),
+    units = B.tmp(),
+    adj = B.tmp(),
+    fits = B.tmp();
+  B.line(`${ordered} = icmp ule ${st} ${fromVal}, ${toVal}`);
+  B.line(`${units} = sub ${st} ${toVal}, ${fromVal}`);
+  B.line(`${adj} = sub ${st} ${units}, 1`);
+  B.line(`${fits} = icmp ule ${st} ${adj}, ${capacity - 1}`);
+
+  let canFast = B.tmp();
+  B.line(`${canFast} = and i1 ${isAscii}, ${ordered}`);
+  const canFast2 = B.tmp();
+  B.line(`${canFast2} = and i1 ${canFast}, ${fits}`);
+  canFast = canFast2;
+  if (startOk !== null) {
+    const next = B.tmp();
+    B.line(`${next} = and i1 ${canFast}, ${startOk}`);
+    canFast = next;
+  }
+  if (endOk !== null) {
+    const next = B.tmp();
+    B.line(`${next} = and i1 ${canFast}, ${endOk}`);
+    canFast = next;
+  }
+
+  const lfast = B.newLabel("sslice.fast"),
+    lslow = B.newLabel("sslice.slow"),
+    ljoin = B.newLabel("sslice.join");
+  B.condBr(canFast, lfast, lslow);
+
+  B.startBlock(lfast);
+  // Mirror scr_str_scratch_fill: rc = SIZE_MAX, len = units, cap = 0, ascii = 1, hash = 0.
+  const lenPtr = B.tmp(),
+    capPtr = B.tmp(),
+    dst = B.tmp(),
+    srcBase = B.tmp(),
+    src = B.tmp(),
+    nulPtr = B.tmp();
+  B.line(`store ${st} -1, ptr ${buffer}, align 8`);
+  B.line(`${lenPtr} = getelementptr inbounds %ScrStr, ptr ${buffer}, i32 0, i32 1`);
+  B.line(`store ${st} ${units}, ptr ${lenPtr}`);
+  B.line(`${capPtr} = getelementptr inbounds %ScrStr, ptr ${buffer}, i32 0, i32 2`);
+  B.line(`store ${st} 2147483648, ptr ${capPtr}`);
+  B.line(`${dst} = getelementptr inbounds %ScrStr, ptr ${buffer}, i64 1`);
+  B.line(`${srcBase} = getelementptr inbounds %ScrStr, ptr ${receiver.name}, i64 1`);
+  B.line(`${src} = getelementptr inbounds i8, ptr ${srcBase}, ${st} ${fromVal}`);
+  host.declare(`declare void @llvm.memcpy.p0.p0.${st}(ptr, ptr, ${st}, i1 immarg)`);
   B.line(
-    `${result} = call ptr @scr_str_slice_scratch(ptr ${receiver.name}, double ${args[0]?.name ?? f64Lit(0)}, double ${args[1]?.name ?? F64_INF}, i1 ${slice.method === "substring" ? "true" : "false"}, ptr ${buffer}, ${host.sizeType} ${SCRATCH_SLICE_BYTES})`,
+    `call void @llvm.memcpy.p0.p0.${st}(ptr align 1 ${dst}, ptr align 1 ${src}, ${st} ${units}, i1 false)`,
   );
+  B.line(`${nulPtr} = getelementptr inbounds i8, ptr ${dst}, ${st} ${units}`);
+  B.line(`store i8 0, ptr ${nulPtr}`);
+  B.br(ljoin);
+
+  B.startBlock(lslow);
+  const slow = B.tmp();
+  B.line(
+    `${slow} = call ptr @scr_str_slice_scratch(ptr ${receiver.name}, double ${startArg}, double ${endArg}, i1 ${isSubstr}, ptr ${buffer}, ${st} ${SCRATCH_SLICE_BYTES}) cold`,
+  );
+  B.br(ljoin);
+
+  B.startBlock(ljoin);
+  const result = B.tmp();
+  B.line(`${result} = phi ptr [ ${buffer}, %${lfast} ], [ ${slow}, %${lslow} ]`);
   return host.own({ name: result, type: slice.type });
 }

@@ -463,10 +463,20 @@ export function emitDynamicExpr(
       // Payload extraction where tsc's control-flow narrowing proved the
       // tag; the guard verifies it (narrow-guards.ts). Ref payloads come
       // out +1. The receiver is consumed before any later expression.
-      const u = host.emitUnionProjection(e.value);
       const arm = e.type;
       if (isUnitType(arm))
         throw new InternalCompilerError(`llvm emitter bug: unionNarrow to unit arm ${arm.kind}`);
+      if (host.isTreeValue(arm)) {
+        // A single-owner nullable union shares its pointer representation with
+        // the arm itself: transfer frame ownership when e.value was moved, and
+        // preserve a borrow without registering it in the frame when borrowed.
+        const u = host.emitExpr(e.value);
+        emitUnionNarrowGuard(host, u.name, e.unionId, e.tag, e.uncheckedTag === true);
+        if (!host.ownsSnapshot(u.name)) return { name: u.name, type: arm };
+        host.toFrame(u);
+        return host.own({ name: u.name, type: arm });
+      }
+      const u = host.emitUnionProjection(e.value);
       emitUnionNarrowGuard(host, u.name, e.unionId, e.tag, e.uncheckedTag === true);
       const v = host.unionExtract(u.name, e.unionId, arm);
       return host.own({ name: v, type: arm });

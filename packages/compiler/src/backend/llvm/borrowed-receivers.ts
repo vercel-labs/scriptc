@@ -104,7 +104,7 @@ function stableProjection(host: LlvmEmitterContext, e: IrExpr): boolean {
       return stableProjection(host, e.value);
     case "fieldGet":
     case "recordGet":
-      return stableProjection(host, e.obj);
+      return e.take !== true && stableProjection(host, e.obj);
     case "ternary":
       return (
         scalarComputation(host, e.cond) &&
@@ -135,7 +135,7 @@ function scalarComputation(host: LlvmEmitterContext, e: IrExpr): boolean {
       return scalarComputation(host, e.operand);
     case "fieldGet":
     case "recordGet":
-      return stableProjection(host, e.obj);
+      return e.take !== true && stableProjection(host, e.obj);
     case "unionIsTag":
       return stableProjection(host, e.value);
     case "libCall":

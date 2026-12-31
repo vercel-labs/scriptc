@@ -1,5 +1,4 @@
 import {
-  F64,
   isRefCounted,
   type IrExpr,
   type IrFunction,
@@ -7,6 +6,7 @@ import {
   type IrModule,
   type IrRecordShape,
   type IrStmt,
+  type IrType,
 } from "./ir.js";
 import {
   everyExpr,
@@ -35,6 +35,14 @@ function scalarTemporaries(value: IrExpr): boolean {
   return everyExpr(value, { expr: (expr) => !isRefCounted(expr.type), stmt: () => true });
 }
 
+function isNumericScalar(type: IrType): boolean {
+  return type.kind === "f64" || type.kind === "i64" || type.kind === "u64";
+}
+
+function isScalarLocal(type: IrType): boolean {
+  return isNumericScalar(type) || type.kind === "bool";
+}
+
 function producer(fn: IrFunction, shapes: ReadonlyMap<string, IrRecordShape>): Producer | null {
   if (
     fn.async ||
@@ -51,14 +59,14 @@ function producer(fn: IrFunction, shapes: ReadonlyMap<string, IrRecordShape>): P
     shape.indexValue ||
     shape.fields.length === 0 ||
     shape.fields.length > MAX_FIELDS ||
-    shape.fields.some((f) => f.type.kind !== "f64")
+    shape.fields.some((f) => !isNumericScalar(f.type))
   )
     return null;
   // Scalar parameters/locals need no ownership cleanup across the inlined
   // return. Closures, suspension and finally completions remain out of scope.
   if (
-    fn.locals.some((l) => l.boxed || l.tdz || (l.type.kind !== "f64" && l.type.kind !== "bool")) ||
-    fn.params.some((p) => p.type.kind !== "f64" && p.type.kind !== "bool")
+    fn.locals.some((l) => l.boxed || l.tdz || !isScalarLocal(l.type)) ||
+    fn.params.some((p) => !isScalarLocal(p.type))
   )
     return null;
   let size = 0;
@@ -90,9 +98,9 @@ function producer(fn: IrFunction, shapes: ReadonlyMap<string, IrRecordShape>): P
         value.fields.every(
           (f) =>
             !f.overflow &&
-            f.value.type.kind === "f64" &&
+            isNumericScalar(f.value.type) &&
             scalarTemporaries(f.value) &&
-            shape.fields.some((sf) => sf.name === f.name),
+            shape.fields.some((sf) => sf.name === f.name && sf.type.kind === f.value.type.kind),
         )
       );
     },
@@ -109,8 +117,8 @@ function fieldOnlyUses(fn: IrFunction, localId: string, shape: IrRecordShape): b
     if (node.kind === "recordGet" && node.obj.kind === "varRef" && node.obj.localId === localId) {
       return (
         node.shapeId === shape.id &&
-        node.type.kind === "f64" &&
-        shape.fields.some((f) => f.name === node.field)
+        isNumericScalar(node.type) &&
+        shape.fields.some((f) => f.name === node.field && f.type.kind === node.type.kind)
       );
     }
     switch (node.kind) {
@@ -257,7 +265,7 @@ export function scalarizeNumericRecords(mod: IrModule): IrModule {
           added.push({
             id: fields.get(f.name)!,
             name: `${local.name}.${f.name}`,
-            type: F64,
+            type: f.type,
             mutable: true,
           });
         for (const l of p.fn.locals) added.push({ ...l!, id: renamed.get(l.id)! });
@@ -356,7 +364,7 @@ export function scalarizeNumericRecords(mod: IrModule): IrModule {
       expr: (expr) => {
         if (expr.kind === "recordGet" && expr.obj.kind === "varRef") {
           const id = replacements.get(expr.obj.localId)?.fields.get(expr.field);
-          if (id) return { kind: "varRef", localId: id, type: F64, loc: expr.loc };
+          if (id) return { kind: "varRef", localId: id, type: expr.type, loc: expr.loc };
         }
         return expr;
       },

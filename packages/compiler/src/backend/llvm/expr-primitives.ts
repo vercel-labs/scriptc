@@ -32,7 +32,12 @@ import { llvmBytes, wtf8Bytes } from "../literals.js";
 import { literalCapWord, literalCapWord32 } from "./string-key-hash.js";
 import { CHECKED_INT32_MIN_LENGTH } from "../../ir/int32-arrays.js";
 import { emitStringInputs } from "./string-lifetimes.js";
-import { emitStringParts, numberPart, stringParts } from "./string-construction.js";
+import {
+  emitIntFitsExactF64,
+  emitStringParts,
+  numberPart,
+  stringParts,
+} from "./string-construction.js";
 import { emitBorrowedInputs } from "./borrowed-inputs.js";
 import {
   exactCompareOperands,
@@ -956,6 +961,36 @@ export function emitStringExpr(
         // The number is formatted into the result, not a temporary string.
         const x = host.emitExpr(number);
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
+        if (x.type.kind === "i64" || x.type.kind === "u64") {
+          const signed = x.type.kind === "i64";
+          const fits = emitIntFitsExactF64(host, x);
+          const lfast = B.newLabel("iconcat2.f"),
+            lslow = B.newLabel("iconcat2.s"),
+            ljoin = B.newLabel("iconcat2.j");
+          B.condBr(fits, lfast, lslow);
+          B.startBlock(lfast);
+          const d = B.tmp(),
+            fast = B.tmp();
+          B.line(`${d} = ${signed ? "sitofp" : "uitofp"} i64 ${x.name} to double`);
+          B.line(`${fast} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${d})`);
+          B.br(ljoin);
+          B.startBlock(lslow);
+          const helper = signed ? "scr_i64_to_str" : "scr_u64_to_str";
+          host.declare(`declare ptr @${helper}(i64, i64)`);
+          host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
+          const formatted = B.tmp(),
+            slow = B.tmp();
+          B.line(`${formatted} = call ptr @${helper}(i64 ${x.name}, i64 10) cold`);
+          B.line(`${slow} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${formatted}) cold`);
+          B.br(ljoin);
+          B.startBlock(ljoin);
+          const ownedTemp = B.tmp(),
+            t = B.tmp();
+          B.line(`${ownedTemp} = phi ptr [ null, %${lfast} ], [ ${formatted}, %${lslow} ]`);
+          host.own({ name: ownedTemp, type: e.type });
+          B.line(`${t} = phi ptr [ ${fast}, %${lfast} ], [ ${slow}, %${lslow} ]`);
+          return host.own({ name: t, type: e.type });
+        }
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
         return host.own({ name: t, type: e.type });
@@ -1641,8 +1676,6 @@ export function emitContainerExpr(
       const arr = B.tmp();
       B.line(`${arr} = ${arrNewCall(host.shapeHost, elem, "0")}`);
       host.declare(`declare void @scr_arr_reserve_len(ptr, double)`);
-      B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
-      const out = host.own({ name: arr, type: e.type });
       const acc = elemAccess(elem);
       let fill =
         acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : acc === "i64" ? "0" : "null";
@@ -1650,6 +1683,35 @@ export function emitContainerExpr(
         const tag = undefinedArmTag(elem, host.unionsById);
         if (tag >= 0) fill = host.unitInstanceRef(elem.unionId, tag);
       }
+      if (n.type.kind === "i64" || n.type.kind === "u64") {
+        const nF64 = B.tmp();
+        B.line(`${nF64} = ${n.type.kind === "i64" ? "sitofp" : "uitofp"} i64 ${n.name} to double`);
+        B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${nF64})`);
+        const out = host.own({ name: arr, type: e.type });
+        const iSlot = B.slot();
+        B.entryAllocas.push(`${iSlot} = alloca i64`);
+        B.line(`store i64 0, ptr ${iSlot}`);
+        const condLbl = B.newLabel("arr.newlen.cond"),
+          bodyLbl = B.newLabel("arr.newlen.body"),
+          doneLbl = B.newLabel("arr.newlen.done");
+        B.br(condLbl);
+        B.startBlock(condLbl);
+        const cur = B.tmp(),
+          more = B.tmp();
+        B.line(`${cur} = load i64, ptr ${iSlot}`);
+        B.line(`${more} = icmp ${n.type.kind === "i64" ? "slt" : "ult"} i64 ${cur}, ${n.name}`);
+        B.condBr(more, bodyLbl, doneLbl);
+        B.startBlock(bodyLbl);
+        host.arrPush(arr, acc, fill, elem);
+        const next = B.tmp();
+        B.line(`${next} = add nuw i64 ${cur}, 1`);
+        B.line(`store i64 ${next}, ptr ${iSlot}`);
+        B.br(condLbl);
+        B.startBlock(doneLbl);
+        return out;
+      }
+      B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
+      const out = host.own({ name: arr, type: e.type });
       const bound = B.tmp();
       B.line(`${bound} = fsub double ${n.name}, ${f64Lit(1)}`);
       B.countedLoop(bound, () => host.arrPush(arr, acc, fill, elem), "ole");
@@ -1875,6 +1937,12 @@ export function emitRecordExpr(
   switch (e.kind) {
     case "fieldGet": {
       const obj = host.emitReadReceiver(e.obj);
+      if (e.take === true) {
+        const { ptr, type } = host.classFieldPtr(obj.name, e.className, e.field, "compressed");
+        const v = host.loadField(ptr, type, false);
+        B.line(`store ptr null, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+        return host.own({ name: v, type: e.type });
+      }
       // An inline array field read as a value: a frozen array over the
       // elements (backend/llvm/inline-arrays.ts).
       const tail = inlineFieldTail(host, e.className, e.field);
@@ -1903,6 +1971,12 @@ export function emitRecordExpr(
     }
     case "recordGet": {
       const obj = host.emitReadReceiver(e.obj);
+      if (e.take === true) {
+        const { ptr, type } = host.recordFieldPtr(obj.name, e.shapeId, e.field);
+        const v = host.loadRecordField(ptr, type, false);
+        B.line(`store ptr null, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+        return host.own({ name: v, type: e.type });
+      }
       if (host.partialFieldMissing(e.shapeId, e.field))
         return host.own(host.readPartialField(obj.name, e.shapeId, e.field, e.type));
       const { ptr, type, inline } = host.recordFieldPtr(obj.name, e.shapeId, e.field);

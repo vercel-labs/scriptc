@@ -357,6 +357,7 @@ export function canBorrowReceiver(emitter: LlEmitter, e: IrExpr): boolean {
     case "fieldGet":
     case "recordGet":
       return (
+        e.take !== true &&
         !emitter.inlineFieldGet(e) &&
         !emitter.inlineArrayRead(e) &&
         !(e.kind === "recordGet" && emitter.partialFieldUnwritten(e.shapeId, e.field)) &&

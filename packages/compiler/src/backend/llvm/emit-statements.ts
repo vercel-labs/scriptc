@@ -58,6 +58,7 @@ import {
   emitDenseArrayGet,
   emitDenseArrayPop,
   emitDenseArraySet,
+  indexAsDouble,
   SCR_ELEM_I32,
 } from "./dense-array-access.js";
 import { emitBorrowedInput } from "./borrowed-inputs.js";
@@ -78,6 +79,8 @@ import {
   countedDenseShape,
   emitDenseLoopGuard,
   matchDenseArrayLoop,
+  matchNativeIntDenseShape,
+  matchNativeIntDenseWhileShape,
   pairedDenseShape,
 } from "./dense-array-loops.js";
 import {
@@ -199,6 +202,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
     emitter.statementFrames.add(emitter.frames[emitter.frames.length - 1]!);
   switch (s.kind) {
     case "varDecl": {
+      if (emitter.unusedSplitLengthDecls.has(s)) break;
       emitter.ownArenasOf(s.localId);
       if (s.init && emitter.int32Locals.has(s.localId)) {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.init), s.init);
@@ -240,7 +244,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           break;
         }
       }
-      if (emitter.walkBorrows.has(s.localId) && b.kind === "local" && !owning) {
+      if (
+        emitter.walkBorrows.has(s.localId) &&
+        !emitter.isTreeValue(b.type) &&
+        b.kind === "local" &&
+        !owning
+      ) {
         // A borrowed walk pointer: no retain now, no release at scope exit.
         const v = s.init === null ? "null" : emitter.emitReadReceiver(s.init).name;
         B.line(`store ptr ${v}, ptr ${b.slot}`);
@@ -577,11 +586,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (!s.initializes && emitter.emitBoxedJsSelfAdd(s.localId, s.value)) break;
       const b = emitter.binding(s.localId);
       if (
-        emitter.walkBorrows.has(s.localId) &&
+        ((emitter.walkBorrows.has(s.localId) && !emitter.isTreeValue(b.type)) ||
+          emitter.isTreeBorrow(s.localId)) &&
         b.kind === "local" &&
         !emitter.valueBindings.has(s.localId)
       ) {
-        // Rebinding a borrowed walk pointer releases nothing.
+        // Rebinding a borrowed walk or tree pointer releases nothing.
         B.line(`store ptr ${emitter.emitReadReceiver(s.value).name}, ptr ${b.slot}`);
         break;
       }
@@ -648,6 +658,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       const v = emitter.emitExpr(s.value);
       if (s.arr.type.kind !== "array")
         throw new InternalCompilerError("llvm emitter bug: arraySet on non-array");
+      const guardIdx =
+        idx.type.kind === "f64" || emitter.publishedTypes?.containerGuarded(s.arr.type) !== true
+          ? idx.name
+          : indexAsDouble(emitter, idx);
       const inBounds = s.inBounds === true;
       if (inBounds && emitter.verifyCheckedFacts) {
         emitDenseBoundsFactGuard(emitter, arr.name, idx, s.index);
@@ -659,7 +673,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           arr.name,
           s.arr.type,
           0,
-          idx.name,
+          guardIdx,
           f64Lit(0),
           null,
           emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
@@ -679,7 +693,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         arr.name,
         s.arr.type,
         0,
-        idx.name,
+        guardIdx,
         f64Lit(0),
         null,
         emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
@@ -1296,6 +1310,40 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitVersionedLoop(emitter, s, version);
         break;
       }
+      const whileDenseShape = LOOPS.of(emitter).denseLoopsEnabled
+        ? matchNativeIntDenseWhileShape(s, emitter.numericLocals, emitter.captureIds)
+        : null;
+      const whileDense = whileDenseShape
+        ? matchDenseArrayLoop(
+            s,
+            whileDenseShape,
+            emitter.numericLocals,
+            LOOPS.of(emitter).unaliasedArrays,
+            LOOPS.of(emitter).denseLoopEntries.get(s) ?? new Set(),
+          )
+        : null;
+      if (whileDense) {
+        const valid = emitDenseLoopGuard(emitter, whileDense);
+        const fast = B.newLabel("dense.loop.fast"),
+          slow = B.newLabel("dense.loop.slow"),
+          done = B.newLabel("dense.loop.done");
+        B.condBr(valid, fast, slow);
+        LOOPS.of(emitter).denseLoopsEnabled = false;
+        try {
+          B.startBlock(slow);
+          emitSlowCopy(emitter, s);
+          B.br(done);
+          B.startBlock(fast);
+          LOOPS.of(emitter).denseLoop = whileDense;
+          emitter.emitStmt(s);
+          B.br(done);
+        } finally {
+          LOOPS.of(emitter).denseLoop = null;
+          LOOPS.of(emitter).denseLoopsEnabled = true;
+        }
+        B.startBlock(done);
+        break;
+      }
       const workerBudget = emitter.workerLoopBudget(s);
       const le = B.newLabel("loop.e");
       emitter.emitLoopCopies(s, true, le, (exit) => {
@@ -1430,7 +1478,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             ? countedDenseShape(s, countedLoop)
             : pairedLoop
               ? pairedDenseShape(pairedLoop)
-              : null;
+              : matchNativeIntDenseShape(s, emitter.numericLocals, emitter.captureIds);
       const dense =
         denseShape && !window
           ? matchDenseArrayLoop(
@@ -3790,10 +3838,14 @@ export function emitStringSelfConcatAssign(
   const parts = stringParts(suffix);
   const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
   const charCode = mixed ? null : emitter.emitSingleCharCode(suffix);
-  const inputs = mixed ? emitConcatInputs(emitter, parts) : [];
-  // The concat only reads the suffix; relinquishing the binding below
-  // runs no code that could rebind a borrowed local.
-  const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
+  // Relinquishing `localId` below clears and releases its post-suffix slot
+  // before the runtime reads the operands, so suffix operands that read from
+  // `localId` (directly or through a borrowed-return helper) must retain
+  // their own frame-owned snapshots rather than borrowing the slot.
+  const relinquished = left.kind === "varRef" ? left : undefined;
+  const inputs = mixed ? emitConcatInputs(emitter, parts, relinquished) : [];
+  const right =
+    mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix], relinquished)[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
   if (b.kind === "boxed") {
@@ -3816,11 +3868,15 @@ export function emitStringSelfConcatAssign(
       `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${snapshot.name}, double ${charCode.name})`,
     );
   } else if (right === null) {
-    raw = emitMixedConcat(emitter, snapshot.name, inputs);
+    // Transfer snapshot ownership into scr_str_concat_mixed_move so unique
+    // module-level and boxed builders grow in place without an extra release.
+    emitter.toFrame(snapshot);
+    raw = emitMixedConcat(emitter, snapshot.name, inputs, true);
   } else {
-    emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
+    emitter.toFrame(snapshot);
+    emitter.declare(`declare ptr @scr_str_concat_move(ptr, ptr)`);
     raw = B.tmp();
-    B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
+    B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${snapshot.name}, ptr ${right.name})`);
   }
   const result = emitter.own({ name: raw, type: left.type });
   if (retainForYield) {

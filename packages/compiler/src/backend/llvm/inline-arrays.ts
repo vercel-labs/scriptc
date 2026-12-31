@@ -247,7 +247,9 @@ export function emitInlineArrayGet(
 function indexDouble(host: LlvmEmitterContext, index: LlValue): string {
   if (index.type.kind === "f64") return index.name;
   const d = host.B.tmp();
-  host.B.line(`${d} = sitofp i32 ${index.name} to double`);
+  if (index.type.kind === "i64") host.B.line(`${d} = sitofp i64 ${index.name} to double`);
+  else if (index.type.kind === "u64") host.B.line(`${d} = uitofp i64 ${index.name} to double`);
+  else host.B.line(`${d} = sitofp i32 ${index.name} to double`);
   return d;
 }
 

@@ -1840,6 +1840,10 @@ export interface IrRecordLink {
 
 export interface IrClassDef {
   name: string;
+  /** Single-owner / unique object marker: instances drop their reference-count
+   * word, skip cycle tracing, and tear down their owned subtree iteratively
+   * when released. Verified by `backend/tree-classes.ts` (SC7010 on violation). */
+  singleOwner?: true;
   /** Present for a class evaluated inside a function. Each evaluation owns
    * fresh identity and these shared binding boxes; instance layouts carry a
    * private class-object pointer after their source fields. */
@@ -4031,8 +4035,18 @@ export type IrExpr =
       loc: SrcLoc;
       targets?: string[];
     }
-  /** Field read `obj.f`. Refcounted fields come out retained (+1). */
-  | { kind: "fieldGet"; obj: IrExpr; className: string; field: string; type: IrType; loc: SrcLoc }
+  /** Field read `obj.f`. Refcounted fields come out retained (+1), unless
+   * `take: true` atomically moves the pointer out and writes NULL back into
+   * the nullable field without touching any reference count. */
+  | {
+      kind: "fieldGet";
+      obj: IrExpr;
+      className: string;
+      field: string;
+      type: IrType;
+      loc: SrcLoc;
+      take?: true;
+    }
   /** Record literal `{ a: 1, b: "x" }`. `type` is the record type; `fields`
    * are in SOURCE order (JS evaluates property values in source order) and
    * cover the shape's fields exactly once each (validated — a source literal
@@ -4068,9 +4082,19 @@ export type IrExpr =
       loc: SrcLoc;
     }
   /** Record field read `r.f` — mirrors `fieldGet`: refcounted fields come
-   * out retained (+1). A field in its ABSENT state (fieldAbsent) reads as
+   * out retained (+1), unless `take: true` atomically moves the pointer out
+   * and writes NULL back into the nullable field without touching any
+   * reference count. A field in its ABSENT state (fieldAbsent) reads as
    * the ordinary undefined arm. */
-  | { kind: "recordGet"; obj: IrExpr; shapeId: string; field: string; type: IrType; loc: SrcLoc }
+  | {
+      kind: "recordGet";
+      obj: IrExpr;
+      shapeId: string;
+      field: string;
+      type: IrType;
+      loc: SrcLoc;
+      take?: true;
+    }
   /** Dynamic-keyed record read `r[k]` (string key, evaluated at runtime).
    * Declared fields are tried FIRST (an emitted string-switch — field
    * access exactness is preserved: a declared name always answers from the

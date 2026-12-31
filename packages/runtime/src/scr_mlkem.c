@@ -20,7 +20,10 @@ SCR_MLKEM_DECL(768);
 SCR_MLKEM_DECL(1024);
 
 /* mlkem_native.c's randomized entry points reference this hook; the runtime
- * draws from its cryptographically secure source. */
+ * draws from its cryptographically secure source. The archive is built with
+ * MLK_CONFIG_NO_RANDOMIZED_API (the runtime calls the deterministic entry
+ * points), so nothing references the hook today; it stays for a build of the
+ * vendored tree that keeps them. */
 int randombytes(uint8_t *out, size_t outlen) {
   ScrBytes *bytes = scr_crypto_random_bytes((double)outlen);
   if (!bytes) return -1;

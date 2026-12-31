@@ -195,12 +195,21 @@ test.each(["return", "concat", "slice-of-slice", "capture", "async"])(
         loc,
       });
     if (reason === "slice-of-slice")
-      fn.body.push({ kind: "exprStmt", expr: equals(slice("word", 0, 2)), loc });
+      fn.body.push({ kind: "return", value: slice("word", 0, 2), loc });
     if (reason === "capture") fn.locals[1]!.boxed = true;
     if (reason === "async") fn.async = true;
     expect(scratch(fn).has(init)).toBe(false);
   },
 );
+test("a slice local whose only slice consumer is also a scratch slice uses a stack buffer", () => {
+  const init = slice("source", 1, 5);
+  const inner = slice("word", 0, 2);
+  const fn = lending([
+    { kind: "varDecl", localId: "word", init, loc },
+    { kind: "exprStmt", expr: equals(inner), loc },
+  ]);
+  expect(scratch(fn)).toEqual(new Set([init, inner]));
+});
 function helper(name: string, body: IrStmt[]): IrFunction {
   return {
     name,

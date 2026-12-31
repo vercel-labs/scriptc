@@ -31,6 +31,28 @@ import { classMethodValue, runsOverDynamicReceiver } from "./class-method-values
 import { iteratorPrototypeExpr } from "./iterator-prototype.js";
 import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
 
+/** Whether a prototype view (the complete view a reflection or an observed
+ * slot asks for) omits this member. Library artifacts link no async runtime,
+ * so a symbol-keyed generator method has no value the graph can carry: lowering
+ * the method as a closure would put a generator IrFunction in the module, and
+ * the SC4005 async_free gate would then refuse a program that never reads the
+ * slot. The view lists declared members for reflection; a symbol slot no
+ * program write replaces is invisible to every consumer that cannot take the
+ * value (a real read or call lowers the method on its own and still refuses).
+ * Executable builds keep the slot: their link set carries the async runtime. */
+function libraryOmitsSymbolGenerator(
+  lowerer: Lowerer,
+  member: ts.MethodDeclaration | ts.AccessorDeclaration,
+  method: string,
+): boolean {
+  if (!lowerer.libraryBuild || !ts.isMethodDeclaration(member)) return false;
+  if (member.asteriskToken === undefined) return false;
+  // A well-known symbol slot (`sym:iterator`) or a registry slot
+  // (`%symbol:Symbol.for(...)`): the keys a class declares with a symbol.
+  if (!method.startsWith("sym:") && !method.startsWith("%symbol:")) return false;
+  return !lowerer.replacedSymbolMethods.has(method);
+}
+
 /** Data added to a top-level class prototype has shared identity and remains
  * separate from instance fields. Allocate lazily so inheritance and module
  * initialization order do not require hoisting source assignments. */
@@ -459,6 +481,7 @@ export function classPrototypeData(
             continue;
           const memberName = classMemberNameOf(lowerer, member.name);
           if (memberName === null) continue;
+          if (libraryOmitsSymbolGenerator(lowerer, member, memberName)) continue;
           if (!memberKeys.has(memberName)) {
             const keyBefore = lowerer.diags.length;
             try {
@@ -1034,6 +1057,7 @@ export function reflectClassPrototype(
       const method = ts.isMethodDeclaration(member)
         ? name
         : `${ts.isGetAccessor(member) ? "get" : "set"}:${name}`;
+      if (libraryOmitsSymbolGenerator(lowerer, member, method)) continue;
       // A member whose value or key has no lowering refuses the reflection
       // at run time; its own diagnostic must not escape this walk (the
       // walk runs from emitReachable, after statement fences are placed).

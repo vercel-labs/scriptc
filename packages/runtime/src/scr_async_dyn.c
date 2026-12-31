@@ -3942,6 +3942,7 @@ ScrDyn *scr_dyn_new_promise(ScrPromise *p) {
   scr_dyn_promise_identity_fn = scr_promise_identity_equal;
   scr_dyn_promise_member_fn = scr_dyn_promise_member;
   scr_promise_inspect_dyn_fn = scr_dyn_promise_inspect;
+  scr_promise_expect_dyn(p);
   ScrDyn *d = scr_dyn_alloc_promise(scr_promise_release);
   d->v.promise = scr_promise_retain(p);
   return d;

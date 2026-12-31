@@ -263,6 +263,12 @@ struct ScrPromise {
    * Node's 'rejectionHandled' moment (scr_prom_observe below). */
   bool reported_unhandled;
   bool b; /* the boolean payload */
+  /* Fulfilled without a value (scr_promise_fulfill_void). A null reference
+   * leaves payload_kind at NONE too, but it is a value. */
+  bool no_value;
+  /* Boxed for the checked-dynamic tree while it was pending
+   * (scr_promise_expect_dyn). */
+  bool dyn_boxed;
 #ifdef SCR_NODE_ISLANDS
   /* Node islands: SCR_LAZY_MIRROR for the mirror of an island promise that
    * native code has not reacted to yet, SCR_LAZY_VIEW for a conversion of
@@ -278,7 +284,7 @@ struct ScrPromise {
    * trace_fn is non-NULL iff the REF payload type carries a cycle header
    * (a promise settled with a cycle-capable value can be a cycle member —
    * e.g. a closure that captures a box holding this very promise). */
-  ScrExcKind payload_kind; /* NONE = void fulfillment */
+  ScrExcKind payload_kind; /* NONE = no payload: no value, or a null reference */
   double f64;
 #ifdef SCR_NODE_ISLANDS
   /* A pending SCR_LAZY_VIEW has no payload yet: the two words hold the
@@ -419,6 +425,38 @@ static void scr_promise_lazy_drop(ScrPromise *p) {
 #else
 #define SCR_PROMISE_UNRESOLVED(p) ((p)->state == SCR_PROM_PENDING)
 #endif
+
+/* Compiled code casts a promise of the checked-dynamic tree back to
+ * promise<dyn> and reads its payload as a dyn value. An operation without a
+ * result (`reader.cancel()`) fulfills its promise without a payload, so once
+ * the tree has boxed it, it gets the undefined value instead. That value is
+ * immortal: it takes no reference and has nothing to trace. A box can also
+ * hold a typed promise, for its identity alone (a weak collection's key, an
+ * async_hooks resource). Typed code still reads that one's payload, so a null
+ * reference in it stays null, which is what `no_value` tells apart. Only
+ * scr_async_dyn.c calls scr_promise_expect_dyn, so a program without dynamic
+ * values links none of the dyn functions named here. */
+static void scr_promise_store_undefined(ScrPromise *p) {
+  p->payload_kind = SCR_EXC_REF;
+  p->payload = scr_dyn_undefined();
+  p->retain_fn = scr_dyn_retain_v;
+  p->release_fn = scr_dyn_release_v;
+  p->trace_fn = NULL;
+}
+static SCR_TL void (*scr_promise_store_undefined_fn)(ScrPromise *p);
+
+void scr_promise_expect_dyn(ScrPromise *p) {
+  scr_promise_store_undefined_fn = scr_promise_store_undefined;
+  if (p->state == SCR_PROM_PENDING) p->dyn_boxed = true;
+  else if (p->no_value && p->payload_kind == SCR_EXC_NONE) scr_promise_store_undefined(p);
+}
+
+/* Every settlement that can leave `p` without a value ends here, before it
+ * wakes the waiters. */
+static inline void scr_promise_set_no_value(ScrPromise *p, bool no_value) {
+  p->no_value = no_value;
+  if (__builtin_expect(no_value && p->dyn_boxed, 0)) scr_promise_store_undefined_fn(p);
+}
 
 static void scr_promise_free_side(ScrPromise *p) {
   SCR_PROMISE_LAZY_DROP(p);
@@ -3342,6 +3380,7 @@ static void scr_promise_settle_from(ScrPromise *dst, ScrPromise *src) {
                src->payload) {
       dst->payload = src->retain_fn(src->payload);
     }
+    scr_promise_set_no_value(dst, src->no_value);
     scr_promise_settle_wake(dst);
   }
   if (src->state != SCR_PROM_REJECTED) return;
@@ -4993,6 +5032,7 @@ void scr_promise_fulfill_like(ScrPromise *p, const ScrPromise *src) {
   p->retain_fn = src->retain_fn;
   p->release_fn = src->release_fn;
   p->trace_fn = src->trace_fn;
+  scr_promise_set_no_value(p, src->no_value);
   scr_promise_settle_wake(p);
 }
 void scr_promise_fulfill_void(ScrPromise *p) {
@@ -5000,6 +5040,7 @@ void scr_promise_fulfill_void(ScrPromise *p) {
   SCR_PROMISE_LAZY_DROP(p);
   p->state = SCR_PROM_FULFILLED;
   p->payload_kind = SCR_EXC_NONE;
+  scr_promise_set_no_value(p, true);
   scr_promise_settle_wake(p);
 }
 

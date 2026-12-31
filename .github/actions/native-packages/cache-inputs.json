@@ -16,8 +16,6 @@
     "packages/runtime/src/scr_ieee754.*"
   ],
   "runtime": [
-    "packages/runtime-pack-common/scripts/**",
-    "packages/runtime-pack-common/*.mjs",
     "packages/runtime/package.json",
     "packages/runtime/LICENSE",
     "packages/runtime/src/**",
@@ -27,6 +25,8 @@
     "packages/runtime-*/*.mjs",
     "packages/runtime-*/*.h",
     "packages/runtime-pack-common/profiles/**",
-    "packages/runtime-pack-common/notices/**"
+    "packages/runtime-pack-common/notices/**",
+    "packages/runtime-pack-common/scripts/**",
+    "packages/runtime-pack-common/*.mjs"
   ]
 }

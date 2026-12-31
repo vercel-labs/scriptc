@@ -56,6 +56,16 @@ export function matchStringSelfConcat(
     if (value.left.type.kind !== "string" || value.left.localId !== targetLocalId) return null;
     return { left: value.left, suffix: value.right };
   }
+  if (
+    value.left.kind === "strConcat" &&
+    value.left.left.kind === "strLit" &&
+    value.left.left.value === "" &&
+    value.left.right.kind === "varRef" &&
+    value.left.right.type.kind === "string" &&
+    value.left.right.localId === targetLocalId
+  ) {
+    return { left: value.left.right, suffix: value.right };
+  }
   const inner = matchStringSelfConcat(targetLocalId, value.left);
   if (inner === null) return null;
   return {

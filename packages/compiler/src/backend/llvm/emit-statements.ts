@@ -3785,10 +3785,14 @@ export function emitStringSelfConcatAssign(
   const parts = stringParts(suffix);
   const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
   const charCode = mixed ? null : emitter.emitSingleCharCode(suffix);
-  const inputs = mixed ? emitConcatInputs(emitter, parts) : [];
-  // The concat only reads the suffix; relinquishing the binding below
-  // runs no code that could rebind a borrowed local.
-  const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
+  // Relinquishing `localId` below clears and releases its post-suffix slot
+  // before the runtime reads the operands, so suffix operands that read from
+  // `localId` (directly or through a borrowed-return helper) must retain
+  // their own frame-owned snapshots rather than borrowing the slot.
+  const relinquished = left.kind === "varRef" ? left : undefined;
+  const inputs = mixed ? emitConcatInputs(emitter, parts, relinquished) : [];
+  const right =
+    mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix], relinquished)[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
   if (b.kind === "boxed") {
@@ -3811,11 +3815,15 @@ export function emitStringSelfConcatAssign(
       `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${snapshot.name}, double ${charCode.name})`,
     );
   } else if (right === null) {
-    raw = emitMixedConcat(emitter, snapshot.name, inputs);
+    // Transfer snapshot ownership into scr_str_concat_mixed_move so unique
+    // module-level and boxed builders grow in place without an extra release.
+    emitter.toFrame(snapshot);
+    raw = emitMixedConcat(emitter, snapshot.name, inputs, true);
   } else {
-    emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
+    emitter.toFrame(snapshot);
+    emitter.declare(`declare ptr @scr_str_concat_move(ptr, ptr)`);
     raw = B.tmp();
-    B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
+    B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${snapshot.name}, ptr ${right.name})`);
   }
   const result = emitter.own({ name: raw, type: left.type });
   if (retainForYield) {

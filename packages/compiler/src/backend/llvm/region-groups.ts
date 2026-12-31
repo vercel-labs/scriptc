@@ -281,6 +281,7 @@ export const SOURCE_KINDS: Record<IrExpr["kind"], "allocation" | "some" | "none"
   recordKeyGet: "none",
   dynFrom: "none",
   dynCall: "none",
+  dynApply: "none",
   dynInvoke: "none",
   dynArrLit: "none",
   dynObjLit: "none",

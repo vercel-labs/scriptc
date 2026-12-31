@@ -1,4 +1,11 @@
 import { voidThunkValue } from "../void-thunk.js";
+import {
+  processListenerAdd,
+  processListenerRemove,
+  processListenersValue,
+  processOnceListener,
+  processOnceRecord,
+} from "../process-reflection.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
 import { lowerWithCheckedParams } from "./child-process-methods.js";
@@ -13,6 +20,7 @@ import {
 } from "../../../ir/build.js";
 import { withIgnoredArguments } from "./call-arguments.js";
 import { dynArgumentPack } from "../call-arguments.js";
+import { PROCESS_EMIT, processOverrideRead, programPatchesEmit } from "../process-overrides.js";
 import { checkedTimerStyleCallback } from "../lower-timers.js";
 import { isTimerHandleTyped } from "./timers.js";
 import * as ts from "../../ts7/adapter.js";
@@ -4002,17 +4010,43 @@ export function lowerProcessMethodCall(
           ? name
           : { kind: "dynCheck" as const, value: name, type: STRING, loc };
       const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
-      return {
+      // The reflection shadow process.listeners reads (process-reflection.ts):
+      // updated at the same registration site, before the native call (no
+      // user code runs between them).
+      if (isOff) {
+        // The helper splices the shadow entry and removes the runtime
+        // registration it names (the callback, or a once listener's
+        // wrapper).
+        return processListenerRemove(lowerer, signal, cb, loc);
+      }
+      const stmts: IrStmt[] = [];
+      let registered: IrExpr = cb;
+      if (member === "once") {
+        // A once listener leaves the runtime registry when it fires; its
+        // wrapper drops the shadow record at the same moment, so the shadow
+        // never keeps a fired listener.
+        const wrapper = lowerer.declareHiddenLocal("%processOnceListener", DYN);
+        stmts.push({
+          kind: "varDecl",
+          localId: wrapper.id,
+          init: processOnceListener(lowerer, signal, cb, loc),
+          loc,
+        });
+        stmts.push(processOnceRecord(lowerer, signal, varRef(wrapper.id, DYN, loc), cb, loc));
+        registered = varRef(wrapper.id, DYN, loc);
+      } else {
+        stmts.push(processListenerAdd(lowerer, signal, cb, loc));
+      }
+      const native: IrExpr = {
         kind: "libCall",
-        fn: isOff ? "process.offSignal" : isPrepend ? "process.prependSignal" : "process.onSignal",
-        args: isOff
-          ? [signal, cb]
-          : isPrepend
-            ? [signal, cb]
-            : [signal, cb, boolLit(member === "once", loc)],
+        fn: isPrepend ? "process.prependSignal" : "process.onSignal",
+        args: isPrepend
+          ? [signal, registered]
+          : [signal, registered, boolLit(member === "once", loc)],
         type: VOID,
         loc,
       };
+      return { kind: "seqExpr", stmts, result: native, type: VOID, loc };
     }
     if (event !== "exit" && event !== "beforeExit") {
       lowerer.noLowering(`process.${member}("${event}", ...)`, call.arguments.nodes[0]!);
@@ -4113,6 +4147,34 @@ export function lowerProcessMethodCall(
   // throw ERR_INVALID_ARG_TYPE). A single SPREAD of a checked-dynamic
   // array passes that array directly (the suite's forEach-spread
   // shape: `.forEach((args) => process.emitWarning(...args))`).
+  // process.listeners(event): the signal listeners this program registered,
+  // as a fresh array (process-reflection.ts). Other families' listeners
+  // live in runtime registries the compiler cannot read back.
+  if (member === "listeners") {
+    const eventArg = call.arguments.nodes[0];
+    if (eventArg === undefined || ts.isSpreadElement(eventArg)) {
+      lowerer.noLowering("process.listeners without one event name", call);
+    }
+    const evT = lowerer.typeOf(eventArg);
+    const literal = evT.isStringLiteralType() ? evT.value : null;
+    if (literal !== null && !literal.startsWith("SIG")) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        `process.listeners('${literal}') (the reflection shadow covers the signal family; other families' listeners live in the runtime's own registries)`,
+      );
+    }
+    const eventValue = lowerer.coerceToExpected(lowerer.lowerExpr(eventArg), STRING);
+    if (eventValue.type.kind !== "string" && eventValue.type.kind !== "dyn")
+      lowerer.noLowering("process.listeners event name that is not a string", eventArg);
+    return processListenersValue(
+      lowerer,
+      eventValue.type.kind === "string"
+        ? eventValue
+        : { kind: "dynCheck", value: eventValue, type: STRING, loc },
+      loc,
+    );
+  }
   if (member === "emitWarning") {
     let argsArr: IrExpr | null = null;
     if (call.arguments.nodes.length === 1 && ts.isSpreadElement(call.arguments.nodes[0]!)) {
@@ -4145,6 +4207,31 @@ export function lowerProcessMethodCall(
   // rejection families (their listeners take a promise).
   if (member === "emit") {
     const eventArg = call.arguments.nodes[0];
+    // A program that replaced process.emit sees its replacement run for a
+    // DIRECT call whatever the arguments are: Node dispatches every emit
+    // through the property, so the name may be computed and a no-argument
+    // emit still reaches it. The vector is built once and applied through
+    // dynApply, the run-time-arity call shape.
+    if (programPatchesEmit(lowerer)) {
+      const { stmts: packStmts, pack: allArgs } = dynArgumentPack(
+        lowerer,
+        call.arguments.nodes,
+        loc,
+        { blame: call },
+      );
+      const applied: IrExpr = {
+        kind: "dynApply",
+        callee: processOverrideRead(lowerer, PROCESS_EMIT, loc),
+        args: allArgs(),
+        calleeName: "process.emit",
+        type: DYN,
+        loc,
+      };
+      const result = lowerer.coerceInto(call, applied, BOOL);
+      return packStmts.length === 0
+        ? result
+        : { kind: "seqExpr", stmts: packStmts, result, type: BOOL, loc };
+    }
     // Node answers false for a missing event (`process.emit()`).
     if (eventArg === undefined) return boolLit(false, loc);
     const rest = call.arguments.nodes.slice(1);

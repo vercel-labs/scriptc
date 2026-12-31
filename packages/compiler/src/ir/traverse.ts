@@ -363,6 +363,13 @@ export function everyExprChild(
         (node.calleeNameValue === undefined || expr(node.calleeNameValue)) &&
         everyOf(node.args, expr)
       );
+    case "dynApply":
+      return (
+        expr(node.callee) &&
+        (node.receiver === undefined || expr(node.receiver)) &&
+        (node.calleeNameValue === undefined || expr(node.calleeNameValue)) &&
+        expr(node.args)
+      );
     case "dynTest":
       return expr(node.value);
     case "dynScalarEq":
@@ -755,6 +762,29 @@ export function mapExprChildren(
       if (node.receiver !== undefined) result.receiver = optional!;
       if (node.calleeNameValue !== undefined) result.calleeNameValue = optional2!;
       result.args = list;
+      return result;
+    }
+    case "dynApply": {
+      a = expr(node.callee);
+      optional = node.receiver === undefined ? undefined : expr(node.receiver);
+      optional2 = node.calleeNameValue === undefined ? undefined : expr(node.calleeNameValue);
+      const argsArray = expr(node.args);
+      if (
+        kept4(
+          a,
+          node.callee,
+          optional,
+          node.receiver,
+          optional2,
+          node.calleeNameValue,
+          argsArray,
+          node.args,
+        )
+      )
+        return node;
+      const result: Extract<IrExpr, { kind: "dynApply" }> = { ...node, callee: a, args: argsArray };
+      if (node.receiver !== undefined) result.receiver = optional!;
+      if (node.calleeNameValue !== undefined) result.calleeNameValue = optional2!;
       return result;
     }
     case "dynTest": {

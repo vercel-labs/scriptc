@@ -1,0 +1,13 @@
+map-subclass-seeded-chain.ts:6:16 - error SC1090: constructing a class that extends Map without a declared constructor while passing arguments (declare a constructor that passes its seed to super()) are not supported yet
+
+  5 | class Middle extends Seeded {}
+  6 | const seeded = new Middle([['a', 1]]);
+    |                ^~~~~~~~~~~~~~~~~~~~~~
+  7 | console.log(seeded.size);
+
+map-subclass-seeded-chain.ts:12:5 - error SC1090: super(arguments) into a class that extends Map without a declared constructor (its synthesized constructor drops the seed; declare that constructor and pass the seed through) is not supported yet
+
+  11 |   constructor(entries: readonly (readonly [string, number])[]) {
+  12 |     super(entries);
+     |     ^~~~~~~~~~~~~~
+  13 |   }

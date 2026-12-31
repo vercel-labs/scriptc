@@ -1528,6 +1528,7 @@ function validateFunction(
         return checkRecordExpr(e);
       case "dynFrom":
       case "dynCall":
+      case "dynApply":
       case "dynInvoke":
       case "dynObjLit":
       case "dynArrLit":
@@ -3711,6 +3712,7 @@ function validateFunction(
       kind:
         | "dynFrom"
         | "dynCall"
+        | "dynApply"
         | "dynInvoke"
         | "dynObjLit"
         | "dynArrLit"
@@ -3788,6 +3790,22 @@ function validateFunction(
             prev = s.arg;
           }
         }
+        break;
+      }
+      case "dynApply": {
+        checkExpr(e.callee);
+        if (e.calleeNameValue !== undefined) {
+          checkExpr(e.calleeNameValue);
+          expectType(e.calleeNameValue, STRING, "dynApply callee name");
+        }
+        if (e.receiver !== undefined) {
+          checkExpr(e.receiver);
+          expectType(e.receiver, DYN, "dynApply receiver");
+        }
+        expectType(e.callee, DYN, "dynApply callee");
+        checkExpr(e.args);
+        expectType(e.args, DYN, "dynApply argument array");
+        if (e.type.kind !== "dyn") err(`dynApply must be dyn-typed, got ${e.type.kind}`, e.loc);
         break;
       }
       case "dynInvoke": {

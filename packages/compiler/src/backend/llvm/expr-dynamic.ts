@@ -46,6 +46,7 @@ export function emitDynamicExpr(
   e: ExprOf<
     | "dynFrom"
     | "dynCall"
+    | "dynApply"
     | "dynInvoke"
     | "dynArrLit"
     | "dynObjLit"
@@ -161,6 +162,35 @@ export function emitDynamicExpr(
       const t = B.tmp();
       B.line(`${t} = call ptr @${conv}(${valTy} ${v.name})`);
       return host.own({ name: t, type: e.type });
+    }
+    case "dynApply": {
+      // Calling a dyn value with a runtime argument vector: the array is
+      // BORROWED and scr_dyn_apply reads its elements exactly as
+      // scr_dyn_call reads a fixed list (this is the entry the spread form
+      // of dynCall already uses), so ownership is unchanged either way.
+      const callee = emitBorrowedInput(host, e.callee);
+      const argsArray = emitBorrowedInput(host, e.args);
+      const receiver = e.receiver === undefined ? null : emitBorrowedInput(host, e.receiver);
+      const calleeName = (): string => {
+        if (e.calleeNameValue === undefined) return host.cstr(e.calleeName);
+        const name = emitBorrowedInput(host, e.calleeNameValue);
+        const data = B.tmp();
+        B.line(`${data} = getelementptr inbounds %ScrStr, ptr ${name.name}, i32 1`);
+        return data;
+      };
+      host.declare("declare void @scr_dyn_this_push_dyn(ptr)");
+      host.declare("declare void @scr_dyn_this_pop()");
+      host.declare(`declare ptr @scr_dyn_apply(ptr, ptr, ptr)`);
+      const t = B.tmp();
+      const name = calleeName();
+      B.line(`call void @scr_dyn_this_push_dyn(ptr ${receiver?.name ?? "null"})`);
+      B.line(
+        `${t} = call ptr @scr_dyn_apply(ptr ${callee.name}, ptr ${argsArray.name}, ptr ${name})`,
+      );
+      B.line("call void @scr_dyn_this_pop()");
+      const out = host.own({ name: t, type: e.type });
+      host.emitPendingCheck();
+      return out;
     }
     case "dynCall": {
       // Calling a dyn value: args are already dyn (the lowering boxed or

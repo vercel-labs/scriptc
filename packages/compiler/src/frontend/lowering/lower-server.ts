@@ -10568,6 +10568,10 @@ function runtimeRequestOptions(
         (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) &&
         (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
         (prop.name.text === "socketPath" ||
+          // ecdhCurve: a TLS member the runtime request walk reads and the
+          // static walk has no slot for (it is the group list the request's
+          // connection is built with, and part of the agent's pool key)
+          (secureish && prop.name.text === "ecdhCurve") ||
           // a client certificate: the runtime request walk reads cert and key
           (secureish && (prop.name.text === "cert" || prop.name.text === "key")) ||
           // a scalar option whose value is not the walk's type (an untyped

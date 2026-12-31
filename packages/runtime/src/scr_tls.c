@@ -6103,6 +6103,8 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   ScrBytes *crl = NULL;
   ScrTlsCli *cli = NULL;
   ScrStr *key = NULL;
+  /* the ecdhCurve text the option's one read produced, for the pool key */
+  ScrStr *ecdh_key = NULL;
   ScrHttpClientReq *req = NULL;
   if (rec != NULL && rec->kind == SCR_DYN_OBJ) {
     for (size_t i = 0; SCR_HTTPS_REQ_FENCED_OPTIONS[i] != NULL; i++) {
@@ -6196,6 +6198,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
     bool parsed = (ecdh != NULL || !scr_exc_pending()) &&
                   (ecdh == NULL ||
                    scr_tls_groups_parse(ecdh, "options.ecdhCurve", &cli->groups.asked));
+    if (parsed && ecdh != NULL) ecdh_key = scr_str_retain(ecdh->v.str);
     scr_dyn_release(ecdh);
     if (!parsed) goto done;
   }
@@ -6215,6 +6218,25 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   key = scr_tls_key_conn(
       scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername), rec),
       rec);
+  if (key != NULL && ecdh_key != NULL && ecdh_key->len > 0) {
+    /* Node's https.Agent#getName appends the ecdhCurve option, so the pool
+     * key separates requests that ask for different group lists: a request
+     * that asks for the hybrid alone never rides a kept-alive socket that
+     * negotiated a classical group (its handshake would silently keep the
+     * old group instead). The text is the one the option's single read
+     * produced above, which is what Node keys. */
+    ScrJsonBuf kb;
+    scr_jb_init(&kb);
+    scr_jb_putc(&kb, 'e');
+    scr_jb_put_number(&kb, (double)ecdh_key->len);
+    scr_jb_putc(&kb, ':');
+    for (size_t i = 0; i < ecdh_key->len; i++) scr_jb_putc(&kb, ecdh_key->data[i]);
+    ScrStr *suffix = scr_jb_finish(&kb);
+    ScrStr *keyed = scr_str_concat(key, suffix);
+    scr_str_release(suffix);
+    scr_str_release(key);
+    key = keyed;
+  }
   if (own_cert != NULL) {
     /* Node's agent keys pooled sockets by the client certificate too */
     if (!scr_tls_cli_set_own(cli, own_cert, own_key, NULL)) goto done;
@@ -6237,6 +6259,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   if (req != NULL) cli = NULL;
 done:
   scr_str_release(key);
+  scr_str_release(ecdh_key);
   if (cli != NULL) scr_tls_cli_free(cli);
   scr_str_release(servername);
   scr_bytes_release(ca);

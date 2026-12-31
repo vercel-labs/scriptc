@@ -54,6 +54,8 @@ export function zlibInputs(triple) {
       "INFLATE_CHUNK_SIMD_SSE2",
       "INFLATE_CHUNK_READ_64LE",
       "DEFLATE_SLIDE_HASH_SSE2",
+      "DEFLATE_COMPARE256_64LE",
+      "DEFLATE_CHUNK_WRITE_64LE",
     );
   } else if (architecture === "arm64") {
     sources.push("contrib/optimizations/inffast_chunk.c", "contrib/optimizations/inflate.c");
@@ -62,6 +64,8 @@ export function zlibInputs(triple) {
       "INFLATE_CHUNK_READ_64LE",
       "__ARM_NEON__",
       "DEFLATE_SLIDE_HASH_NEON",
+      "DEFLATE_COMPARE256_64LE",
+      "DEFLATE_CHUNK_WRITE_64LE",
     );
     if (windows) {
       defines.push("ARMV8_OS_WINDOWS");

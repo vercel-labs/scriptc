@@ -720,14 +720,10 @@ test("pushes to main and merge queue groups run every lane except macos, and the
   });
 });
 
-test("a pull request's fast tier turns every lane off and runs the fast tests", () => {
-  // Four lanes follow the pull request's own diff, which this harness may or
-  // may not resolve: the self-build reads it in ci.yml, and the IR-contract and
-  // frontend lanes come from the base selector's path rules. They are asserted
-  // to be a boolean, never to a value, because the value is a fact about the
-  // diff - a pull request that touches those paths legitimately turns them on,
-  // and one that does not leaves them off. Every other lane is off here and the
-  // fast tests run either way.
+test("a pull request's fast tier turns every heavy lane off and keeps only path-gated zero-LLVM checks", () => {
+  // Only the zero-LLVM contract/frontend checks (ir_contract, frontend_go) can turn on from the pull request's diff;
+  // every LLVM, native-package, self-build, corpus, Python-frontend, Windows and macOS lane stays off until push to
+  // main or a ci:full opt-in.
   const outputs = Object.fromEntries(
     runLanes("pull_request", "fast")
       .trim()
@@ -741,12 +737,15 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
     bootstrap: "false",
     profile: "false",
     islands: "false",
+    self_build: "false",
+    frontend_python: "false",
     macos_smoke: "false",
-    fast: "true",
+    fast: "false",
+    gate_build: "false",
     queue: "false",
     post: "false",
   });
-  for (const lane of ["self_build", "ir_contract", "frontend_python", "frontend_go"])
+  for (const lane of ["ir_contract", "frontend_go"])
     expect(["true", "false"], lane).toContain(outputs[lane]);
   // Its expensive tier is a dispatch on the pull request's branch, which selects lanes as the pull request would.
   const step = workflow.jobs["lanes"]!.steps.find((candidate) => candidate.id === "lanes")!;
@@ -754,10 +753,10 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
   expect(step.env!["TIER"]).toBe("${{ needs.validation_scope.outputs.tier }}");
 });
 
-test("a canary merge queue or post-merge run takes the fast jobs, not the full lanes", () => {
+test("a canary merge queue or post-merge run takes the light gate, not the full lanes", () => {
   for (const event of ["push", "merge_group"])
     expect(runLanes(event, "canary"), event).toBe(
-      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\ngate_build=false\nqueue=false\npost=false\n",
+      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nir_contract=false\nfrontend_python=false\nfrontend_go=false\nmacos_smoke=false\nfast=false\ngate_build=false\nqueue=false\npost=false\n",
     );
 });
 

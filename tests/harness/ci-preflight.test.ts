@@ -23,14 +23,15 @@ function ancestors(name: string, seen = new Set<string>()): Set<string> {
     }
   return seen;
 }
-// The jobs that may start before code_quality ends: the scope and lane selection, the check itself, the required
-// aggregate (if: always()), and the nightly shape overlay jobs, which build their own packages outside the required
-// check.
+// The jobs that may start before code_quality ends: the scope and lane selection, the preflight checks themselves
+// (code_quality and registry_claims in parallel), the required aggregate (if: always()), and the nightly shape
+// overlay jobs, which build their own packages outside the required check.
 const ungated = [
   "validation_scope",
   "lanes",
   "queue_plan",
   "code_quality",
+  "registry_claims",
   "test",
   "shape_overlay_native",
   "shape_overlay",
@@ -44,6 +45,10 @@ test("every expensive CI job waits on code_quality", () => {
   expect(needsOf("native_linux")).toContain("code_quality");
   expect(jobs.code_quality!.needs).toBeUndefined();
   expect(jobs.code_quality!.if).toBeUndefined();
+  expect(jobs.registry_claims!.needs).toBeUndefined();
+  expect(jobs.registry_claims!.if).toBe(
+    "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}",
+  );
 });
 
 test("a failing code_quality starts no lane job", () => {
@@ -56,19 +61,27 @@ test("a failing code_quality starts no lane job", () => {
   expect(gate).toContain('test "${{ needs.code_quality.result }}" = success');
 });
 
-test("pnpm preflight runs the code_quality job's checks", () => {
+test("pnpm preflight runs the code_quality and registry_claims jobs' checks", () => {
   const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
     scripts: Record<string, string>;
   };
   expect(pkg.scripts["preflight"]).toBe("node scripts/preflight.mjs");
   const steps = jobs.code_quality!.steps!;
+  const checkout = steps.find((step) => step.uses?.startsWith("actions/checkout@")) as
+    | { with?: { "fetch-depth"?: number | string } }
+    | undefined;
+  expect(checkout?.with?.["fetch-depth"]).toBe(1);
   const install = steps.findIndex((step) => step.run === "pnpm install --frozen-lockfile");
   expect(install).toBeGreaterThan(-1);
   const checks = steps.slice(install + 1).map((step) => ({
     run: step.run,
     ...(step.env === undefined ? {} : { env: step.env }),
   }));
-  expect(checks).toEqual(preflightChecks);
+  const registryCommand = "node scripts/registry-claims.mjs --check";
+  expect(checks).toEqual(preflightChecks.filter((check) => check.run !== registryCommand));
+  expect(jobs.registry_claims!.steps!.some((step) => step.run?.includes(registryCommand))).toBe(
+    true,
+  );
   // The cheapest checks first, so a formatting error ends the job within seconds of the install.
   expect(preflightChecks[0]!.run).toBe("pnpm format:check");
   expect(preflightChecks.map((check) => check.run)).toContain("pnpm build");

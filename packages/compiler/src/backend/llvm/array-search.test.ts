@@ -69,12 +69,17 @@ test.each([32, 64] as const)("string arrays search inline (%i-bit)", (bits) => {
 });
 
 test.each([32, 64] as const)("reference arrays compare slots, four per step (%i-bit)", (bits) => {
+  const sz = bits === 64 ? "i64" : "i32";
   const llvm = emitLlvmModule(module(arrayOf(F64), "includes"), { pointerBits: bits });
   expect(llvm).toMatch(/call double @sc_arr_index_of_ptr\(ptr .*, ptr .*\)/);
   expect(llvm).toMatch(/fcmp oge double %.*, 0\.0/);
   const fn = helper(llvm, "sc_arr_index_of_ptr");
-  expect(fn.match(/icmp eq i64 %qs\d, %needle/g)).toHaveLength(4);
-  expect(fn).toContain("icmp eq i64 %s, %needle");
+  // Slots are 64 bits apart, and only the bits of a pointer are compared: a
+  // store of a 32-bit pointer leaves the slot's high half as it was.
+  expect(fn.match(/getelementptr inbounds i64, ptr %data/g)).toHaveLength(5);
+  expect(fn.match(new RegExp(`load ${sz}, ptr %qp\\d`, "g"))).toHaveLength(4);
+  expect(fn.match(new RegExp(`icmp eq ${sz} %qs\\d, %needle`, "g"))).toHaveLength(4);
+  expect(fn).toContain(`icmp eq ${sz} %s, %needle`);
   expect(llvm).not.toContain("sc_arr_index_of_str");
 });
 

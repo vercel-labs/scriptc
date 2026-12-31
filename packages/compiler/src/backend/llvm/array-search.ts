@@ -8,8 +8,10 @@
  *
  * - sc_arr_index_of_ptr, for element types whose strict equality and
  *   SameValueZero are both pointer identity (class instances, records,
- *   arrays, maps, sets, typed arrays): 64-bit compares, four slots per
- *   branch.
+ *   arrays, maps, sets, typed arrays): one compare per slot, four slots per
+ *   branch. A slot is 64 bits on every target, but where pointers have 32 only
+ *   its low half is the reference: a store of the pointer leaves the other
+ *   half as it was.
  * - sc_arr_index_of_cref, the same over the 4-byte slots of compact class
  *   references (SCR_ELEM_CREF), against the needle's 32-bit reference.
  * - sc_arr_index_of_str, for strings: pointer identity, then the length,
@@ -84,9 +86,10 @@ export function emitArraySearchHelpers(
       // A compact reference is the address over 8 (classes.ts
       // compactRefLoadLines).
       const slot = kind === "ptr" ? "i64" : "i32";
+      const word = kind === "ptr" ? sz : "i32";
       defs.push(
         ...(kind === "ptr"
-          ? [`  %needle = ptrtoint ptr %v to i64`]
+          ? [`  %needle = ptrtoint ptr %v to ${word}`]
           : [
               `  %vaddr = ptrtoint ptr %v to i64`,
               `  %vref = lshr i64 %vaddr, 3`,
@@ -103,8 +106,8 @@ export function emitArraySearchHelpers(
         ...[0, 1, 2, 3].flatMap((k) => [
           `  %qi${k} = add ${sz} %q, ${k}`,
           `  %qp${k} = getelementptr inbounds ${slot}, ptr %data, ${sz} %qi${k}`,
-          `  %qs${k} = load ${slot}, ptr %qp${k}`,
-          `  %qh${k} = icmp eq ${slot} %qs${k}, %needle`,
+          `  %qs${k} = load ${word}, ptr %qp${k}`,
+          `  %qh${k} = icmp eq ${word} %qs${k}, %needle`,
         ]),
         `  %qh01 = or i1 %qh0, %qh1`,
         `  %qh23 = or i1 %qh2, %qh3`,
@@ -121,8 +124,8 @@ export function emitArraySearchHelpers(
         `  br i1 %done, label %miss, label %body`,
         `body:`,
         `  %sp = getelementptr inbounds ${slot}, ptr %data, ${sz} %i`,
-        `  %s = load ${slot}, ptr %sp`,
-        `  %hit = icmp eq ${slot} %s, %needle`,
+        `  %s = load ${word}, ptr %sp`,
+        `  %hit = icmp eq ${word} %s, %needle`,
         `  br i1 %hit, label %found, label %cont`,
       );
     } else {

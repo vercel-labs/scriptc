@@ -339,6 +339,8 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     "array-subclass-field-shadowing.ts",
     // A generic map override monomorphizes per call site on 32-bit pointers.
     "array-subclass-generic-map.ts",
+    // A search compares the pointer's half of a 64-bit slot.
+    "includes-in-reused-memory.ts",
     // Comparator sorts move 64-bit slots of 32-bit pointers.
     "5360-array-sort-comparator-calls.ts",
     "5363-array-sort-comparator-writes.ts",

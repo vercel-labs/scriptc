@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/includes-in-reused-memory.ts"
+ ],
+ "diags": []
+}

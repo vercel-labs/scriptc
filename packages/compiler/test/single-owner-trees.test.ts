@@ -686,3 +686,388 @@ test("singleOwner rejects missing capability, non-nullable take, and aliasing wr
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("destructive take on a constructor-only field disables final-field borrowing and passes under ASan", async () => {
+  const boxT: IrType = { kind: "object", className: "Box" };
+  const optStrT: IrType = { kind: "union", unionId: "OptStr" };
+  const wrapStr = (v: IrExpr): IrExpr => ({
+    kind: "unionWrap",
+    unionId: "OptStr",
+    tag: 0,
+    value: v,
+    type: optStrT,
+    loc,
+  });
+  const narrowStr = (v: IrExpr): IrExpr => ({
+    kind: "unionNarrow",
+    unionId: "OptStr",
+    tag: 0,
+    value: v,
+    type: STRING,
+    loc,
+  });
+  const mod: IrModule = {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    classes: [{ name: "Box", fields: [{ name: "s", type: optStrT }], loc }],
+    unions: [{ id: "OptStr", arms: [STRING, NULL_T] }],
+    functions: [
+      {
+        name: "%Box.constructor",
+        params: [
+          { localId: "this", name: "this", type: boxT },
+          { localId: "s", name: "s", type: optStrT },
+        ],
+        returnType: VOID,
+        locals: [
+          { id: "this", name: "this", type: boxT, mutable: false },
+          { id: "s", name: "s", type: optStrT, mutable: false },
+        ],
+        body: [
+          {
+            kind: "fieldSet",
+            obj: ref("this", boxT),
+            className: "Box",
+            field: "s",
+            value: ref("s", optStrT),
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "makeBox",
+        params: [{ localId: "n", name: "n", type: I64 }],
+        returnType: boxT,
+        locals: [{ id: "n", name: "n", type: I64, mutable: false }],
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "new",
+              className: "Box",
+              type: boxT,
+              loc,
+              args: [
+                wrapStr({
+                  kind: "strConcat",
+                  left: { kind: "strLit", value: "hello-heap-string-", type: STRING, loc },
+                  right: {
+                    kind: "libCall",
+                    fn: "int.i64ToString",
+                    args: [ref("n", I64), i64(10)],
+                    type: STRING,
+                    loc,
+                  },
+                  type: STRING,
+                  loc,
+                }),
+              ],
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "takeAndDrop",
+        params: [{ localId: "b", name: "b", type: boxT }],
+        returnType: I64,
+        locals: [{ id: "b", name: "b", type: boxT, mutable: false }],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "fieldGet",
+              obj: ref("b", boxT),
+              className: "Box",
+              field: "s",
+              type: optStrT,
+              take: true,
+              loc,
+            },
+            loc,
+          },
+          { kind: "return", value: i64(1), loc },
+        ],
+        loc,
+      },
+      {
+        name: "useBoth",
+        params: [
+          { localId: "first", name: "first", type: optStrT },
+          { localId: "n", name: "n", type: I64 },
+        ],
+        returnType: VOID,
+        locals: [
+          { id: "first", name: "first", type: optStrT, mutable: false },
+          { id: "n", name: "n", type: I64, mutable: false },
+        ],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              args: [narrowStr(ref("first", optStrT))],
+              type: BOOL,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "runBox",
+        params: [{ localId: "b", name: "b", type: boxT }],
+        returnType: VOID,
+        locals: [{ id: "b", name: "b", type: boxT, mutable: false }],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "call",
+              callee: "useBoth",
+              type: VOID,
+              loc,
+              args: [
+                {
+                  kind: "fieldGet",
+                  obj: ref("b", boxT),
+                  className: "Box",
+                  field: "s",
+                  type: optStrT,
+                  loc,
+                },
+                {
+                  kind: "call",
+                  callee: "takeAndDrop",
+                  type: I64,
+                  loc,
+                  args: [ref("b", boxT)],
+                },
+              ],
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "main",
+        params: [],
+        returnType: VOID,
+        locals: [{ id: "b", name: "b", type: boxT, mutable: false }],
+        body: [
+          {
+            kind: "varDecl",
+            localId: "b",
+            init: { kind: "call", callee: "makeBox", args: [i64(42)], type: boxT, loc },
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: { kind: "call", callee: "runBox", args: [ref("b", boxT)], type: VOID, loc },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-take-final-asan-"));
+  try {
+    const sanPath = join(dir, "take-final-san");
+    const built = await buildFromIr(
+      envelopeOf(mod, ["core-static", "classes", "unions", "ints", "single-owner"]),
+      { outPath: sanPath, outDir: dir, sanitize: true },
+    );
+    if (!built.ok) throw new Error(JSON.stringify(built.diagnostics, null, 2));
+    expect(execFileSync(sanPath, { encoding: "utf8" })).toBe("hello-heap-string-42");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("non-take record field read of a single-owner class cannot bind an unretained local across field replacement", async () => {
+  const holderT: IrType = { kind: "record", shapeId: "Holder" };
+  const makeHolderMod = (useTake: boolean): IrModule => ({
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    classes: [{ name: "Node", singleOwner: true, fields: [{ name: "key", type: I64 }], loc }],
+    records: [{ id: "Holder", fields: [{ name: "node", type: treeT }] }],
+    unions: [{ id: "Tree", arms: [nodeT, NULL_T] }],
+    functions: [
+      {
+        name: "%Node.constructor",
+        params: [
+          { localId: "this", name: "this", type: nodeT },
+          { localId: "k", name: "k", type: I64 },
+        ],
+        returnType: VOID,
+        locals: [
+          { id: "this", name: "this", type: nodeT, mutable: false },
+          { id: "k", name: "k", type: I64, mutable: false },
+        ],
+        body: [
+          {
+            kind: "fieldSet",
+            obj: ref("this", nodeT),
+            className: "Node",
+            field: "key",
+            value: ref("k", I64),
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "replaceAndRead",
+        params: [{ localId: "h", name: "h", type: holderT }],
+        returnType: I64,
+        locals: [
+          { id: "h", name: "h", type: holderT, mutable: false },
+          { id: "b", name: "b", type: treeT, mutable: false },
+        ],
+        body: [
+          {
+            kind: "varDecl",
+            localId: "b",
+            init: {
+              kind: "recordGet",
+              obj: ref("h", holderT),
+              shapeId: "Holder",
+              field: "node",
+              type: treeT,
+              ...(useTake ? { take: true as const } : {}),
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "recordSet",
+            obj: ref("h", holderT),
+            shapeId: "Holder",
+            field: "node",
+            value: wrapNode({ kind: "new", className: "Node", args: [i64(99)], type: nodeT, loc }),
+            loc,
+          },
+          {
+            kind: "return",
+            value: {
+              kind: "fieldGet",
+              obj: narrowNode(ref("b", treeT)),
+              className: "Node",
+              field: "key",
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "main",
+        params: [],
+        returnType: VOID,
+        locals: [{ id: "h", name: "h", type: holderT, mutable: false }],
+        body: [
+          {
+            kind: "varDecl",
+            localId: "h",
+            init: {
+              kind: "recordLit",
+              type: holderT,
+              fields: [
+                {
+                  name: "node",
+                  value: wrapNode({
+                    kind: "new",
+                    className: "Node",
+                    args: [i64(7)],
+                    type: nodeT,
+                    loc,
+                  }),
+                },
+              ],
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              type: BOOL,
+              loc,
+              args: [
+                {
+                  kind: "libCall",
+                  fn: "int.i64ToString",
+                  args: [
+                    {
+                      kind: "call",
+                      callee: "replaceAndRead",
+                      args: [ref("h", holderT)],
+                      type: I64,
+                      loc,
+                    },
+                    i64(10),
+                  ],
+                  type: STRING,
+                  loc,
+                },
+              ],
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-record-borrow-asan-"));
+  try {
+    // Without `take: true`: must be rejected at compile time (no dangling borrow).
+    const bad = await buildFromIr(
+      envelopeOf(makeHolderMod(false), [
+        "core-static",
+        "classes",
+        "records",
+        "unions",
+        "ints",
+        "single-owner",
+      ]),
+      { outPath: join(dir, "bad"), outDir: dir, sanitize: true },
+    );
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) {
+      expect(bad.diagnostics.some((d) => d.message.includes("SingleOwner"))).toBe(true);
+    }
+
+    // With `take: true`: ownership moves cleanly into `b` and passes under ASan.
+    const goodPath = join(dir, "good-san");
+    const good = await buildFromIr(
+      envelopeOf(makeHolderMod(true), [
+        "core-static",
+        "classes",
+        "records",
+        "unions",
+        "ints",
+        "single-owner",
+      ]),
+      { outPath: goodPath, outDir: dir, sanitize: true },
+    );
+    if (!good.ok) throw new Error(JSON.stringify(good.diagnostics, null, 2));
+    expect(execFileSync(goodPath, { encoding: "utf8" })).toBe("7");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

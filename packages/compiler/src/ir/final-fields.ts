@@ -80,8 +80,9 @@ export function constructorClass(fnName: string): string | null {
     : null;
 }
 
-/** The nodes that write a class field. */
-const FIELD_WRITE_KINDS: readonly IrNodeKind[] = ["fieldSet", "fieldIncDec"];
+/** The nodes that write a class field. A destructive `take` read also clears
+ * the field to null outside or inside constructors. */
+const FIELD_WRITE_KINDS: readonly IrNodeKind[] = ["fieldSet", "fieldIncDec", "fieldGet"];
 
 /** `scalars` extends the analysis from reference-counted fields to fields of
  * every type, for consumers that read a final field's value once instead of
@@ -157,6 +158,12 @@ export function analyzeFinalFields(
       } else if (node.kind === "fieldIncDec" && finals.isFinal(node.className, node.field))
         // `o.n++` updates a numeric field in place; reference fields never see it.
         finals.drop(finals.family(node.className, node.field)!, `updated in ${fn.name}`);
+      else if (
+        node.kind === "fieldGet" &&
+        node.take === true &&
+        finals.isFinal(node.className, node.field)
+      )
+        finals.drop(finals.family(node.className, node.field)!, `taken in ${fn.name}`);
     });
   }
   return finals;

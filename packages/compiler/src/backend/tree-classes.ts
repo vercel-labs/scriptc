@@ -385,8 +385,9 @@ function constructorEscaped(fn: IrFunction, thisId: string, baseCtor: string | n
 type Provenance = "fresh" | "owned" | "borrowed" | "view" | "pending" | "none";
 
 /** What a local holds. `pending` is a constructor parameter: the call that
- * created the object owns it until the body stores it in a field. */
-type LocalState = "owned" | "borrowed" | "pending" | "moved";
+ * created the object owns it until the body stores it in a field.
+ * `invalidated` is a borrow whose owner may have been overwritten or taken. */
+type LocalState = "owned" | "borrowed" | "pending" | "moved" | "invalidated";
 
 const MAX_REASONS = 4;
 
@@ -450,6 +451,16 @@ class LinearUse {
       this.found.push(`${this.fn?.name ?? "module"}: ${what}`);
     }
     return null;
+  }
+
+  /** On explicit single-owner classes whose fields can be overwritten or taken
+   * outside constructors, any mutation that may destroy or replace a tree
+   * field invalidates all live unretained borrows in `state`. */
+  private invalidateBorrows(state: Map<string, LocalState>): void {
+    if (!this.explicit) return;
+    for (const [id, st] of state) {
+      if (st === "borrowed" && id !== this.ctorThis) state.set(id, "invalidated");
+    }
   }
 
   private tree(type: IrType): boolean {
@@ -662,6 +673,7 @@ class LinearUse {
           return (
             this.fail(`field ${stmt.field} takes a node from a field it does not own`) !== null
           );
+        this.invalidateBorrows(state);
         return true;
       }
       case "return": {
@@ -694,6 +706,7 @@ class LinearUse {
               this.fail(`record field ${stmt.field} takes a node from a field it does not own`) !==
               null
             );
+          this.invalidateBorrows(state);
           return true;
         }
         if (this.holdsTree(stmt)) return this.fail(`a ${stmt.kind} holds one`) !== null;
@@ -752,6 +765,10 @@ class LinearUse {
       case "varRef": {
         if (!this.tree(expr.type)) return "none";
         const held = state.get(expr.localId);
+        if (held === "invalidated")
+          return this.fail(
+            `borrowed local ${expr.localId} is used after a field write or take may have replaced its owner`,
+          );
         if (held === undefined || held === "moved")
           return this.fail(`local ${expr.localId} is used after it was moved`);
         // A pending constructor argument is owned by the object under
@@ -789,6 +806,11 @@ class LinearUse {
         const consumes = expr.args.some((arg) => this.tree(arg.type));
         if (!this.tree(expr.type) && !consumes) {
           for (const arg of expr.args) if (!this.borrowOnly(arg, state)) return null;
+          if (
+            this.explicit &&
+            expr.args.some((arg) => arg.type.kind === "record" || arg.type.kind === "object")
+          )
+            this.invalidateBorrows(state);
           return "none";
         }
         const callee = this.functions.get(expr.callee);
@@ -799,8 +821,27 @@ class LinearUse {
         if (this.tree(expr.type) && this.facts.borrowedReturns?.has(expr.callee) === true)
           return this.fail(`callee ${expr.callee} lends the node it returns`);
         const borrowed = this.facts.borrowed.get(expr.callee);
+        let sawView = false;
         for (let i = 0; i < expr.args.length; i++) {
           const arg = expr.args[i]!;
+          if (
+            this.explicit &&
+            sawView &&
+            arg.kind !== "varRef" &&
+            arg.kind !== "numLit" &&
+            arg.kind !== "boolLit" &&
+            arg.kind !== "strLit"
+          ) {
+            // A later call or take argument could overwrite the slot behind an
+            // earlier view argument before the callee runs.
+            if (
+              arg.kind === "call" ||
+              ((arg.kind === "fieldGet" || arg.kind === "recordGet") && arg.take === true)
+            )
+              return this.fail(
+                `callee ${expr.callee} mixes a borrowed view with a later mutating argument`,
+              );
+          }
           if (!this.tree(arg.type)) {
             if (!this.borrowOnly(arg, state)) return null;
             continue;
@@ -810,7 +851,16 @@ class LinearUse {
           if (provenance === null) return null;
           if (!borrows && this.unowned(provenance))
             return this.fail(`callee ${expr.callee} consumes a node that comes from a field`);
+          if (borrows && provenance === "view") sawView = true;
         }
+        if (
+          this.explicit &&
+          expr.args.some(
+            (arg, i) =>
+              arg.type.kind === "record" || (this.tree(arg.type) && borrowed?.has(i) !== true),
+          )
+        )
+          this.invalidateBorrows(state);
         return this.tree(expr.type) ? "fresh" : "none";
       }
       case "fieldGet": {
@@ -823,7 +873,10 @@ class LinearUse {
           through = provenance;
         } else if (!this.borrowOnly(expr.obj, state)) return null;
         if (!this.tree(expr.type)) return "none";
-        if (this.explicit && expr.take === true) return "fresh";
+        if (this.explicit && expr.take === true) {
+          this.invalidateBorrows(state);
+          return "fresh";
+        }
         // A field of a borrowed node is a borrow too; a field of an owner
         // this function holds is only a view of it. The constructor's `this`
         // is borrowed from its caller, but its fields are the new object's
@@ -838,8 +891,13 @@ class LinearUse {
         }
         if (!this.borrowOnly(expr.obj, state)) return null;
         if (!this.tree(expr.type)) return "none";
-        if (expr.take === true) return "fresh";
-        return "borrowed";
+        if (expr.take === true) {
+          this.invalidateBorrows(state);
+          return "fresh";
+        }
+        // A non-take read of a mutable record field is a view of that slot,
+        // never a long-lived borrow: replacing the field destroys the node.
+        return "view";
       }
       case "recordLit": {
         if (!this.explicit) {

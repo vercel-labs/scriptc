@@ -2,7 +2,7 @@ import { globSync } from "node:fs";
 import { join } from "node:path";
 
 export function orderEntriesUnder(repoRoot, dir) {
-  return ["ts", "js", "mjs", "cjs"]
+  return ["ts", "cts", "js", "mjs", "cjs"]
     .flatMap((ext) => [
       ...globSync(join(repoRoot, dir, `*.${ext}`)),
       ...globSync(join(repoRoot, dir, `*/main.${ext}`)),

@@ -2761,23 +2761,6 @@ static bool scr_tls_groups_parse(const ScrDyn *v, const char *name, uint16_t **o
   return true;
 }
 
-/* The ecdhCurve member of a runtime options record (+1), or NULL when the
- * record has none. A typed record is materialized to read it. */
-static ScrDyn *scr_tls_groups_read_option(const ScrDyn *opts) {
-  if (opts == NULL || opts->kind == SCR_DYN_UNDEF || opts->kind == SCR_DYN_NULL) return NULL;
-  ScrDyn *plain = NULL;
-  const ScrDyn *rec = opts;
-  if (opts->kind == SCR_DYN_TYPED_REF) {
-    plain = scr_dyn_typed_ref_materialize(opts);
-    if (plain == NULL) return NULL;
-    rec = plain;
-  }
-  ScrDyn *found = rec->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(rec, "ecdhCurve", 9) : NULL;
-  ScrDyn *out = found != NULL ? scr_dyn_retain(found) : NULL;
-  scr_dyn_release(plain);
-  return out;
-}
-
 /* Install the caller's groups (NULL: the default order) intersected with the
  * level's policy, keeping the caller's order as OpenSSL's rule engine does.
  * The intersection is owned by the same record so the config's pointer stays
@@ -6202,8 +6185,15 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
    * (the option is a secure-context member Node applies to every handshake
    * it builds from a record). */
   {
-    ScrDyn *ecdh = scr_tls_groups_read_option(rec);
-    bool parsed = !scr_exc_pending() &&
+    /* One ordinary read (scr_dyn_option_read: an accessor runs with the record
+     * as receiver and an inherited member counts), then Node's string
+     * contract and OpenSSL's name parsing. */
+    ScrDyn *ecdh = scr_dyn_option_read(rec, "ecdhCurve", 9);
+    if (ecdh != NULL && ecdh->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(ecdh);
+      ecdh = NULL;
+    }
+    bool parsed = (ecdh != NULL || !scr_exc_pending()) &&
                   (ecdh == NULL ||
                    scr_tls_groups_parse(ecdh, "options.ecdhCurve", &cli->groups.asked));
     scr_dyn_release(ecdh);
@@ -6395,7 +6385,9 @@ static bool scr_tls_dhparam_validate(const ScrDyn *opts) {
 
 static bool scr_tls_opts_validate(const ScrDyn *opts) {
   if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true;
-  static const char *const STR_OPTS[] = { "ciphers", "ecdhCurve", "sessionIdContext", NULL };
+  /* ecdhCurve is not here: the group reader validates it on the one read it
+   * makes, as Node's configSecureContext does (a getter therefore runs once). */
+  static const char *const STR_OPTS[] = { "ciphers", "sessionIdContext", NULL };
   for (size_t i = 0; STR_OPTS[i] != NULL; i++) {
     ScrDyn *v = NULL;
     if (!scr_tls_opt_read(opts, STR_OPTS[i], strlen(STR_OPTS[i]), &v)) return false;
@@ -6611,12 +6603,18 @@ static bool scr_tls_srv_opt_member(const ScrDynProp *e, const ScrDyn *v, bool de
   return true;
 }
 
+/* The walk's typed records: cert, key and passphrase, the client-auth and
+ * version members, and (when the caller asks for it) ecdhCurve, whose one
+ * ordinary read is handed back in `ecdh_curve_out` so the creator applies the
+ * value the walk validated. */
 static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrBytes **cert_out,
                                      ScrBytes **key_out, ScrStr **pass_out, bool server_ok,
-                                     bool versions_ok, ScrTlsClientAuth *auth) {
+                                     bool versions_ok, ScrTlsClientAuth *auth,
+                                     ScrDyn **ecdh_curve_out) {
   *cert_out = NULL;
   *key_out = NULL;
   if (pass_out != NULL) *pass_out = NULL;
+  if (ecdh_curve_out != NULL) *ecdh_curve_out = NULL;
   if (auth != NULL)
     *auth = (ScrTlsClientAuth){.request = false, .reject = true, .reject_seen = false,
                                .reject_truthy = false, .ca = NULL};
@@ -6625,7 +6623,7 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
     ScrDyn *plain = scr_dyn_typed_ref_materialize(opts);
     if (plain == NULL) return false;
     bool ok = scr_tls_srv_opts_walk_ex(plain, api, cert_out, key_out, pass_out, server_ok,
-                                       versions_ok, auth);
+                                       versions_ok, auth, ecdh_curve_out);
     scr_dyn_release(plain);
     return ok;
   }
@@ -6702,6 +6700,25 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
     scr_dyn_release(v);
     if (!member_ok) goto done;
   }
+  if (ecdh_curve_out != NULL) {
+    /* Node's configSecureContext reads ecdhCurve after the certificates and
+     * before it builds the context, with one ordinary property access (an
+     * accessor runs there, and a documented option inherited from the
+     * record's prototype counts), then validates it as a string. */
+    ScrDyn *value = scr_dyn_obj_read(opts, "ecdhCurve", 9);
+    if (value == NULL && scr_exc_pending()) goto done;
+    if (value == NULL) value = scr_dyn_retain(scr_dyn_undefined());
+    if (value->kind != SCR_DYN_UNDEF) {
+      if (value->kind != SCR_DYN_STR) {
+        scr_dyn_prop_type_fail("options.ecdhCurve", "of type string", value);
+        scr_dyn_release(value);
+        goto done;
+      }
+      *ecdh_curve_out = value; /* moves the +1 */
+      value = NULL;
+    }
+    scr_dyn_release(value);
+  }
   /* A getter that deletes one of the certificate members while the walk runs
    * would weaken the server (an unread requestCert reads as absent): refuse
    * the construction instead of quietly changing it. */
@@ -6759,6 +6776,10 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
   }
   ok = true;
 done:
+  if (!ok && ecdh_curve_out != NULL) {
+    scr_dyn_release(*ecdh_curve_out);
+    *ecdh_curve_out = NULL;
+  }
   for (size_t i = 0; i < member_count; i++) free(member_keys[i]);
   free(member_keys);
   free(member_lens);
@@ -6782,7 +6803,24 @@ done:
 
 bool scr_tls_srv_opts_walk(const ScrDyn *opts, const char *api, ScrBytes **cert_out,
                             ScrBytes **key_out, ScrStr **pass_out) {
-  return scr_tls_srv_opts_walk_ex(opts, api, cert_out, key_out, pass_out, false, false, NULL);
+  return scr_tls_srv_opts_walk_ex(opts, api, cert_out, key_out, pass_out, false, false, NULL, NULL);
+}
+
+/* Parse the ecdhCurve value a runtime walk validated (+1, nullable) onto a
+ * server config. False with the exception pending. */
+static bool scr_tls_srv_apply_groups(ScrTlsSrv *srv, const ScrDyn *ecdh) {
+  if (ecdh == NULL) return true;
+  if (!scr_tls_groups_parse(ecdh, "options.ecdhCurve", &srv->groups.asked)) return false;
+  scr_tls_groups_install(&srv->conf, &srv->groups);
+  return true;
+}
+
+/* The same for a created server (the runtime walks of tls.createServer and
+ * https.createServer share this). False with the exception pending. */
+static bool scr_tls_srv_apply_ecdh_curve(ScrNetServer *s, const ScrDyn *ecdh) {
+  ScrTlsSrv *srv = scr_tls_srv_of_server_or_null(s);
+  if (srv == NULL) return true;
+  return scr_tls_srv_apply_groups(srv, ecdh);
 }
 
 /* createSecureContext over a RUNTIME options record: Node's typed
@@ -6790,25 +6828,6 @@ bool scr_tls_srv_opts_walk(const ScrDyn *opts, const char *api, ScrBytes **cert_
  * that validates AND carries both cert and key builds the real context;
  * everything else met its ladder error or the walk's per-key fence.
  * +1, or NULL with the exception pending. */
-/* Parse a runtime options record's ecdhCurve onto a server config. False
- * with the exception pending. */
-static bool scr_tls_srv_apply_groups(ScrTlsSrv *srv, const ScrDyn *opts) {
-  ScrDyn *ecdh = scr_tls_groups_read_option(opts);
-  if (ecdh == NULL) return !scr_exc_pending();
-  bool ok = scr_tls_groups_parse(ecdh, "options.ecdhCurve", &srv->groups.asked);
-  if (ok) scr_tls_groups_install(&srv->conf, &srv->groups);
-  scr_dyn_release(ecdh);
-  return ok;
-}
-
-/* The same for a created server (the runtime walks of tls.createServer and
- * https.createServer share this). False with the exception pending. */
-static bool scr_tls_srv_apply_ecdh_curve(ScrNetServer *s, const ScrDyn *opts) {
-  ScrTlsSrv *srv = scr_tls_srv_of_server_or_null(s);
-  if (srv == NULL) return !scr_exc_pending();
-  return scr_tls_srv_apply_groups(srv, opts);
-}
-
 ScrSecureCtx *scr_tls_create_secure_context_dyn(const ScrDyn *opts /*borrowed*/) {
   int min_version = 12, max_version = 13;
   if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "tls.createSecureContext"))
@@ -6818,18 +6837,17 @@ ScrSecureCtx *scr_tls_create_secure_context_dyn(const ScrDyn *opts /*borrowed*/)
   /* requestCert and rejectUnauthorized are no context options: Node's
    * createSecureContext ignores them */
   ScrTlsClientAuth auth;
+  ScrDyn *ecdh = NULL;
   if (!scr_tls_srv_opts_walk_ex(opts, "tls.createSecureContext", &cert, &key, &pass, false, true,
-                                &auth))
+                                &auth, &ecdh))
     return NULL;
   ScrSecureCtx *c = scr_tls_secure_context_new(
       cert != NULL ? (const char *)cert->data : NULL, cert != NULL ? cert->len : 0,
       key != NULL ? (const char *)key->data : NULL, key != NULL ? key->len : 0, pass);
   if (c != NULL) {
-    ScrDyn *ecdh = scr_tls_groups_read_option(opts);
-    bool parsed = !scr_exc_pending() &&
-                  (ecdh == NULL ||
-                   scr_tls_groups_parse(ecdh, "options.ecdhCurve", &c->groups.asked));
+    bool parsed = ecdh == NULL || scr_tls_groups_parse(ecdh, "options.ecdhCurve", &c->groups.asked);
     scr_dyn_release(ecdh);
+    ecdh = NULL;
     if (!parsed) {
       scr_secure_ctx_release(c);
       scr_str_release(pass);
@@ -6857,6 +6875,7 @@ ScrSecureCtx *scr_tls_create_secure_context_dyn(const ScrDyn *opts /*borrowed*/)
       c->has_ca = true;
     }
   }
+  scr_dyn_release(ecdh);
   scr_str_release(pass);
   scr_bytes_release(auth.ca);
   scr_bytes_release(cert);
@@ -6896,8 +6915,10 @@ ScrNetServer *scr_tls_create_server_dyn(const ScrDyn *opts /*borrowed*/,
   ScrTlsClientAuth auth = {0};
   char **alpn = NULL;
   ScrNetServer *s = NULL;
+  ScrDyn *ecdh = NULL;
   if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "tls.createServer")) goto done;
-  if (!scr_tls_srv_opts_walk_ex(opts, "tls.createServer", &cert, &key, NULL, true, true, &auth))
+  if (!scr_tls_srv_opts_walk_ex(opts, "tls.createServer", &cert, &key, NULL, true, true, &auth,
+                                &ecdh))
     goto done;
   /* The Server constructor converts ALPNProtocols after the secure
    * context validates (Node's order). */
@@ -6908,11 +6929,12 @@ ScrNetServer *scr_tls_create_server_dyn(const ScrDyn *opts /*borrowed*/,
                                  min_version, max_version, NULL, NULL, &auth);
   handler = NULL;
   alpn = NULL;
-  if (s != NULL && !scr_tls_srv_apply_ecdh_curve(s, opts)) {
+  if (s != NULL && !scr_tls_srv_apply_ecdh_curve(s, ecdh)) {
     scr_net_server_release(s);
     s = NULL;
   }
 done:
+  scr_dyn_release(ecdh);
   scr_bytes_release(cert);
   scr_bytes_release(key);
   scr_bytes_release(auth.ca);
@@ -7083,6 +7105,7 @@ ScrNetServer *scr_https_create_server_dyn(const ScrDyn *opts /*borrowed*/,
   ScrHttpsHttpOpts http;
   memset(&http, 0, sizeof http);
   ScrNetServer *s = NULL;
+  ScrDyn *ecdh = NULL;
   if (opts != NULL && opts->kind == SCR_DYN_TYPED_REF) {
     plain = scr_dyn_typed_ref_materialize(opts);
     if (plain == NULL) goto done;
@@ -7093,7 +7116,7 @@ ScrNetServer *scr_https_create_server_dyn(const ScrDyn *opts /*borrowed*/,
   int min_version = 12, max_version = 13;
   if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "https.createServer")) goto done;
   if (!scr_tls_srv_opts_walk_ex(opts, "https.createServer", &cert, &key, NULL, false, true,
-                                &auth))
+                                &auth, &ecdh))
     goto done;
   if (!scr_tls_versions_available(min_version, max_version)) {
     scr_tls_opt_fence("https.createServer", "maxVersion",
@@ -7104,12 +7127,13 @@ ScrNetServer *scr_https_create_server_dyn(const ScrDyn *opts /*borrowed*/,
                                     (const char *)key->data, key->len, handler, fn, &auth,
                                     min_version, max_version);
   handler = NULL;
-  if (s != NULL && !scr_tls_srv_apply_ecdh_curve(s, opts)) {
+  if (s != NULL && !scr_tls_srv_apply_ecdh_curve(s, ecdh)) {
     scr_net_server_release(s);
     s = NULL;
   }
   if (s != NULL && has_http) scr_https_apply_http_options(s, &http);
 done:
+  scr_dyn_release(ecdh);
   scr_https_release_http_options(&http);
   scr_dyn_release(plain);
   scr_bytes_release(auth.ca);
@@ -7254,6 +7278,18 @@ void scr_tls_server_set_secure_context(ScrNetServer *server, const ScrDyn *optio
   s->default_ctx = c;
   /* New connections use the replacement context's version bounds. */
   (void)scr_tls_conf_versions(&s->conf, c->min_version, c->max_version);
+  /* Node builds a fresh SSL_CTX from these options, so the group list is the
+   * new context's: its ecdhCurve, or the default order when it carries none. */
+  free(s->groups.asked);
+  s->groups.asked = NULL;
+  if (c->groups.asked != NULL) {
+    size_t n = 0;
+    while (c->groups.asked[n] != 0) n++;
+    s->groups.asked = malloc((n + 1) * sizeof *s->groups.asked);
+    if (s->groups.asked == NULL) scr_tls_oom();
+    memcpy(s->groups.asked, c->groups.asked, (n + 1) * sizeof *s->groups.asked);
+  }
+  scr_tls_groups_install(&s->conf, &s->groups);
   mbedtls_ssl_conf_cert_cb(&s->conf, &scr_tls_f_cert);
 }
 
@@ -7344,6 +7380,7 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
   ScrBytes *cert = NULL, *key = NULL;
   ScrTlsClientAuth auth = {.request = false, .reject = false, .ca = NULL};
   char **alpn = NULL;
+  ScrDyn *ecdh = NULL;
   ScrTlsSrv *srv = NULL;
   ScrNetSocket *t = NULL;
   for (size_t i = 0; record != NULL && i < scr_dyn_obj_count(record); i++) {
@@ -7375,13 +7412,15 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
                       "Node starts no handshake for a client-mode TLSSocket; tls.connect({ socket }) runs the client handshake over an open socket");
     goto done;
   }
+  /* A client-mode socket's options are not read past this point. */
   /* Node serves a secureContext as it is: the record's cert, key and
    * other context options are not read then. The socket's own options
    * still apply, so the ones without a lowering fence either way:
    * requestCert lowers with cert and key, whose ca the walk reads. */
   if (ctx == NULL) {
     if (!scr_tls_versions_dyn(record, &min_version, &max_version, api)) goto done;
-    if (!scr_tls_srv_opts_walk_ex(record, api, &cert, &key, NULL, true, true, &auth)) goto done;
+    if (!scr_tls_srv_opts_walk_ex(record, api, &cert, &key, NULL, true, true, &auth, &ecdh))
+      goto done;
     /* a standalone socket requires a certificate only for a truthy
      * rejectUnauthorized (null, 0, '' and false all allow); tls.Server's
      * true default does not apply. The walk read the member through
@@ -7400,7 +7439,7 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
   srv->standalone = true;
   /* a context brought its own list (scr_tls_srv_from_ctx); a record's
    * ecdhCurve applies to the config this socket builds */
-  if (ctx == NULL && !scr_tls_srv_apply_groups(srv, record)) {
+  if (ctx == NULL && !scr_tls_srv_apply_groups(srv, ecdh)) {
     scr_tls_srv_release(srv);
     srv = NULL;
     goto done;
@@ -7447,6 +7486,7 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
   scr_net_sock_set_transport(t, &SCR_TLS_OPS, ts);
   scr_net_sock_adopt_start(t);
 done:
+  scr_dyn_release(ecdh);
   scr_bytes_release(cert);
   scr_bytes_release(key);
   scr_bytes_release(auth.ca);

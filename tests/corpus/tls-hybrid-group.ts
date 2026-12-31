@@ -57,6 +57,27 @@ function handshake(
   });
 }
 
+/* A server whose options carry ecdhCurve the way Node reads it: an accessor
+ * runs, and a documented option inherited from the record's prototype
+ * counts. */
+function serveOptions(options: Record<string, unknown>, label: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const server = tls.createServer(options, (socket: tls.TLSSocket) => socket.end());
+    server.listen(0, "127.0.0.1", () => {
+      const port = (server.address() as { port: number }).port;
+      const client = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }, () => {
+        console.log(label, client.getProtocol(), ephemeral(client));
+        client.end();
+      });
+      client.on("data", () => {});
+      client.on("error", (err: NodeJS.ErrnoException) => {
+        console.log(label, "error", err.code ?? "error");
+      });
+      client.on("close", () => server.close(() => resolve()));
+    });
+  });
+}
+
 await handshake({}, {}, "default");
 await handshake({}, { ecdhCurve: "X25519MLKEM768" }, "hybrid asked");
 await handshake({}, { ecdhCurve: "X25519" }, "x25519");
@@ -68,3 +89,50 @@ try {
 } catch (err) {
   console.log("bad name", (err as NodeJS.ErrnoException).code ?? "error");
 }
+
+const getterOptions: Record<string, unknown> = {
+  key,
+  cert,
+  get ecdhCurve(): string {
+    return "X25519";
+  },
+};
+await serveOptions(getterOptions, "accessor ecdhCurve");
+
+const prototype: Record<string, unknown> = { ecdhCurve: "P-256" };
+const inherited = Object.create(prototype) as Record<string, unknown>;
+inherited["key"] = key;
+inherited["cert"] = cert;
+await serveOptions(inherited, "inherited ecdhCurve");
+
+/* server.setSecureContext(options) builds a fresh context in Node, so the
+ * group list is the new options' one — and the default order again when they
+ * carry no ecdhCurve. */
+function connectOnce(port: number, label: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const client = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }, () => {
+      console.log(label, client.getProtocol(), ephemeral(client));
+      client.end();
+    });
+    client.on("data", () => {});
+    client.on("error", (err: NodeJS.ErrnoException) => {
+      console.log(label, "error", err.code ?? "error");
+    });
+    client.on("close", () => resolve());
+  });
+}
+
+await new Promise<void>((resolve) => {
+  const server = tls.createServer({ key, cert }, (socket) => socket.end());
+  server.listen(0, "127.0.0.1", () => {
+    const port = (server.address() as { port: number }).port;
+    void (async () => {
+      await connectOnce(port, "setSecureContext default");
+      server.setSecureContext({ key, cert, ecdhCurve: "P-256" });
+      await connectOnce(port, "setSecureContext p256");
+      server.setSecureContext({ key, cert });
+      await connectOnce(port, "setSecureContext cleared");
+      server.close(() => resolve());
+    })();
+  });
+});

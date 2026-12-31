@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-generic-subclass-of-generic-class.js"
+ ],
+ "diags": []
+}

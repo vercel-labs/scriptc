@@ -246,6 +246,9 @@
 #define MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1       0x001C
 #define MBEDTLS_SSL_IANA_TLS_GROUP_X25519        0x001D
 #define MBEDTLS_SSL_IANA_TLS_GROUP_X448          0x001E
+/* scriptc: the X25519MLKEM768 hybrid group of draft-ietf-tls-ecdhe-mlkem,
+ * negotiated by TLS 1.3 only. */
+#define MBEDTLS_SSL_IANA_TLS_GROUP_X25519MLKEM768 0x11EC
 /* Finite Field Groups (DHE) */
 #define MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE2048     0x0100
 #define MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE3072     0x0101

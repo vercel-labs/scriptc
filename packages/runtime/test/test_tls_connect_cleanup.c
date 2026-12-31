@@ -26,6 +26,27 @@ const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks = NULL;
  * compiled with (scr_closure.c); scr_console.c declares it the same way. */
 long scr_closure_live_count(void);
 
+/* The option walks never start a key exchange, so the ML-KEM half of TLS
+ * 1.3's X25519MLKEM768 group (scr_tls_hybrid.c, over the vendored mlkem-native
+ * archive) is linked out and answered here. */
+int scr_tls_mlkem768_keypair(unsigned char *ek, unsigned char *sk) {
+  (void)ek;
+  (void)sk;
+  return -1;
+}
+int scr_tls_mlkem768_encaps(unsigned char *ct, unsigned char *ss, const unsigned char *ek) {
+  (void)ct;
+  (void)ss;
+  (void)ek;
+  return -1;
+}
+int scr_tls_mlkem768_decaps(unsigned char *ss, const unsigned char *ct, const unsigned char *sk) {
+  (void)ss;
+  (void)ct;
+  (void)sk;
+  return -1;
+}
+
 static long total = 0, failed = 0;
 
 static void check(bool ok, const char *what) {

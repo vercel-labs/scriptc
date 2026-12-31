@@ -960,7 +960,16 @@ static int ssl_tls13_parse_key_shares_ext(mbedtls_ssl_context *ssl,
         /*
          * ECDHE and FFDHE groups are supported
          */
-        if (mbedtls_ssl_tls13_named_group_is_ecdhe(group) ||
+        if (mbedtls_ssl_tls13_named_group_is_hybrid(group)) {
+            MBEDTLS_SSL_DEBUG_MSG(2, ("hybrid group: %s (%04x)",
+                                      mbedtls_ssl_named_group_to_str(group),
+                                      group));
+            ret = mbedtls_ssl_tls13_read_public_x25519mlkem768_share(
+                ssl, key_exchange - 2, key_exchange_len + 2);
+            if (ret != 0) {
+                return ret;
+            }
+        } else if (mbedtls_ssl_tls13_named_group_is_ecdhe(group) ||
             mbedtls_ssl_tls13_named_group_is_ffdh(group)) {
             MBEDTLS_SSL_DEBUG_MSG(2, ("ECDH/FFDH group: %s (%04x)",
                                       mbedtls_ssl_named_group_to_str(group),
@@ -2101,7 +2110,16 @@ static int ssl_tls13_generate_and_write_key_share(mbedtls_ssl_context *ssl,
     *out_len = 0;
 
 #if defined(MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED)
-    if (mbedtls_ssl_tls13_named_group_is_ecdhe(named_group) ||
+    if (mbedtls_ssl_tls13_named_group_is_hybrid(named_group)) {
+        ret = mbedtls_ssl_tls13_generate_and_write_x25519mlkem768_key_exchange(
+            ssl, buf, end, out_len);
+        if (ret != 0) {
+            MBEDTLS_SSL_DEBUG_RET(
+                1, "mbedtls_ssl_tls13_generate_and_write_x25519mlkem768_key_exchange",
+                ret);
+            return ret;
+        }
+    } else if (mbedtls_ssl_tls13_named_group_is_ecdhe(named_group) ||
         mbedtls_ssl_tls13_named_group_is_ffdh(named_group)) {
         ret = mbedtls_ssl_tls13_generate_and_write_xxdh_key_exchange(
             ssl, named_group, buf, end, out_len);
@@ -2228,6 +2246,10 @@ static int ssl_tls13_write_hrr_key_share_ext(mbedtls_ssl_context *ssl,
 
     if (selected_group == 0) {
         MBEDTLS_SSL_DEBUG_MSG(1, ("no matching named group found"));
+        /* scriptc: OpenSSL answers a hello with no group in common with a
+         * fatal handshake_failure alert, and a peer reports that alert. */
+        MBEDTLS_SSL_PEND_FATAL_ALERT(MBEDTLS_SSL_ALERT_MSG_HANDSHAKE_FAILURE,
+                                     MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE);
         return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
     }
 

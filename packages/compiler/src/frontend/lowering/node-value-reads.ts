@@ -50,8 +50,8 @@ import {
   processMemberNeedsIpc,
   type NodeValueKind,
 } from "./node-values.js";
-import { builtinFenceHintOf, stdlibGlobalNameOf } from "./surfaces.js";
-import { isGlobalMember, jsGlobalValueByName } from "./global-values.js";
+import { builtinFenceHintOf, identifierReadSymbol, stdlibGlobalNameOf } from "./surfaces.js";
+import { isGlobalMember, jsGlobalValueByName, storedAt } from "./global-values.js";
 
 /** A bare read of the global `name`, or `globalThis.name`. `property` is
  * the second spelling: a name Node does not define reads undefined there
@@ -175,7 +175,7 @@ export function storedGlobalValue(
   // carry the object.
   return nodeGlobalObjectMembers(name) !== undefined &&
     (readStored || programReadsGlobalValue(lowerer, name))
-    ? nodeObjectValue(lowerer, name, node, loc)
+    ? nodeObjectValue(lowerer, name, node, loc, readStored)
     : null;
 }
 
@@ -222,6 +222,123 @@ function programReadsGlobalValue(lowerer: Lowerer, name: string): boolean {
   return found;
 }
 
+/** Whether the program indexes a value that holds the Node global object
+ * `name`, by a key that can name the builtin loader, or lets such a value
+ * escape to code the compiler does not follow.
+ *
+ * A `const` the compiler follows keeps the object as a table and nothing
+ * more, which is what a module that reads `globalThis.process` and some of
+ * its members by name needs (issue #5649). A read by a key the compiler
+ * cannot resolve (`held[key]`), by the loader's own name
+ * (`held.getBuiltinModule`, `held["getBuiltinModule"]`), and a value that
+ * leaves through an argument, a return, a mutable binding or a container can
+ * hand the loader a module id no one resolved, so the loader's module table
+ * keeps every unhostable member's build-time diagnostic
+ * (lower-builtin-values.ts's settleLoaderSpeculation). A literal member that
+ * is not the loader (`held.cwd`, `typeof held.platform`) answers nothing the
+ * target cannot host and does not count. */
+function programIndexesNodeObject(lowerer: Lowerer, name: string): boolean {
+  const cached = lowerer.nodeObjectIndexes.get(name);
+  if (cached !== undefined) return cached;
+  // The walk below reads bindings the sources declare; an answer computed
+  // from the same sources cannot depend on it, so a false entry also stops a
+  // re-entry from looping.
+  lowerer.nodeObjectIndexes.set(name, false);
+  const modules = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
+  let found = false;
+  for (const sf of modules) {
+    if (found) break;
+    if (!isJsSourceFile(sf)) continue;
+    const aliases = nodeObjectAliases(lowerer, sf, name);
+    if (aliases.size === 0) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isIdentifier(node) || !readsAlias(lowerer, aliases, node)) return undefined;
+      if (isBindingName(node)) return undefined;
+      if (!holdsLoaderOrEscapes(node)) return undefined;
+      found = true;
+      return "stop";
+    });
+  }
+  lowerer.nodeObjectIndexes.set(name, found);
+  return found;
+}
+
+/** The bindings of one JavaScript source that hold the Node global object
+ * `name`, by the name each is spelled with: a `const`, `let` or `var`
+ * initialized with the global object or with one of these bindings (`const
+ * root = globalThis; const process = root.process` resolves the second step
+ * through stdlibGlobalNameOf). The answer grows to a fixpoint, so an alias
+ * of an alias counts.
+ *
+ * Each entry holds the binding's symbol, not just its name: a property name
+ * (`{ process: 1 }`) or a binding that shadows the alias in another scope is
+ * a different symbol, and reading it neither holds the object nor samples
+ * the loader. */
+function nodeObjectAliases(
+  lowerer: Lowerer,
+  sf: ts.SourceFile,
+  name: string,
+): Map<string, ReadonlySet<ts.Symbol>> {
+  const aliases = new Map<string, Set<ts.Symbol>>();
+  for (;;) {
+    let grew = false;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name)) return undefined;
+      const initializer = node.initializer;
+      if (initializer === undefined) return undefined;
+      const symbol = lowerer.checker.getSymbolAtLocation(node.name);
+      if (symbol === undefined || aliases.get(node.name.text)?.has(symbol) === true)
+        return undefined;
+      let read: ts.Expression = initializer;
+      while (ts.isParenthesizedExpression(read)) read = read.expression;
+      const holds =
+        stdlibGlobalNameOf(lowerer, read) === name ||
+        (ts.isIdentifier(read) && readsAlias(lowerer, aliases, read));
+      if (!holds) return undefined;
+      const bound = aliases.get(node.name.text) ?? new Set<ts.Symbol>();
+      bound.add(symbol);
+      aliases.set(node.name.text, bound);
+      grew = true;
+      return undefined;
+    });
+    if (!grew) return aliases;
+  }
+}
+
+/** Whether the identifier `read` reads a binding the aliases hold: the
+ * symbol it resolves to is one the same name's declarations bound. */
+function readsAlias(
+  lowerer: Lowerer,
+  aliases: ReadonlyMap<string, ReadonlySet<ts.Symbol>>,
+  read: ts.Identifier,
+): boolean {
+  const bound = aliases.get(read.text);
+  if (bound === undefined) return false;
+  const symbol = identifierReadSymbol(lowerer, read);
+  return symbol !== undefined && bound.has(symbol);
+}
+
+/** Whether the identifier is a name a declaration binds, not a read of it. */
+function isBindingName(node: ts.Node): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return false;
+  if (ts.isVariableDeclaration(parent) || ts.isParameter(parent)) return parent.name === node;
+  if (ts.isBindingElement(parent)) return parent.name === node;
+  return (
+    (ts.isFunctionDeclaration(parent) || ts.isClassDeclaration(parent)) && parent.name === node
+  );
+}
+
+/** Whether a read of a value holding a Node global object names the loader
+ * or leaves the compiler's sight: an element read by a key it cannot
+ * resolve, the loader's own name under a literal key, or a value that goes
+ * on to an argument, a return, a mutable binding or a container. */
+function holdsLoaderOrEscapes(reference: ts.Identifier): boolean {
+  const member = receiverOfMember(reference);
+  if (member !== null) return member === "[…]" || member === "getBuiltinModule";
+  return storedAt(reference);
+}
+
 /** The value of a Node global object native code has no object for
  * (`process`, `performance`): one object per program, built on first read,
  * that has every member Node's object has. A function member is its real
@@ -242,9 +359,32 @@ function programReadsGlobalValue(lowerer: Lowerer, name: string): boolean {
  * object does not have reads undefined, and nothing the object cannot
  * answer is answered wrongly. The spelled members (`process.argv`, `performance.now()`)
  * never come here: they are lowered where they are written. */
-function nodeObjectValue(lowerer: Lowerer, name: string, node: ts.Node, loc: SrcLoc): IrExpr {
+function nodeObjectValue(
+  lowerer: Lowerer,
+  name: string,
+  node: ts.Node,
+  loc: SrcLoc,
+  stored = false,
+): IrExpr {
+  // An object the program stores leaves the compiler's sight (an argument, a
+  // return, a mutable binding, a container, a read off a value that can be
+  // the global object): whatever it does with it next can name a member by a
+  // key only the run time knows, so the loader its census keeps must keep its
+  // build-time diagnostics (lower-builtin-values.ts's settleLoaderSpeculation).
+  // The same holds for a program that indexes a value holding the object by a
+  // key that can name the loader, and for one that lets such a value escape
+  // (programIndexesNodeObject). A table entry of the global lookup, whose node
+  // is the module, and a const the compiler follows reach the loader only
+  // where the source spells it or indexes it.
+  if (
+    stored ||
+    (!ts.isSourceFile(node) && storedAt(node)) ||
+    programIndexesNodeObject(lowerer, name)
+  )
+    lowerer.nodeObjectsStored.add(name);
   const helper = `%builtin.object.${name}`;
   if (lowerer.liftedFnNamed(helper) === undefined) defineNodeObject(lowerer, name, helper, node);
+  lowerer.nodeObjectTables.add(helper);
   lowerer.noteEdge(helper);
   return { kind: "call", callee: helper, args: [], type: DYN, loc };
 }

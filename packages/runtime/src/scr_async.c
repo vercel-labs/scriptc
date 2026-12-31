@@ -4552,6 +4552,9 @@ void scr_gen_coro_finish(ScrFiber *self) {
   scr_fiber_finish(self);
 }
 
+/* A native stackless body's await, whose settled arm may continue in place:
+ * resumed by the loop's drain with nothing else queued, this body is the very
+ * next job either way. */
 static bool scr_coro_hop_needed(ScrFiber *self) {
   if (self->return_to == &scr_loop_ctx && SCR_READY_IDLE() &&
       !__builtin_expect(scr_async_hook_ops != NULL, 0))

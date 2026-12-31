@@ -16,7 +16,16 @@
  * operation is defined for all inputs.
  */
 import { InternalCompilerError } from "../../errors.js";
+import type { IrExpr } from "../../ir/ir.js";
+import { SCR_ARR_FIELD } from "./common.js";
 import type { ExprOf, LibCallExpr, LlValue, LlvmEmitterContext } from "./expr-context.js";
+import { inlineFieldTail } from "./inline-arrays.js";
+import {
+  STRING_CHAR_CODE_AT_DECL,
+  STRING_CHAR_CODE_AT_I64_MARKER,
+  STRING_UTF16_LEN_DECL,
+  STRING_UTF16_LEN_I64_MARKER,
+} from "./string-reads.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 
 /** INT64_MIN as LLVM prints it. */
@@ -197,6 +206,97 @@ export function emitNativeIntUnary(host: LlvmEmitterContext, e: ExprOf<"unary">)
   return { name: t, type: e.type };
 }
 
+/** Unwrap `int.i64ToF64(x)` when converting a signed native integer index to
+ * double only to pass it to an integer-indexed string read. */
+function unwrapSignedIntAsF64(e: IrExpr): IrExpr | null {
+  if (e.kind === "libCall" && e.fn === "int.i64ToF64" && e.args.length === 1) {
+    return e.args[0]!;
+  }
+  return null;
+}
+
+/** Direct i64/u64 lowering for `int.f64ToI64`/`int.f64ToU64` applied to
+ * non-negative integer-producing container intrinsics (`arr.length`,
+ * `str.length`, `str.charCodeAt`), avoiding double round-trips and
+ * saturating float-to-int conversions. */
+function emitDirectF64ToInt(
+  host: LlvmEmitterContext,
+  inner: IrExpr,
+  outType: LibCallExpr["type"],
+): LlValue | null {
+  const B = host.B;
+  if (
+    inner.kind === "arrIntrinsic" &&
+    inner.method === "length" &&
+    inner.args.length === 0 &&
+    inner.receiver.type.kind === "array"
+  ) {
+    // Streamed split arrays and inline array fields have no %ScrArr header;
+    // delegate them to emitArrIntrinsic's virtual-container paths.
+    if (
+      inner.receiver.kind === "varRef" &&
+      host.privateSplitLocals.has(inner.receiver.localId) &&
+      host.storedSplits.has(inner.receiver.localId)
+    )
+      return null;
+    if (
+      inner.receiver.kind === "fieldGet" &&
+      inlineFieldTail(host, inner.receiver.className, inner.receiver.field) !== undefined
+    )
+      return null;
+    const r = host.emitReadReceiver(inner.receiver);
+    const lenPtr = B.tmp(),
+      len32 = B.tmp(),
+      len64 = B.tmp();
+    B.line(
+      `${lenPtr} = getelementptr inbounds %ScrArr, ptr ${r.name}, i32 0, i32 ${SCR_ARR_FIELD.len}`,
+    );
+    host.markMemoryPointer(lenPtr, "array:header");
+    B.line(`${len32} = load i32, ptr ${lenPtr}${host.fieldAliasAttachment(lenPtr)}`);
+    B.line(`${len64} = zext i32 ${len32} to i64`);
+    return { name: len64, type: outType };
+  }
+  if (inner.kind === "strIntrinsic" && inner.method === "length" && inner.args.length === 0) {
+    // Suffix string cursors and scalar string slices track their virtual view
+    // separately from the base %ScrStr header; delegate them to emitStrIntrinsic.
+    if (
+      inner.receiver.kind === "varRef" &&
+      (host.stringCursors.has(inner.receiver.localId) ||
+        host.stringSlices.has(inner.receiver.localId))
+    )
+      return null;
+    const cachedLen = host.stringLengthReads.get(inner);
+    if (cachedLen !== undefined) return { name: cachedLen, type: outType };
+    const r = host.emitReadReceiver(inner.receiver);
+    host.declare(STRING_UTF16_LEN_DECL);
+    host.declare(STRING_UTF16_LEN_I64_MARKER);
+    host.declare(`declare i64 @llvm.fptosi.sat.i64.f64(double)`);
+    const t = B.tmp();
+    B.line(`${t} = call i64 @sc_str_utf16_len_i64(ptr ${r.name})`);
+    return { name: t, type: outType };
+  }
+  if (inner.kind === "strIntrinsic" && inner.method === "charCodeAt" && inner.args.length === 1) {
+    if (
+      inner.receiver.kind === "varRef" &&
+      (host.stringCursors.has(inner.receiver.localId) ||
+        host.stringSlices.has(inner.receiver.localId))
+    )
+      return null;
+    const idxExpr = unwrapSignedIntAsF64(inner.args[0]!);
+    if (idxExpr !== null && idxExpr.type.kind === "i64") {
+      const r = host.emitStableReceiver(inner.receiver, [idxExpr]);
+      const idx = host.emitExpr(idxExpr);
+      host.declare(STRING_CHAR_CODE_AT_DECL);
+      host.declare(STRING_CHAR_CODE_AT_I64_MARKER);
+      host.declare(`declare i64 @llvm.fptosi.sat.i64.f64(double)`);
+      const t = B.tmp();
+      B.line(`${t} = call i64 @sc_str_char_code_at_i64(ptr ${r.name}, i64 ${idx.name})`);
+      return { name: t, type: outType };
+    }
+  }
+  return null;
+}
+
 /** The int.* conversions that are pure register operations. Returns null for
  * the calls that go through a runtime symbol (BigInt and text conversion),
  * which the generic library-call path emits from LIB_FN_SYMS. */
@@ -221,6 +321,8 @@ export function emitNativeIntLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       return { name: t, type: e.type };
     }
     case "int.f64ToI64": {
+      const direct = emitDirectF64ToInt(host, e.args[0]!, e.type);
+      if (direct !== null) return direct;
       const x = arg();
       host.declare(`declare i64 @llvm.fptosi.sat.i64.f64(double)`);
       const t = B.tmp();
@@ -228,6 +330,8 @@ export function emitNativeIntLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       return { name: t, type: e.type };
     }
     case "int.f64ToU64": {
+      const direct = emitDirectF64ToInt(host, e.args[0]!, e.type);
+      if (direct !== null) return direct;
       const x = arg();
       host.declare(`declare i64 @llvm.fptoui.sat.i64.f64(double)`);
       const t = B.tmp();

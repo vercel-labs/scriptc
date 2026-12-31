@@ -41,6 +41,9 @@ const READ_CALL_ATTRS = "cold nocallback nounwind willreturn";
 /** Requests the integer-index helper below; an LLVM comment line among the
  * declarations, so it never declares anything itself. */
 export const STRING_CHAR_CODE_AT_INT_MARKER = "; uses @sc_str_char_code_at_int";
+export const STRING_UTF16_LEN_I64_MARKER = "; uses @sc_str_utf16_len_i64";
+export const STRING_CHAR_CODE_AT_I64_MARKER = "; uses @sc_str_char_code_at_i64";
+export const STRING_FROM_CHAR_CODE_ASCII_MARKER = "; uses @sc_str_from_char_code_ascii";
 export const STRING_CHAR_AT_DECL = "declare ptr @scr_str_char_at(ptr, double)";
 /** Requests the integer-index charAt helper, as the marker above does. */
 export const STRING_CHAR_AT_INT_MARKER = "; uses @sc_str_char_at_int";
@@ -399,6 +402,110 @@ export const STRING_READ_HELPERS: readonly StringReadHelper[] = [
       `slow:`,
       `  %d = sitofp i64 %i to double`,
       `  %r = call ptr @scr_str_char_at(ptr %s, double %d) ${READ_CALL_ATTRS}`,
+      `  ret ptr %r`,
+      `}`,
+    ],
+  },
+  {
+    // Direct i64 UTF-16 length for proven-ASCII strings without a double
+    // round-trip or saturating float-to-int conversion.
+    decl: STRING_UTF16_LEN_I64_MARKER,
+    define: (sz, attrs, scan) => [
+      `define internal i64 @sc_str_utf16_len_i64(ptr %s) ${attrs} {`,
+      `entry:`,
+      ...asciiTest(),
+      `  br i1 %ascii, label %fast, label %${scan ? "wide" : "slow"}`,
+      `fast:`,
+      ...loadLength(sz),
+      ...(sz === "i64"
+        ? [`  ret i64 %len`]
+        : [`  %len64 = zext ${sz} %len to i64`, `  ret i64 %len64`]),
+      ...(scan
+        ? [`wide:`, ...scanTest(sz, "scan.len", "slow"), `scan.len:`, `  ret i64 %scan.n`]
+        : []),
+      `slow:`,
+      `  %d = call double @scr_str_utf16_len(ptr %s) ${LENGTH_CALL_ATTRS}`,
+      `  %r = call i64 @llvm.fptosi.sat.i64.f64(double %d)`,
+      `  ret i64 %r`,
+      `}`,
+    ],
+  },
+  {
+    // Direct i64 charCodeAt for proven-ASCII strings with an i64 index.
+    // Non-ASCII strings and out-of-range indices defer to the runtime so
+    // surrogate halves and NaN -> 0 saturation stay bit-exact.
+    decl: STRING_CHAR_CODE_AT_I64_MARKER,
+    define: (sz, attrs, scan) => [
+      `define internal i64 @sc_str_char_code_at_i64(ptr %s, i64 %i) ${attrs} {`,
+      `entry:`,
+      ...asciiTest(),
+      `  br i1 %ascii, label %bounds, label %${scan ? "wide" : "slow"}`,
+      `bounds:`,
+      ...loadLength(sz),
+      ...(sz === "i64" ? [] : [`  %len64 = zext ${sz} %len to i64`]),
+      `  %ok = icmp ult i64 %i, ${sz === "i64" ? "%len" : "%len64"}`,
+      `  br i1 %ok, label %read, label %slow`,
+      `read:`,
+      `  %data = getelementptr inbounds %ScrStr, ptr %s, i32 1`,
+      `  %p = getelementptr inbounds i8, ptr %data, i64 %i`,
+      `  %byte = load i8, ptr %p`,
+      `  %code = zext i8 %byte to i64`,
+      `  ret i64 %code`,
+      ...(scan
+        ? [
+            `wide:`,
+            ...scanTest(sz, "scan.bounds", "slow"),
+            `scan.bounds:`,
+            `  %scan.ok = icmp ult i64 %i, %scan.n`,
+            `  br i1 %scan.ok, label %scan.read, label %slow`,
+            `scan.read:`,
+            `  %scan.p = getelementptr inbounds i16, ptr %scan.units, i64 %i`,
+            `  %scan.unit = load i16, ptr %scan.p`,
+            `  %scan.c = zext i16 %scan.unit to i64`,
+            `  ret i64 %scan.c`,
+          ]
+        : []),
+      `slow:`,
+      `  %d = sitofp i64 %i to double`,
+      `  %v = call double @scr_str_char_code_at(ptr %s, double %d) ${READ_CALL_ATTRS}`,
+      `  %r = call i64 @llvm.fptosi.sat.i64.f64(double %v)`,
+      `  ret i64 %r`,
+      `}`,
+    ],
+  },
+  {
+    // Immortal ASCII fast path for String.fromCharCode on exact ASCII codes
+    // 0..127. Any other value falls back to @scr_str_from_char_code_one so
+    // ToUint16(double) semantics remain exact for all inputs. Requested
+    // together with STRING_CHAR_AT_DECL, which defines @sc_ascii_chars.
+    decl: STRING_FROM_CHAR_CODE_ASCII_MARKER,
+    define: (sz, attrs) => [
+      `define internal ptr @sc_str_from_char_code_i64(i64 %code) ${attrs} {`,
+      `entry:`,
+      `  %ascii = icmp ult i64 %code, 128`,
+      `  br i1 %ascii, label %fast, label %slow`,
+      `fast:`,
+      `  %char = getelementptr inbounds [128 x { ${sz}, ${sz}, ${sz}, [2 x i8] }], ptr @sc_ascii_chars, i64 0, i64 %code`,
+      `  ret ptr %char`,
+      `slow:`,
+      `  %d = sitofp i64 %code to double`,
+      `  %r = call ptr @scr_str_from_char_code_one(double %d) ${READ_CALL_ATTRS}`,
+      `  ret ptr %r`,
+      `}`,
+      `define internal ptr @sc_str_from_char_code_f64(double %code) ${attrs} {`,
+      `entry:`,
+      `  %raw = fptosi double %code to i64`,
+      `  %c = freeze i64 %raw`,
+      `  %back = sitofp i64 %c to double`,
+      `  %exact = fcmp oeq double %back, %code`,
+      `  %in = icmp ult i64 %c, 128`,
+      `  %ascii = and i1 %exact, %in`,
+      `  br i1 %ascii, label %fast, label %slow`,
+      `fast:`,
+      `  %char = getelementptr inbounds [128 x { ${sz}, ${sz}, ${sz}, [2 x i8] }], ptr @sc_ascii_chars, i64 0, i64 %c`,
+      `  ret ptr %char`,
+      `slow:`,
+      `  %r = call ptr @scr_str_from_char_code_one(double %code) ${READ_CALL_ATTRS}`,
       `  ret ptr %r`,
       `}`,
     ],

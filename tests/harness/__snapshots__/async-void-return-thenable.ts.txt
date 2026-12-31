@@ -1,0 +1,27 @@
+async-void-return-thenable.ts:16:10 - error SC1090: returning a thenable 'Flush' from an async function (Node settles the function's promise through the value's then method, which has no lowering here — return a promise instead, e.g. `new Promise((resolve, reject) => value.then(resolve, reject))`) is not supported yet
+
+  15 | async function close(): Promise<void> {
+  16 |   return new Flush();
+     |          ^~~~~~~~~~~
+  17 | }
+
+async-void-return-thenable.ts:19:45 - error SC1090: returning a thenable 'Flush' from an async function (Node settles the function's promise through the value's then method, which has no lowering here — return a promise instead, e.g. `new Promise((resolve, reject) => value.then(resolve, reject))`) is not supported yet
+
+  18 | 
+  19 | const viaArrow = async (): Promise<void> => new Flush();
+     |                                             ^~~~~~~~~~~
+  20 | 
+
+async-void-return-thenable.ts:21:74 - error SC1090: returning a thenable 'Flush' from an async function (Node settles the function's promise through the value's then method, which has no lowering here — return a promise instead, e.g. `new Promise((resolve, reject) => value.then(resolve, reject))`) is not supported yet
+
+  20 | 
+  21 | const viaConditional = async (dirty: boolean): Promise<void> => (dirty ? new Flush() : undefined);
+     |                                                                          ^~~~~~~~~~~
+  22 | 
+
+async-void-return-thenable.ts:25:10 - error SC1090: returning a thenable 'Flush' from an async function (Node settles the function's promise through the value's then method, which has no lowering here — return a promise instead, e.g. `new Promise((resolve, reject) => value.then(resolve, reject))`) is not supported yet
+
+  24 |   yield 1;
+  25 |   return new Flush();
+     |          ^~~~~~~~~~~
+  26 | }

@@ -684,15 +684,25 @@ export function lowerLambda(
               }),
             ];
           } else if (ts.isVoidExpression(stripped) || ts.isConditionalExpression(stripped)) {
-            body = [lowerer.lowerExprStatement(stripped)];
+            body = [
+              lowerer.lowerExprStatement(
+                stripped,
+                isAsync ? (arm) => lowerer.voidBodyReturn(arm) : undefined,
+              ),
+            ];
           } else {
             const value = lowerer.lowerExpr(bodyExpr);
+            if (isAsync) lowerer.refuseReturnedThenable(bodyExpr, value);
             // `async () => p` with a void result still resolves the
             // function's promise with p (its settlement, rejections included);
-            // a maybe-promise value adopts only its promise arm.
-            const flattened = isAsync ? lowerer.maybePromiseReturn(bodyExpr, value, VOID) : null;
-            body = flattened
-              ? [flattened]
+            // a maybe-promise value adopts only its promise arm, and an untyped
+            // one adopts the promise it holds at run time.
+            const adopted = isAsync
+              ? (lowerer.maybePromiseReturn(bodyExpr, value, VOID) ??
+                lowerer.dynamicReturnStmt(bodyExpr, value, VOID, locOf(node.body!)))
+              : null;
+            body = adopted
+              ? [adopted]
               : value.kind === "unitLit"
                 ? []
                 : isAsync && value.type.kind === "promise"

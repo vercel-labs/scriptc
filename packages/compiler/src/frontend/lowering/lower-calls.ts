@@ -10322,8 +10322,14 @@ export function lowerPromiseMethodCall(
       } else if (handlerCall.type.kind === "promise" && R.kind !== "promise") {
         body.push(lowerer.adoptingReturn(handlerCall, R, (e) => lowerer.coerceInto(call, e, R)));
       } else if (R.kind === "void") {
-        body.push({ kind: "exprStmt", expr: handlerCall, loc });
-        body.push({ kind: "return", value: null, loc });
+        // An untyped result may be a promise, which the result settles with.
+        const dynamic = lowerer.dynamicReturnStmt(call, handlerCall, R, loc);
+        if (dynamic) {
+          body.push(dynamic);
+        } else {
+          body.push({ kind: "exprStmt", expr: handlerCall, loc });
+          body.push({ kind: "return", value: null, loc });
+        }
       } else {
         body.push({ kind: "return", value: lowerer.coerceInto(call, handlerCall, R), loc });
       }
@@ -10685,8 +10691,9 @@ export function lowerPromiseMethodCall(
       } else if (R.kind === "void") {
         // The handler's value is discarded, so the body lowers as a
         // statement: `() => undefined` is a pure no-op (a bare unit
-        // literal has no IR value), not an expression to evaluate.
-        catchBody = [lowerer.lowerExprStatement(hb)];
+        // literal has no IR value), not an expression to evaluate. The
+        // result still settles where a promise that the body yields does.
+        catchBody = [lowerer.lowerExprStatement(hb, (e) => lowerer.voidBodyReturn(e))];
       } else {
         // Bare-expression handler: `(e) => v` (promise results flatten
         // through the async-return path, like any `return v`).

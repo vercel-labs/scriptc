@@ -25073,10 +25073,15 @@ export class Lowerer {
    * plain object would settle with the object itself, so the return is
    * refused by name. */
   refuseReturnedThenable(node: ts.Expression, e: IrExpr): void {
-    if (e.type.kind !== "object" && e.type.kind !== "record") return;
-    const then = this.checker.getPropertyOfType(this.typeOf(node), "then");
-    if (then === undefined) return;
-    if (this.checker.getCallSignatures(this.checker.getTypeOfSymbol(then)).length === 0) return;
+    const arms = e.type.kind === "union" ? (this.unions.get(e.type.unionId)?.arms ?? []) : [e.type];
+    if (!arms.some((arm) => arm.kind === "object" || arm.kind === "record")) return;
+    const type = this.typeOf(node);
+    const isThenable = (part: ts.Type): boolean => {
+      const then = this.checker.getPropertyOfType(part, "then");
+      if (then === undefined || this.mapTypeOf(part)?.kind === "promise") return false;
+      return this.checker.getCallSignatures(this.checker.getTypeOfSymbol(then)).length > 0;
+    };
+    if (!(type.isUnionType() ? ts.constituentTypes(type) : [type]).some(isThenable)) return;
     this.unsupported(
       "SC1090",
       node,
@@ -25094,7 +25099,11 @@ export class Lowerer {
   /** `return p` of a promise into a non-promise result `R` (a void result
    * drops the settled value; widening keeps the adopting await the return's
    * own value). */
-  adoptingReturn(e: IrExpr, R: IrType, coerce: (awaited: IrExpr) => IrExpr): IrStmt {
+  adoptingReturn(
+    e: IrExpr,
+    R: IrType,
+    coerce: (awaited: IrExpr) => IrExpr,
+  ): IrStmt & { kind: "return" } {
     const loc = e.loc;
     if (R.kind !== "void")
       return { kind: "return", value: coerce(this.returnedPromiseAwait(e)), loc };
@@ -25156,11 +25165,22 @@ export class Lowerer {
     return s;
   }
 
+  /** A concise body with a void result, or an arm of its conditional, as the
+   * `return` of the async function or promise handler, for lowerExprStatement's
+   * `leaf`: the value is dropped, but the function settles where a promise
+   * does. Null for a value that is no promise, which runs for its effect. */
+  voidBodyReturn(body: ts.Expression): IrStmt | null {
+    if (ts.isVoidExpression(body) || !mayResolveThroughThen(this, this.typeOf(body))) return null;
+    return this.lowerReturnStmt(body, locOf(body));
+  }
+
   /** `return u` of a promise-armed union (maybe-promise, or promise-or-
    * unit) in an async function: adopt the promise arm, fulfill with the
-   * others (maybe-promise.ts). Null when the return is not that shape. */
+   * others (maybe-promise.ts). An async generator does so for a void result
+   * only: any other needs the settled value. Null when the return is not that
+   * shape. */
   maybePromiseReturn(node: ts.Expression, e: IrExpr, expected: IrType): IrStmt | null {
-    if (!this.adoptsReturnedPromise()) return null;
+    if (!this.ctx.isAsync || (this.ctx.generator && expected.kind !== "void")) return null;
     const mp = promiseArmedUnionOf(this, e.type);
     if (!mp || promiseArmedUnionOf(this, expected)) return null;
     const stmt = maybePromiseReturnStmt(this, e, mp, expected, (x) =>
@@ -25183,25 +25203,38 @@ export class Lowerer {
    * where that one does, one turn later, and its rejection never reaches
    * the function's own catch clauses. Any other value converts now, as the
    * ordinary return does. The operand binds to a hidden local because the
-   * branch tests it and then returns it. Null when the return is not that
-   * shape, or when the result holds the value as it is (dyn, promise) or
-   * discards it (void). */
+   * branch tests it and then returns it. A void result drops the value, but
+   * the function still settles where a promise does. Null when the return is
+   * not that shape, or when the result holds the value as it is (dyn,
+   * promise). */
   dynamicReturnStmt(node: ts.Expression, e: IrExpr, expected: IrType, loc: SrcLoc): IrStmt | null {
     if (!this.adoptsReturnedPromise()) return null;
     if (e.type.kind !== "dyn") return null;
-    if (expected.kind === "dyn" || expected.kind === "promise" || expected.kind === "void")
-      return null;
+    if (expected.kind === "dyn" || expected.kind === "promise") return null;
     const local = this.declareHiddenLocal("%returned", DYN);
     const read = (): IrExpr => varRef(local.id, DYN, loc);
     // The test and the cast agree — both look for a native promise — so the
     // cast cannot fail. A thenable object is a value here, not a promise: it
-    // converts (or fails to convert) like any other.
-    const awaited = this.returnedPromiseAwait({
+    // converts (or fails to convert) like any other, and a void result drops it.
+    const promise: IrExpr = {
       kind: "dynCheck",
       value: read(),
       type: { kind: "promise", inner: DYN },
       loc,
-    });
+    };
+    const settle: IrStmt =
+      expected.kind === "void"
+        ? this.adoptingReturn(promise, VOID, (x) => x)
+        : {
+            kind: "return",
+            value: this.coerceInto(node, this.returnedPromiseAwait(promise), expected),
+            loc,
+          };
+    const plain: IrStmt = {
+      kind: "return",
+      value: expected.kind === "void" ? null : this.coerceInto(node, read(), expected),
+      loc,
+    };
     return {
       kind: "block",
       body: [
@@ -25209,8 +25242,8 @@ export class Lowerer {
         {
           kind: "if",
           cond: { kind: "dynTest", test: "promise", value: read(), type: BOOL, loc },
-          then: [{ kind: "return", value: this.coerceInto(node, awaited, expected), loc }],
-          else_: [{ kind: "return", value: this.coerceInto(node, read(), expected), loc }],
+          then: [settle],
+          else_: [plain],
           loc,
         },
       ],
@@ -25223,6 +25256,7 @@ export class Lowerer {
     if (expected.kind === "void") {
       this.refuseDroppedStaleReturn(node);
       let e = this.lowerExpr(node);
+      if (this.ctx.isAsync) this.refuseReturnedThenable(node, e);
       // A result declared `undefined` has the void representation: an
       // untyped value returned into it is checked, as it is in a binding
       // declared `undefined`, instead of being dropped unseen.
@@ -25237,9 +25271,16 @@ export class Lowerer {
       }
       const flattened = this.maybePromiseReturn(node, e, expected);
       if (flattened) return flattened;
+      const dynamic = this.dynamicReturnStmt(node, e, expected, loc);
+      if (dynamic) return dynamic;
       if (this.ctx.isAsync && e.type.kind === "promise") {
         if (this.adoptsReturnedPromise()) return this.adoptingReturn(e, VOID, (x) => x);
         e = this.returnedPromiseAwait(e);
+      } else if (this.ctx.isAsync && e.type.kind === "dyn") {
+        // An async generator awaits what it returns, and an untyped value may
+        // be a promise. The value itself is dropped below.
+        this.returnAwaitedPromise = true;
+        e = { kind: "libCall", fn: "async.awaitDyn", args: [e], type: DYN, loc };
       }
       if (e.kind === "unitLit") return { kind: "return", value: null, loc };
       // `return void f()`: the sequence runs its effect and JS returns

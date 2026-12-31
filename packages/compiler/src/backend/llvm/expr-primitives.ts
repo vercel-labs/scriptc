@@ -31,7 +31,12 @@ import { llvmBytes, wtf8Bytes } from "../literals.js";
 import { literalCapWord, literalCapWord32 } from "./string-key-hash.js";
 import { CHECKED_INT32_MIN_LENGTH } from "../../ir/int32-arrays.js";
 import { emitStringInputs } from "./string-lifetimes.js";
-import { emitStringParts, numberPart, stringParts } from "./string-construction.js";
+import {
+  emitIntFitsExactF64,
+  emitStringParts,
+  numberPart,
+  stringParts,
+} from "./string-construction.js";
 import { emitBorrowedInputs } from "./borrowed-inputs.js";
 import {
   exactCompareOperands,
@@ -955,6 +960,36 @@ export function emitStringExpr(
         // The number is formatted into the result, not a temporary string.
         const x = host.emitExpr(number);
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
+        if (x.type.kind === "i64" || x.type.kind === "u64") {
+          const signed = x.type.kind === "i64";
+          const fits = emitIntFitsExactF64(host, x);
+          const lfast = B.newLabel("iconcat2.f"),
+            lslow = B.newLabel("iconcat2.s"),
+            ljoin = B.newLabel("iconcat2.j");
+          B.condBr(fits, lfast, lslow);
+          B.startBlock(lfast);
+          const d = B.tmp(),
+            fast = B.tmp();
+          B.line(`${d} = ${signed ? "sitofp" : "uitofp"} i64 ${x.name} to double`);
+          B.line(`${fast} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${d})`);
+          B.br(ljoin);
+          B.startBlock(lslow);
+          const helper = signed ? "scr_i64_to_str" : "scr_u64_to_str";
+          host.declare(`declare ptr @${helper}(i64, i64)`);
+          host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
+          const formatted = B.tmp(),
+            slow = B.tmp();
+          B.line(`${formatted} = call ptr @${helper}(i64 ${x.name}, i64 10) cold`);
+          B.line(`${slow} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${formatted}) cold`);
+          B.br(ljoin);
+          B.startBlock(ljoin);
+          const ownedTemp = B.tmp(),
+            t = B.tmp();
+          B.line(`${ownedTemp} = phi ptr [ null, %${lfast} ], [ ${formatted}, %${lslow} ]`);
+          host.own({ name: ownedTemp, type: e.type });
+          B.line(`${t} = phi ptr [ ${fast}, %${lfast} ], [ ${slow}, %${lslow} ]`);
+          return host.own({ name: t, type: e.type });
+        }
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
         return host.own({ name: t, type: e.type });

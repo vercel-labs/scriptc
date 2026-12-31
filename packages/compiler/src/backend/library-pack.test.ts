@@ -80,6 +80,7 @@ describe("library archive runtime gates", () => {
       "parseArgs",
       "primitiveWrapper",
       "proxy",
+      "dynArrayIter",
     ] as const;
     for (const gate of gates) {
       expect(libraryArchiveFeatures({ ...base, [gate]: true }), gate).toEqual({

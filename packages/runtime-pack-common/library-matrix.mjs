@@ -69,6 +69,12 @@ export function withLibraryRuntimeFlavors(matrix) {
     // scr_js_wrapper.c, so the library flavors carry the wrapper unit the
     // executable flavors compile.
     "scr_js_wrapper.c",
+    // A program that can create a proxy installs scr_dyn_proxy_ops.c's
+    // descriptor and set table from its initializer, and an untyped array
+    // iterated by index steps through scr_dyn_array_iter.c, so the library
+    // flavors carry the units the executable flavors compile.
+    "scr_dyn_proxy_ops.c",
+    "scr_dyn_array_iter.c",
     "scr_process_features.c",
   ]);
   const libraryUnits = [

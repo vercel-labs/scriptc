@@ -166,6 +166,8 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     // the executable entry does; leaving the unit out fails the embedder's
     // link on scr_dyn_proxy_install.
     ...(opts.proxy === true ? ["scr_dyn_proxy_ops.c"] : []),
+    // An untyped array iterated by index steps through scr_dyn_array_iter.c.
+    ...(opts.dynArrayIter === true ? ["scr_dyn_array_iter.c"] : []),
     ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
     ...(opts.tracebacks === true ? ["scr_traceback.c"] : []),

@@ -68,6 +68,8 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // A program that can create a proxy installs the descriptor and set table
     // from its initializer, so the archive carries scr_dyn_proxy_ops.c.
     ...(options.proxy === true ? { proxy: true } : {}),
+    // An untyped array iterated by index steps through scr_dyn_array_iter.c.
+    ...(options.dynArrayIter === true ? { dynArrayIter: true } : {}),
     dc: false,
     // Checked-dynamic promise work (`.then` over a dynamic value, dynamic
     // Promise.all) needs its own unit; a host-loop library admits it, but

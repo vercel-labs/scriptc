@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-url-member-reads-through-default-parameter.js"
+ ],
+ "diags": []
+}

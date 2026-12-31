@@ -186,6 +186,8 @@ import {
   runtimeConstructorReceiver,
 } from "../builtins/runtime-constructor.js";
 import { lowerInstanceConstructorRead } from "../class-instance-constructor.js";
+import { ownPropertyTable } from "../class-callbacks.js";
+import { classPropertiesHelper } from "../class-dynamic-dispatch.js";
 import {
   findGenericMethodOn,
   lowerStaticFieldRead,
@@ -7500,21 +7502,47 @@ export function fieldGetExpr(
       lowerer.dynConvertible(target.obj.type) &&
       lowerer.dynConvertible(getF.sig.ret)
     ) {
+      // An own property lives in the instance's property table. Asking the
+      // table, not the boxed instance, builds no view of the class's fields:
+      // a class with a field no view can hold (a record type with an
+      // accessor) still answers.
       const receiver = lowerer.declareHiddenLocal("%instanceReadReceiver", target.obj.type);
+      const bag = lowerer.declareHiddenLocal("%instanceReadBag", DYN);
       const receiverRef = (): IrExpr => varRef(receiver.id, receiver.type, loc);
+      const bagRef = (): IrExpr => varRef(bag.id, DYN, loc);
       const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
       const dynReceiver = (): IrExpr => lowerer.coerceToExpected(receiverRef(), DYN);
+      const receiverInfo =
+        receiver.type.kind === "object" ? lowerer.classes.get(receiver.type.className) : undefined;
+      const table = receiverInfo
+        ? ownPropertyTable(lowerer, receiverRef(), receiverInfo, loc)
+        : null;
       const read: IrExpr = {
         kind: "ternary",
         cond: {
-          kind: "libCall",
-          fn: "dyn.hasOwn",
-          args: [dynReceiver(), key],
+          kind: "logical",
+          op: "&&",
+          // No bag: the instance has no own property beyond its fields.
+          left: {
+            kind: "dynTest",
+            test: "undefined",
+            negated: true,
+            value: bagRef(),
+            type: BOOL,
+            loc,
+          },
+          right: { kind: "libCall", fn: "dyn.hasOwn", args: [bagRef(), key], type: BOOL, loc },
           type: BOOL,
           loc,
         },
         then: lowerer.coerceToExpected(
-          { kind: "dynKeyGet", value: dynReceiver(), key, type: DYN, loc },
+          {
+            kind: "libCall",
+            fn: "dyn.bagGet",
+            args: [bagRef(), key, dynReceiver()],
+            type: DYN,
+            loc,
+          },
           getF.sig.ret,
         ),
         else_: lowerer.accessorCall(
@@ -7530,7 +7558,21 @@ export function fieldGetExpr(
       };
       return {
         kind: "seqExpr",
-        stmts: [{ kind: "varDecl", localId: receiver.id, init: target.obj, loc }],
+        stmts: [
+          { kind: "varDecl", localId: receiver.id, init: target.obj, loc },
+          {
+            kind: "varDecl",
+            localId: bag.id,
+            init: table ?? {
+              kind: "call",
+              callee: classPropertiesHelper(lowerer, loc, true).name,
+              args: [dynReceiver()],
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ],
         result: read,
         type: read.type,
         loc,

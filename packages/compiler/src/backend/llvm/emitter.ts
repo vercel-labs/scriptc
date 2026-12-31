@@ -90,6 +90,7 @@ import {
   type StringSplit,
 } from "./split-loops.js";
 import { scalarizeLiteralResults, scalarizeNumericRecords } from "../../ir/scalar-records.js";
+import { fuseRecordUnionCalls } from "../../ir/union-record-fusion.js";
 import { addRecordResultEntries, resultEntryName } from "./record-results.js";
 import { specializeCallbackCalls } from "../../ir/callback-specialization.js";
 import {
@@ -967,27 +968,30 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       addRecordResultEntries(
         scalarizeLiteralResults(
           scalarizeNumericRecords(
-            specializeCallbackCalls(
-              specializeNumericCalls(
-                specializeConstantArrayLengths(
-                  specializeTypedArguments(
-                    pairRowSums(
-                      jamRuntimeCountLoops(
-                        jamSaturatingLoops(
-                          inlineArraysPass(
-                            options,
-                            inlineExpressionFunctions(
-                              dropUnusedClassFields(
-                                dropUnusedConstantGlobals(
-                                  foldConstantGlobals(
-                                    copyStableCaptures(
-                                      resolveSelfCaptures(
-                                        hoistFinalFieldReads(
-                                          freezeInitOnlyGlobals(
-                                            holdCharLocalsAsUnits(
-                                              dropUnwrittenPropertyBags(
-                                                dropUnreadObjectKeys(
-                                                  runPairedWhileLoopsAsFor(mod, nodes),
+            fuseRecordUnionCalls(
+              specializeCallbackCalls(
+                specializeNumericCalls(
+                  specializeConstantArrayLengths(
+                    specializeTypedArguments(
+                      pairRowSums(
+                        jamRuntimeCountLoops(
+                          jamSaturatingLoops(
+                            inlineArraysPass(
+                              options,
+                              inlineExpressionFunctions(
+                                dropUnusedClassFields(
+                                  dropUnusedConstantGlobals(
+                                    foldConstantGlobals(
+                                      copyStableCaptures(
+                                        resolveSelfCaptures(
+                                          hoistFinalFieldReads(
+                                            freezeInitOnlyGlobals(
+                                              holdCharLocalsAsUnits(
+                                                dropUnwrittenPropertyBags(
+                                                  dropUnreadObjectKeys(
+                                                    runPairedWhileLoopsAsFor(mod, nodes),
+                                                    nodes,
+                                                  ),
                                                   nodes,
                                                 ),
                                                 nodes,
@@ -1004,16 +1008,17 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                     ),
                                     nodes,
                                   ),
-                                  nodes,
                                 ),
+                                nodes,
                               ),
-                              nodes,
                             ),
+                            nodes,
                           ),
                           nodes,
                         ),
                         nodes,
                       ),
+                      mangleFunction,
                       nodes,
                     ),
                     mangleFunction,
@@ -1025,8 +1030,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                 mangleFunction,
                 nodes,
               ),
-              mangleFunction,
-              nodes,
             ),
           ),
           nodes,

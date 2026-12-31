@@ -1,0 +1,494 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { buildFromIr } from "../../experimental/ir.js";
+import {
+  IR_ENVELOPE_FORMAT,
+  IR_ENVELOPE_VERSION,
+  type IrInputEnvelope,
+} from "../src/ir/external-format.js";
+import { BOOL, I64, STRING, VOID, type IrExpr, type IrModule, type IrType } from "../src/ir/ir.js";
+import { IR_VERSION, serializeModule } from "../src/ir/serialize.js";
+
+test("record-union producer-consumer fusion eliminates record/union allocations for both producer calls and ternary wraps under ASan", async () => {
+  const loc = { file: "union-record-fusion.ir.json", start: 0, end: 1 };
+  const addT: IrType = { kind: "record", shapeId: "r_Add" };
+  const tagT: IrType = { kind: "record", shapeId: "r_Tag" };
+  const opT: IrType = { kind: "union", unionId: "u_op" };
+  const ref = (localId: string, type: IrType): IrExpr => ({ kind: "varRef", localId, type, loc });
+  const i64 = (n: number): IrExpr => ({
+    kind: "numLit",
+    value: n,
+    spelling: String(n),
+    type: I64,
+    loc,
+  });
+  const str = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+
+  const mod: IrModule = {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    records: [
+      {
+        id: "r_Add",
+        fields: [
+          { name: "x", type: I64 },
+          { name: "y", type: I64 },
+        ],
+      },
+      {
+        id: "r_Tag",
+        fields: [
+          { name: "label", type: STRING },
+          { name: "x", type: I64 },
+        ],
+      },
+    ],
+    unions: [{ id: "u_op", arms: [addT, tagT] }],
+    functions: [
+      {
+        name: "makeOp",
+        params: [{ localId: "i", name: "i", type: I64 }],
+        returnType: opT,
+        locals: [{ id: "i", name: "i", type: I64, mutable: false }],
+        body: [
+          {
+            kind: "if",
+            cond: {
+              kind: "bin",
+              op: "===",
+              left: { kind: "bin", op: "&", left: ref("i", I64), right: i64(1), type: I64, loc },
+              right: i64(0),
+              type: BOOL,
+              loc,
+            },
+            then: [
+              {
+                kind: "return",
+                value: {
+                  kind: "unionWrap",
+                  unionId: "u_op",
+                  tag: 0,
+                  value: {
+                    kind: "recordLit",
+                    fields: [
+                      { name: "x", value: ref("i", I64) },
+                      {
+                        name: "y",
+                        value: {
+                          kind: "bin",
+                          op: "+",
+                          left: ref("i", I64),
+                          right: i64(3),
+                          type: I64,
+                          loc,
+                        },
+                      },
+                    ],
+                    type: addT,
+                    loc,
+                  },
+                  type: opT,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            else_: null,
+            loc,
+          },
+          {
+            kind: "return",
+            value: {
+              kind: "unionWrap",
+              unionId: "u_op",
+              tag: 1,
+              value: {
+                kind: "recordLit",
+                fields: [
+                  {
+                    name: "label",
+                    value: {
+                      kind: "strConcat",
+                      left: str("tag_"),
+                      right: {
+                        kind: "libCall",
+                        fn: "int.i64ToString",
+                        args: [ref("i", I64), i64(10)],
+                        type: STRING,
+                        loc,
+                      },
+                      type: STRING,
+                      loc,
+                    },
+                  },
+                  { name: "x", value: ref("i", I64) },
+                ],
+                type: tagT,
+                loc,
+              },
+              type: opT,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "evalOp",
+        params: [{ localId: "op", name: "op", type: opT }],
+        returnType: I64,
+        locals: [
+          { id: "op", name: "op", type: opT, mutable: false },
+          { id: "a", name: "a", type: addT, mutable: false },
+          { id: "t", name: "t", type: tagT, mutable: false },
+        ],
+        body: [
+          {
+            kind: "if",
+            cond: {
+              kind: "unionIsTag",
+              unionId: "u_op",
+              tag: 0,
+              negated: false,
+              value: ref("op", opT),
+              type: BOOL,
+              loc,
+            },
+            then: [
+              {
+                kind: "varDecl",
+                localId: "a",
+                init: {
+                  kind: "unionNarrow",
+                  unionId: "u_op",
+                  tag: 0,
+                  value: ref("op", opT),
+                  type: addT,
+                  loc,
+                },
+                loc,
+              },
+              {
+                kind: "return",
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: {
+                    kind: "recordGet",
+                    obj: ref("a", addT),
+                    shapeId: "r_Add",
+                    field: "x",
+                    type: I64,
+                    loc,
+                  },
+                  right: {
+                    kind: "recordGet",
+                    obj: ref("a", addT),
+                    shapeId: "r_Add",
+                    field: "y",
+                    type: I64,
+                    loc,
+                  },
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            else_: [
+              {
+                kind: "varDecl",
+                localId: "t",
+                init: {
+                  kind: "unionNarrow",
+                  unionId: "u_op",
+                  tag: 1,
+                  value: ref("op", opT),
+                  type: tagT,
+                  loc,
+                },
+                loc,
+              },
+              {
+                kind: "return",
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: {
+                    kind: "recordGet",
+                    obj: ref("t", tagT),
+                    shapeId: "r_Tag",
+                    field: "x",
+                    type: I64,
+                    loc,
+                  },
+                  right: {
+                    kind: "libCall",
+                    fn: "int.f64ToI64",
+                    args: [
+                      {
+                        kind: "strIntrinsic",
+                        method: "length",
+                        receiver: {
+                          kind: "recordGet",
+                          obj: ref("t", tagT),
+                          shapeId: "r_Tag",
+                          field: "label",
+                          type: STRING,
+                          loc,
+                        },
+                        args: [],
+                        type: { kind: "f64" },
+                        loc,
+                      },
+                    ],
+                    type: I64,
+                    loc,
+                  },
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "runFused",
+        params: [{ localId: "n", name: "n", type: I64 }],
+        returnType: I64,
+        locals: [
+          { id: "n", name: "n", type: I64, mutable: false },
+          { id: "i", name: "i", type: I64, mutable: true },
+          { id: "acc", name: "acc", type: I64, mutable: true },
+          { id: "op", name: "op", type: opT, mutable: false },
+          { id: "v1", name: "v1", type: I64, mutable: false },
+          { id: "op2", name: "op2", type: opT, mutable: false },
+          { id: "v2", name: "v2", type: I64, mutable: false },
+        ],
+        body: [
+          { kind: "varDecl", localId: "acc", init: i64(0), loc },
+          {
+            kind: "for",
+            init: { kind: "varDecl", localId: "i", init: i64(0), loc },
+            cond: {
+              kind: "bin",
+              op: "<",
+              left: ref("i", I64),
+              right: ref("n", I64),
+              type: BOOL,
+              loc,
+            },
+            update: {
+              kind: "assign",
+              localId: "i",
+              value: { kind: "bin", op: "+", left: ref("i", I64), right: i64(1), type: I64, loc },
+              loc,
+            },
+            body: [
+              // Producer call + consumer call
+              {
+                kind: "varDecl",
+                localId: "op",
+                init: { kind: "call", callee: "makeOp", args: [ref("i", I64)], type: opT, loc },
+                loc,
+              },
+              // Producer call + consumer call inside a binary expression (`evalOp(op) & 0xffff`)
+              {
+                kind: "varDecl",
+                localId: "v1",
+                init: {
+                  kind: "bin",
+                  op: "&",
+                  left: { kind: "call", callee: "evalOp", args: [ref("op", opT)], type: I64, loc },
+                  right: i64(65535),
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+              // Ternary wrap + consumer call
+              {
+                kind: "varDecl",
+                localId: "op2",
+                init: {
+                  kind: "ternary",
+                  cond: {
+                    kind: "bin",
+                    op: "===",
+                    left: {
+                      kind: "bin",
+                      op: "&",
+                      left: ref("i", I64),
+                      right: i64(1),
+                      type: I64,
+                      loc,
+                    },
+                    right: i64(0),
+                    type: BOOL,
+                    loc,
+                  },
+                  then: {
+                    kind: "unionWrap",
+                    unionId: "u_op",
+                    tag: 0,
+                    value: {
+                      kind: "recordLit",
+                      fields: [
+                        { name: "x", value: ref("i", I64) },
+                        { name: "y", value: i64(10) },
+                      ],
+                      type: addT,
+                      loc,
+                    },
+                    type: opT,
+                    loc,
+                  },
+                  else_: {
+                    kind: "unionWrap",
+                    unionId: "u_op",
+                    tag: 1,
+                    value: {
+                      kind: "recordLit",
+                      fields: [
+                        { name: "label", value: str("ok") },
+                        { name: "x", value: ref("i", I64) },
+                      ],
+                      type: tagT,
+                      loc,
+                    },
+                    type: opT,
+                    loc,
+                  },
+                  type: opT,
+                  loc,
+                },
+                loc,
+              },
+              {
+                kind: "varDecl",
+                localId: "v2",
+                init: { kind: "call", callee: "evalOp", args: [ref("op2", opT)], type: I64, loc },
+                loc,
+              },
+              {
+                kind: "assign",
+                localId: "acc",
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: ref("acc", I64),
+                  right: {
+                    kind: "bin",
+                    op: "+",
+                    left: ref("v1", I64),
+                    right: ref("v2", I64),
+                    type: I64,
+                    loc,
+                  },
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            loc,
+          },
+          { kind: "return", value: ref("acc", I64), loc },
+        ],
+        loc,
+      },
+      {
+        name: "main",
+        params: [],
+        returnType: VOID,
+        locals: [],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              args: [
+                {
+                  kind: "strConcat",
+                  left: str("acc="),
+                  right: {
+                    kind: "libCall",
+                    fn: "int.i64ToString",
+                    args: [
+                      { kind: "call", callee: "runFused", args: [i64(20)], type: I64, loc },
+                      i64(10),
+                    ],
+                    type: STRING,
+                    loc,
+                  },
+                  type: STRING,
+                  loc,
+                },
+              ],
+              type: BOOL,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  };
+
+  let expectedAcc = 0;
+  for (let i = 0; i < 20; i++) {
+    const v1 = (i & 1) === 0 ? i + (i + 3) : i + `tag_${i}`.length;
+    const v2 = (i & 1) === 0 ? i + 10 : i + 2;
+    expectedAcc += v1 + v2;
+  }
+
+  const env: IrInputEnvelope = {
+    format: IR_ENVELOPE_FORMAT,
+    formatVersion: IR_ENVELOPE_VERSION,
+    irVersion: mod.irVersion,
+    runtimeAbi: { min: 55, max: 55 },
+    capabilities: ["core-static", "ints", "records", "unions"],
+    sources: [{ file: loc.file }],
+    module: mod,
+  };
+  const head = JSON.stringify({ ...env, module: null });
+  const text = `${head.slice(0, head.lastIndexOf('"module":null'))}"module":${serializeModule(mod, true)}}`;
+
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-union-fusion-"));
+  try {
+    const relPath = join(dir, "rel");
+    const rel = await buildFromIr(text, {
+      outPath: relPath,
+      outDir: dir,
+      optimization: "speed",
+      keepLlvm: true,
+    });
+    if (!rel.ok) throw new Error(JSON.stringify(rel.diagnostics, null, 2));
+    expect(execFileSync(relPath, { encoding: "utf8" })).toBe(`acc=${expectedAcc}`);
+
+    const llvm = readFileSync(rel.llvmPath!, "utf8");
+    const runIr = /^define .*@sc_b?f_runFused\([^]*?^}/m.exec(llvm)?.[0] ?? "";
+    expect(runIr).not.toContain("@sc_new_r_Add");
+    expect(runIr).not.toContain("@sc_new_r_Tag");
+    expect(runIr).not.toContain("@sc_f_makeOp");
+    expect(runIr).not.toContain("@sc_f_evalOp");
+
+    const sanPath = join(dir, "san");
+    const san = await buildFromIr(text, { outPath: sanPath, outDir: dir, sanitize: true });
+    if (!san.ok) throw new Error(JSON.stringify(san.diagnostics, null, 2));
+    expect(execFileSync(sanPath, { encoding: "utf8" })).toBe(`acc=${expectedAcc}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

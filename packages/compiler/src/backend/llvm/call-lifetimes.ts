@@ -3,6 +3,7 @@ import {
   type IrExpr,
   type IrFunction,
   type IrLocal,
+  type IrModule,
   type IrStmt,
 } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
@@ -673,6 +674,91 @@ export function analyzeCallLifetimes(
     if (borrowed.size === 0) result.borrowed.delete(fn);
   }
   return result;
+}
+
+/** Single-owner class parameters that a callee escapes (returns, stores into a
+ * field/record/new, or forwards to a consuming callee) cannot be borrowed since
+ * single-owner instances carry no count to retain; remove them from `borrowed`
+ * so callers transfer ownership directly. */
+export function stripSingleOwnerBorrowedParams(mod: IrModule, lifetimes: CallLifetimes): void {
+  const singleOwners = new Set(
+    (mod.classes ?? []).filter((c) => c.singleOwner === true).map((c) => c.name),
+  );
+  if (singleOwners.size === 0) return;
+  const unions = new Map((mod.unions ?? []).map((u) => [u.id, u] as const));
+  const isSingleOwnerType = (t: IrLocal["type"]): boolean => {
+    if (t.kind === "object") return singleOwners.has(t.className);
+    if (t.kind === "union") {
+      const arms = unions.get(t.unionId)?.arms ?? [];
+      return arms.some((a) => a.kind === "object" && singleOwners.has(a.className));
+    }
+    return false;
+  };
+  const unwrapRef = (e: IrExpr): string | null => {
+    let cur: IrExpr = e;
+    while (cur.kind === "unionNarrow" || cur.kind === "unionWrap" || cur.kind === "upcast")
+      cur = cur.value;
+    return cur.kind === "varRef" ? cur.localId : null;
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const fn of mod.functions) {
+      const borrowed = lifetimes.borrowed.get(fn.name);
+      if (!borrowed || borrowed.size === 0) continue;
+      const ctorThis =
+        fn.name.startsWith("%") && fn.name.endsWith(".constructor")
+          ? fn.params[0]?.localId
+          : undefined;
+      const paramIndexById = new Map<string, number>();
+      fn.params.forEach((p, idx) => {
+        if (borrowed.has(idx) && p.localId !== ctorThis && isSingleOwnerType(p.type))
+          paramIndexById.set(p.localId, idx);
+      });
+      if (paramIndexById.size === 0) continue;
+      // Track local aliases (`const n = narrow(t)`) back to their parameter index.
+      const aliasParam = (localId: string, src: IrExpr | null): void => {
+        if (src === null) return;
+        const root = unwrapRef(src);
+        if (root === null) return;
+        const idx = paramIndexById.get(root);
+        if (idx !== undefined) paramIndexById.set(localId, idx);
+      };
+      const collectAliases = (s: IrStmt): boolean => {
+        if (s.kind === "varDecl") aliasParam(s.localId, s.init);
+        else if (s.kind === "assign") aliasParam(s.localId, s.value);
+        return everyStmtChild(s, () => true, collectAliases);
+      };
+      fn.body.every(collectAliases);
+      const markOwned = (id: string | null): void => {
+        if (id === null) return;
+        const idx = paramIndexById.get(id);
+        if (idx === undefined || !borrowed.has(idx)) return;
+        borrowed.delete(idx);
+        if (borrowed.size === 0) lifetimes.borrowed.delete(fn.name);
+        changed = true;
+      };
+      const visitExpr = (e: IrExpr): boolean => {
+        if (e.kind === "new") {
+          for (const a of e.args) markOwned(unwrapRef(a));
+        } else if (e.kind === "recordLit") {
+          for (const f of e.fields) markOwned(unwrapRef(f.value));
+        } else if (e.kind === "call") {
+          const calleeBorrowed = lifetimes.borrowed.get(e.callee);
+          e.args.forEach((a, i) => {
+            if (calleeBorrowed?.has(i) !== true) markOwned(unwrapRef(a));
+          });
+        }
+        return everyExprChild(e, visitExpr, visitStmt);
+      };
+      const visitStmt = (s: IrStmt): boolean => {
+        if (s.kind === "return" && s.value !== null) markOwned(unwrapRef(s.value));
+        else if (s.kind === "fieldSet" || s.kind === "recordSet") markOwned(unwrapRef(s.value));
+        return everyStmtChild(s, visitExpr, visitStmt);
+      };
+      fn.body.every(visitStmt);
+    }
+  }
 }
 
 /** SCRIPTC_EMIT_FACTS_VERIFY=1: every BodyLastUses answer is checked against storedLastUseRead. */

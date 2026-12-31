@@ -396,6 +396,9 @@ function noteUses(walk: Walk, value: unknown, path: string): void {
       if (value["fn"].startsWith("int.")) noteCapability(walk, path, "ints");
       if (value["fn"] === "traceback.capture") noteCapability(walk, path, "exceptions");
     }
+    if ((kind === "fieldGet" || kind === "recordGet") && value["take"] === true) {
+      noteCapability(walk, path, "single-owner");
+    }
   }
   for (const key of Object.keys(value)) {
     const child = value[key];
@@ -410,6 +413,8 @@ function noteUses(walk: Walk, value: unknown, path: string): void {
 function noteModuleUses(walk: Walk, mod: IrModule): void {
   noteCapability(walk, "$.module", "core-static");
   if ((mod.classes?.length ?? 0) > 0) noteCapability(walk, "$.module.classes", "classes");
+  if ((mod.classes ?? []).some((c) => c.singleOwner === true))
+    noteCapability(walk, "$.module.classes", "single-owner");
   if ((mod.records?.length ?? 0) > 0) noteCapability(walk, "$.module.records", "records");
   if ((mod.unions?.length ?? 0) > 0) noteCapability(walk, "$.module.unions", "unions");
   if (mod.workers === true) noteCapability(walk, "$.module.workers", "workers");

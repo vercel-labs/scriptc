@@ -326,11 +326,13 @@ function analyzeCycles(
     return inherited;
   };
   const shapeDefs = [
-    ...classes.map((c) => ({
-      key: `object:${c.name}`,
-      unit: unitOfClass(c.name),
-      fields: [...c.fields, ...undeclaredFields(c)],
-    })),
+    ...classes
+      .filter((c) => c.singleOwner !== true)
+      .map((c) => ({
+        key: `object:${c.name}`,
+        unit: unitOfClass(c.name),
+        fields: [...c.fields, ...undeclaredFields(c)],
+      })),
     ...(mod.records ?? []).map((r) => ({
       key: `record:${r.id}`,
       unit: `record:${r.id}`,

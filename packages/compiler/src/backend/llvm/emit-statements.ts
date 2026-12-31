@@ -242,7 +242,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           break;
         }
       }
-      if (emitter.walkBorrows.has(s.localId) && b.kind === "local" && !owning) {
+      if (
+        emitter.walkBorrows.has(s.localId) &&
+        !emitter.isTreeValue(b.type) &&
+        b.kind === "local" &&
+        !owning
+      ) {
         // A borrowed walk pointer: no retain now, no release at scope exit.
         const v = s.init === null ? "null" : emitter.emitReadReceiver(s.init).name;
         B.line(`store ptr ${v}, ptr ${b.slot}`);
@@ -579,11 +584,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (!s.initializes && emitter.emitBoxedJsSelfAdd(s.localId, s.value)) break;
       const b = emitter.binding(s.localId);
       if (
-        emitter.walkBorrows.has(s.localId) &&
+        ((emitter.walkBorrows.has(s.localId) && !emitter.isTreeValue(b.type)) ||
+          emitter.isTreeBorrow(s.localId)) &&
         b.kind === "local" &&
         !emitter.valueBindings.has(s.localId)
       ) {
-        // Rebinding a borrowed walk pointer releases nothing.
+        // Rebinding a borrowed walk or tree pointer releases nothing.
         B.line(`store ptr ${emitter.emitReadReceiver(s.value).name}, ptr ${b.slot}`);
         break;
       }

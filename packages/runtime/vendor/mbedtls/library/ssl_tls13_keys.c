@@ -1479,7 +1479,80 @@ static int ssl_tls13_key_schedule_stage_handshake(mbedtls_ssl_context *ssl)
      * are derived in the handshake secret derivation stage.
      */
     if (mbedtls_ssl_tls13_key_exchange_mode_with_ephemeral(ssl)) {
-        if (mbedtls_ssl_tls13_named_group_is_ecdhe(handshake->offered_group_id) ||
+        if (mbedtls_ssl_tls13_named_group_is_hybrid(handshake->offered_group_id)) {
+#if defined(PSA_WANT_ALG_ECDH)
+            /* scriptc: an X25519MLKEM768 secret is the ML-KEM one followed by
+             * the X25519 one (draft-ietf-tls-ecdhe-mlkem). The server
+             * encapsulated when it wrote its key share; the client opens the
+             * ciphertext it received. */
+            unsigned char hybrid[MBEDTLS_SSL_SCR_MLKEM768_SS_LEN + 32];
+            size_t x25519_len = 32;
+            psa_status_t status = PSA_ERROR_GENERIC_ERROR;
+
+            if ((handshake->scr_hybrid_mlkem_state &
+                 MBEDTLS_SSL_SCR_HYBRID_HAS_PEER) == 0) {
+                MBEDTLS_SSL_DEBUG_MSG(1, ("no X25519MLKEM768 peer share"));
+                return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+            }
+            if (ssl->conf->endpoint == MBEDTLS_SSL_IS_CLIENT) {
+                if ((handshake->scr_hybrid_mlkem_state &
+                     MBEDTLS_SSL_SCR_HYBRID_HAS_SK) == 0 ||
+                    scr_tls_mlkem768_decaps(
+                        hybrid, handshake->scr_hybrid_mlkem_peer,
+                        handshake->scr_hybrid_mlkem_sk) != 0) {
+                    MBEDTLS_SSL_DEBUG_MSG(1, ("ML-KEM decapsulation failed"));
+                    return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+                }
+            } else {
+                if ((handshake->scr_hybrid_mlkem_state &
+                     MBEDTLS_SSL_SCR_HYBRID_HAS_SS) == 0) {
+                    MBEDTLS_SSL_DEBUG_MSG(1, ("no X25519MLKEM768 secret"));
+                    return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+                }
+                memcpy(hybrid, handshake->scr_hybrid_mlkem_ss,
+                       MBEDTLS_SSL_SCR_MLKEM768_SS_LEN);
+            }
+
+            status = psa_raw_key_agreement(
+                PSA_ALG_ECDH, handshake->xxdh_psa_privkey,
+                handshake->xxdh_psa_peerkey, handshake->xxdh_psa_peerkey_len,
+                hybrid + MBEDTLS_SSL_SCR_MLKEM768_SS_LEN, x25519_len,
+                &x25519_len);
+            if (status != PSA_SUCCESS) {
+                mbedtls_platform_zeroize(hybrid, sizeof(hybrid));
+                ret = PSA_TO_MBEDTLS_ERR(status);
+                MBEDTLS_SSL_DEBUG_RET(1, "psa_raw_key_agreement", ret);
+                goto cleanup;
+            }
+
+            status = psa_destroy_key(handshake->xxdh_psa_privkey);
+            if (status != PSA_SUCCESS) {
+                mbedtls_platform_zeroize(hybrid, sizeof(hybrid));
+                ret = PSA_TO_MBEDTLS_ERR(status);
+                MBEDTLS_SSL_DEBUG_RET(1, "psa_destroy_key", ret);
+                goto cleanup;
+            }
+            handshake->xxdh_psa_privkey = MBEDTLS_SVC_KEY_ID_INIT;
+
+            if (x25519_len != 32) {
+                mbedtls_platform_zeroize(hybrid, sizeof(hybrid));
+                ret = MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+                goto cleanup;
+            }
+
+            shared_secret_len = sizeof(hybrid);
+            shared_secret = mbedtls_calloc(1, shared_secret_len);
+            if (shared_secret == NULL) {
+                mbedtls_platform_zeroize(hybrid, sizeof(hybrid));
+                return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+            }
+            memcpy(shared_secret, hybrid, shared_secret_len);
+            mbedtls_platform_zeroize(hybrid, sizeof(hybrid));
+#else
+            MBEDTLS_SSL_DEBUG_MSG(1, ("Group not supported."));
+            return MBEDTLS_ERR_SSL_FEATURE_UNAVAILABLE;
+#endif /* PSA_WANT_ALG_ECDH */
+        } else if (mbedtls_ssl_tls13_named_group_is_ecdhe(handshake->offered_group_id) ||
             mbedtls_ssl_tls13_named_group_is_ffdh(handshake->offered_group_id)) {
 #if defined(PSA_WANT_ALG_ECDH) || defined(PSA_WANT_ALG_FFDH)
             psa_algorithm_t alg =
@@ -1546,6 +1619,12 @@ static int ssl_tls13_key_schedule_stage_handshake(mbedtls_ssl_context *ssl)
                           PSA_HASH_LENGTH(hash_alg));
 
 cleanup:
+    /* scriptc: the ML-KEM half of a hybrid key exchange is secret material. */
+    mbedtls_platform_zeroize(handshake->scr_hybrid_mlkem_sk,
+                             sizeof(handshake->scr_hybrid_mlkem_sk));
+    mbedtls_platform_zeroize(handshake->scr_hybrid_mlkem_ss,
+                             sizeof(handshake->scr_hybrid_mlkem_ss));
+    handshake->scr_hybrid_mlkem_state = 0;
     if (shared_secret != NULL) {
         mbedtls_zeroize_and_free(shared_secret, shared_secret_len);
     }

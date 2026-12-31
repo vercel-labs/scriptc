@@ -594,6 +594,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // ML-KEM (node:crypto's encapsulate/decapsulate and WebCrypto): the
   // wrapper unit over the vendored mlkem-native archive.
   unit((u) => u.opts.mlkem === true, "scr_mlkem.c"),
+  // The ML-KEM half of TLS 1.3's X25519MLKEM768 group: the engine's key
+  // exchange calls these entry points over the same archive.
+  unit((u) => u.tls, "scr_tls_hybrid.c"),
   // The TLS socket certificate accessors read scr_tls.c and build with scr_x509.c.
   unit((u) => u.tls, "scr_tls_x509.c"),
   // The crypto global's object extends scr_async_dyn.c's.
@@ -814,6 +817,10 @@ export async function compileCInternal(
   const dh = opts.dh ?? false;
   const argon2 = opts.argon2 ?? false;
   const mlkem = opts.mlkem ?? false;
+  // The vendored ML-KEM core is also the ML-KEM half of TLS 1.3's
+  // X25519MLKEM768 group, so a TLS build links the archive whether or not the
+  // program itself names an ML-KEM algorithm.
+  const mlkemArchiveNeeded = mlkem || tls;
   const pki = opts.pki ?? false;
   const mbedtls = tls || cipher || ecdh || dh || pki;
   const brotli = (opts.zlib ?? false) && opts.brotli === true;
@@ -1060,7 +1067,7 @@ export async function compileCInternal(
   let tlsArchive = mbedtls
     ? tlsArchivePath(sanitize, driver, vendorBuildIdentity, vendorCacheRoot)
     : null;
-  let mlkemArchive = mlkem
+  let mlkemArchive = mlkemArchiveNeeded
     ? mlkemArchivePath(sanitize, driver, vendorBuildIdentity, vendorCacheRoot)
     : null;
   let brotliArchive = brotli
@@ -1129,7 +1136,7 @@ export async function compileCInternal(
           : await stageVendorInputs(materialize, join(stageRoot, "tls"));
       tlsArchive = paths[0]!;
     }
-    if (mlkem) {
+    if (mlkemArchiveNeeded) {
       const cachedArchive = mlkemArchivePath(
         sanitize,
         driver,

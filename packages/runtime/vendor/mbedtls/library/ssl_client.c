@@ -255,6 +255,9 @@ static int ssl_write_supported_groups_ext(mbedtls_ssl_context *ssl,
 
 #if defined(MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED)
         if (flags & SSL_WRITE_SUPPORTED_GROUPS_EXT_TLS1_3_FLAG) {
+            if (mbedtls_ssl_tls13_named_group_is_hybrid(*group_list)) {
+                propose_group = 1;
+            }
 #if defined(PSA_WANT_ALG_ECDH)
             if (mbedtls_ssl_tls13_named_group_is_ecdhe(*group_list) &&
                 mbedtls_ssl_get_psa_curve_info_from_tls_id(

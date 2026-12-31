@@ -13,7 +13,7 @@ import {
   type IrModule,
   type IrStmt,
 } from "./ir.js";
-import { everyExprChild } from "./traverse.js";
+import { everyExprChild, transformExpr } from "./traverse.js";
 
 /** True when `stmts` contains at least one direct tail call to `fnName`, ZERO
  * non-tail calls to `fnName`, no closures/selfRefs/tryCatch, and ONLY
@@ -113,32 +113,17 @@ function analyzeSelfTailCalls(
   return { tailCalls, valid };
 }
 
-function rewriteValueLocals(value: unknown, rename: ReadonlyMap<string, string>): unknown {
-  if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => rewriteValueLocals(item, rename));
-  }
-  if ("kind" in value && "type" in value) {
-    return rewriteExprLocals(value as IrExpr, rename);
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) {
-    out[k] = rewriteValueLocals(v, rename);
-  }
-  return out;
-}
-
 function rewriteExprLocals(e: IrExpr, rename: ReadonlyMap<string, string>): IrExpr {
-  if (e.kind === "varRef") {
-    const mapped = rename.get(e.localId);
-    return mapped !== undefined ? { ...e, localId: mapped } : e;
-  }
-  const out: Record<string, unknown> = { ...e };
-  for (const [k, v] of Object.entries(e)) {
-    if (v === null || typeof v !== "object") continue;
-    out[k] = rewriteValueLocals(v, rename);
-  }
-  return out as IrExpr;
+  return transformExpr(e, {
+    expr: (node) => {
+      if (node.kind === "varRef") {
+        const mapped = rename.get(node.localId);
+        return mapped !== undefined ? { ...node, localId: mapped } : node;
+      }
+      return node;
+    },
+    stmt: (node) => node,
+  });
 }
 
 function rewriteFunctionTailCalls(fn: IrFunction): IrFunction {

@@ -7,6 +7,7 @@ import { arrNewCall, traceArg, vAdapters } from "./shapes.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 import { emitAlwaysThrowLibCall, LIB_FN_SYMS } from "./lib-shared.js";
+import { STRING_CHAR_AT_DECL, STRING_FROM_CHAR_CODE_ASCII_MARKER } from "./string-reads.js";
 import { emitTruncF64 } from "./trunc.js";
 import { markWrappingOperands } from "./wrapping-sums.js";
 
@@ -1730,10 +1731,19 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       packed.elems.length === 1 &&
       !packed.spreads?.length
     ) {
-      const code = host.emitExpr(packed.elems[0]!);
+      const elem = packed.elems[0]!;
       host.declare(`declare ptr @scr_str_from_char_code_one(double)`);
+      host.declare(STRING_CHAR_AT_DECL);
+      host.declare(STRING_FROM_CHAR_CODE_ASCII_MARKER);
+      if (elem.kind === "libCall" && elem.fn === "int.i64ToF64" && elem.args.length === 1) {
+        const code = host.emitExpr(elem.args[0]!);
+        const t = B.tmp();
+        B.line(`${t} = call ptr @sc_str_from_char_code_i64(i64 ${code.name})`);
+        return host.own({ name: t, type: e.type });
+      }
+      const code = host.emitExpr(elem);
       const t = B.tmp();
-      B.line(`${t} = call ptr @scr_str_from_char_code_one(double ${code.name})`);
+      B.line(`${t} = call ptr @sc_str_from_char_code_f64(double ${code.name})`);
       return host.own({ name: t, type: e.type });
     }
     if (

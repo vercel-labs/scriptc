@@ -36,7 +36,7 @@ export type IntlFormatter = "NumberFormat" | "DateTimeFormat" | "ListFormat";
 export const INTL_DEFAULT_LOCALE = "\u0001scriptc-default-locale";
 
 export const INTL_FORMATTER_HINT =
-  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales and DateTimeFormat/ListFormat resolvedOptions remain unsupported; formatToParts compiles for NumberFormat, DateTimeFormat and ListFormat, formatRange and formatRangeToParts compile for NumberFormat and DateTimeFormat, and NumberFormat resolvedOptions does";
+  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales and DateTimeFormat resolvedOptions remain unsupported; formatToParts compiles for NumberFormat, DateTimeFormat and ListFormat, formatRange and formatRangeToParts compile for NumberFormat and DateTimeFormat, and NumberFormat and ListFormat resolvedOptions do";
 
 /** The formatter interface of the standard library that `type` names, or
  * null. */
@@ -352,10 +352,9 @@ export function lowerIntlFormatterMethodCall(
   const name = access.name.text;
   const loc = locOf(call);
   // `nf.resolvedOptions()`: the settings the constructor resolved, built by
-  // the runtime into a checked-dynamic record. DateTimeFormat and
-  // ListFormat keep the refusal below (their resolved settings are not
-  // kept yet).
-  if (name === "resolvedOptions" && which === "NumberFormat") {
+  // the runtime into a checked-dynamic record. DateTimeFormat keeps the
+  // refusal below (its resolved settings are not kept yet).
+  if (name === "resolvedOptions" && which !== "DateTimeFormat") {
     const receiver = lowerer.lowerExpr(access.expression);
     if (receiver.type.kind !== "dyn")
       lowerer.badType(access.expression, lowerer.typeOf(access.expression));

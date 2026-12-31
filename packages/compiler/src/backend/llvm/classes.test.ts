@@ -1029,3 +1029,31 @@ test("classHolderNames walks a deep chain and retains nothing", () => {
   // one test per class, so nothing is cached per class.
   expect(classHolderNames(classes, `D1`)).not.toBe(classHolderNames(classes, `D1`));
 });
+
+test("a standalone runtime %Error class keeps its vtable slot before name and message", () => {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
+    classes: [
+      {
+        name: "%Error",
+        runtime: true,
+        fields: [
+          { name: "name", type: STRING },
+          { name: "message", type: STRING },
+        ],
+        loc,
+      },
+    ],
+  };
+  const fnByName = new Map(mod.functions.map((f) => [f.name, f]));
+  const classes = buildClassGraph(mod, fnByName, "i64");
+  const errMeta = classes.get("%Error")!;
+  expect(errMeta.hierarchy).toBe(true);
+  expect(errMeta.idInRc).toBe(false);
+  // ScrError layout: 0 = rc header, 1 = vt pointer, 2 = name, 3 = message.
+  expect(classFieldIndex(errMeta, "name")?.index).toBe(2);
+  expect(classFieldIndex(errMeta, "message")?.index).toBe(3);
+});

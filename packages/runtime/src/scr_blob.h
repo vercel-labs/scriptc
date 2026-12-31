@@ -162,7 +162,8 @@ typedef struct ScrConsoleInst {
   struct ScrDyn *bound[5];     /* log, info, debug, error, warn */
 } ScrConsoleInst;
 ScrDyn *scr_console_new(double out_fd, double err_fd, bool ignore_errors,
-                        ScrDyn *group_indentation, ScrDyn *inspect_options, ScrDyn *color_mode);
+                        ScrDyn *group_indentation, ScrDyn *inspect_options, ScrDyn *color_mode,
+                        bool one_target);
 void scr_console_bind(ScrDyn *console, double which, ScrStream *stream);
 void scr_console_inst_write(ScrDyn *console, ScrStr *text, bool to_stderr);
 /* A Console built with inspectOptions or colorMode: its methods over a

@@ -1201,6 +1201,10 @@ static void tty_tab_completer(ScrRl *rl, bool last_tab, ScrDyn *value /*borrowed
 /* `Tab completion error: ${inspect(err)}` */
 static void tty_completion_error(ScrRl *rl, ScrDyn *err) {
   ScrStr *s = rl->tty->inspect(err, 0, 2);
+  /* The completion error's own render failed (a custom inspector threw, or
+   * a reentrant render during a sorted comparator): nothing is reported
+   * here, and the exception it left pending is the program's. */
+  if (!s) return;
   static const char head[] = "Tab completion error: ";
   ScrStr *h = scr_str_new(head, sizeof head - 1);
   ScrStr *m = scr_str_concat(h, s);
@@ -1208,6 +1212,18 @@ static void tty_completion_error(ScrRl *rl, ScrDyn *err) {
   scr_str_release(s);
   scr_rl_write_out(rl, m);
   scr_str_release(m);
+}
+
+/* kTabComplete's `finally { this.resume() }` after its catch block: the
+ * resume runs whether or not reporting the completion error threw. The
+ * catch block's exception is set aside for it and raised again afterwards,
+ * unless the resume throws its own, which replaces it as a finally's throw
+ * does. */
+static void tty_resume_finally(double id) {
+  ScrCaught *held = scr_exc_pending() ? scr_exc_take() : NULL;
+  scr_rl_resume(id);
+  if (held && !scr_exc_pending()) scr_rethrow(held);
+  scr_caught_release(held);
 }
 
 static ScrDyn *tty_line_before_cursor(ScrRlTty *t) {
@@ -1228,6 +1244,7 @@ static ScrDyn *tty_complete_cb(ScrClosure *clo, ScrDyn *const *args, size_t argc
   ScrDyn *err = argc > 0 ? args[0] : NULL;
   if (err && scr_dyn_truthy(err)) {
     tty_completion_error(rl, err);
+    if (scr_exc_pending()) return NULL;
     return scr_dyn_retain(scr_dyn_undefined());
   }
   tty_tab_completer(rl, last_tab, argc > 1 ? args[1] : NULL);
@@ -1255,7 +1272,8 @@ static void tty_complete_await_entry(ScrFiber *fiber, void *arg) {
     scr_caught_release(c);
     if (rl && rl->tty && err) tty_completion_error(rl, err);
     if (err) scr_dyn_release(err);
-    if (rl) scr_rl_resume(a.id); /* finally { this.resume() } */
+    /* finally { this.resume() }, even when reporting the error threw. */
+    if (rl) tty_resume_finally(a.id);
     return;
   }
   if (!rl || !rl->tty) {
@@ -1285,7 +1303,11 @@ static void tty_tab_complete(ScrRl *rl, bool last_tab) {
         tty_completion_error(rl, err);
         scr_dyn_release(err);
       }
-      scr_rl_resume(rl->id);
+      tty_resume_finally(rl->id);
+      /* kTabComplete is an async function and nothing awaits it: a failure
+       * of its catch or finally block is its rejection, which goes
+       * unhandled, never a throw out of the keypress that ran it. */
+      if (scr_exc_pending()) scr_promise_release(scr_promise_rejected_pending());
       return;
     }
     ScrPromise *p = r->kind == SCR_DYN_PROMISE ? r->v.promise : NULL;

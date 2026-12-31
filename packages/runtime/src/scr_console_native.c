@@ -611,7 +611,7 @@ static ScrDyn *scr_console_inst_invoke(void *ptr, ScrDyn *self, const char *key,
   size_t n = 0;
   for (size_t i = 0; i < argc; i++) {
     ScrStr *rendered = scr_insp_dyn_s(args[i], 2);
-    if (scr_exc_pending()) {
+    if (!rendered || scr_exc_pending()) {
       scr_str_release(rendered);
       break;
     }
@@ -669,25 +669,32 @@ static bool scr_console_options_color(ScrDyn *options, bool *present) {
   ScrDyn *view = NULL;
   if (options->kind == SCR_DYN_TYPED_REF) {
     view = scr_dyn_typed_ref_materialize(options);
-    if (view == NULL) return false;
+    if (scr_exc_pending()) {
+      scr_dyn_release(view); /* the view's build threw; the exception stands */
+      return false;
+    }
     options = view;
   }
   if (options->kind == SCR_DYN_OBJ) {
-    ScrDyn *colors = scr_dyn_obj_get(options, "colors", 6);
+    /* Node reads `inspectOptions.colors` with a get: an own accessor's
+     * getter runs and its answer decides; its throw stays pending. */
+    ScrDyn *colors = scr_dyn_option_read(options, "colors", 6);
     *present = colors != NULL && colors->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(colors);
   }
   scr_dyn_release(view);
   return !scr_exc_pending();
 }
 
 ScrDyn *scr_console_new(double out_fd, double err_fd, bool ignore_errors,
-                        ScrDyn *group_indentation, ScrDyn *inspect_options, ScrDyn *color_mode) {
+                        ScrDyn *group_indentation, ScrDyn *inspect_options, ScrDyn *color_mode,
+                        bool one_target) {
   static const ScrDynHandleOps ops = {"console", scr_console_inst_retain, scr_console_inst_release,
                                       scr_console_inst_invoke, scr_console_inst_get,
                                       scr_console_inst_set, NULL, NULL};
   scr_dyn_handle_install(SCR_DYNH_CONSOLE_INSTANCE, &ops);
-  /* Node's constructor order: colorMode's own values, then inspectOptions'
-   * type, then the pair that cannot be combined. */
+  /* Node's constructor order: colorMode's own values, groupIndentation,
+   * then inspectOptions' type and its `colors` reads. */
   int mode = 2; /* 'auto', Node's default */
   bool mode_given = color_mode != NULL && color_mode->kind != SCR_DYN_UNDEF;
   if (mode_given) {
@@ -701,16 +708,23 @@ ScrDyn *scr_console_new(double out_fd, double err_fd, bool ignore_errors,
       return NULL;
     }
   }
+  size_t width = 2;
+  if (!scr_console_group_width(group_indentation, &width)) return NULL;
   bool options_given = inspect_options != NULL && inspect_options->kind != SCR_DYN_UNDEF;
   if (options_given && inspect_options->kind != SCR_DYN_OBJ &&
       inspect_options->kind != SCR_DYN_TYPED_REF) {
     scr_dyn_prop_type_fail("options.inspectOptions", "of type object", inspect_options);
     return NULL;
   }
-  if (mode_given && options_given) {
+  /* Node checks each value of its stream→options map, which holds the one
+   * inspectOptions object per distinct stream (one entry when stderr is
+   * stdout): `colors` is read once per entry whether or not colorMode was
+   * given (a getter runs each time, and its throw propagates), and the
+   * pair fails at the first read that finds it beside colorMode. */
+  for (int pass = 0; options_given && pass < (one_target ? 1 : 2); pass++) {
     bool colors_present = false;
     if (!scr_console_options_color(inspect_options, &colors_present)) return NULL;
-    if (colors_present) {
+    if (colors_present && mode_given) {
       static const char message[] =
           "Option \"options.inspectOptions.color\" cannot be used in combination with option "
           "\"colorMode\"";
@@ -719,8 +733,6 @@ ScrDyn *scr_console_new(double out_fd, double err_fd, bool ignore_errors,
       return NULL;
     }
   }
-  size_t width = 2;
-  if (!scr_console_group_width(group_indentation, &width)) return NULL;
   static ScrCycType cyc_type = {&scr_console_inst_cycle_trace, &scr_console_inst_gcfree,
                                 SCR_CYC_KIND_NONE, 0};
   ScrConsoleInst *inst = scr_cyc_alloc(sizeof *inst, &cyc_type);
@@ -1292,11 +1304,17 @@ static void scr_console_global_write(int which, ScrStr *line) {
   else scr_console_log(1, &arg);
 }
 
-/* The colorMode answer for a target: 1 forces colors, 2 forces none, 0
- * leaves the options' own answer. */
+/* The colorMode answer for a target: 1 forces colors, 2 forces none, 3
+ * forces none as 'auto' does over a stream that is not a terminal (Node's
+ * shouldColorize answers `stream.isTTY && ...`, undefined there, which is
+ * the `colors` the console's options then carry), 0 leaves the options'
+ * own answer. */
 static int scr_console_target_colors_mode(int color_mode, bool is_tty) {
   if (color_mode == 1) return 1;
-  if (color_mode == 2) return scr_tty_console_auto_colors(is_tty) ? 1 : 2;
+  if (color_mode == 2) {
+    if (scr_tty_console_auto_colors(is_tty)) return 1;
+    return is_tty ? 2 : 3;
+  }
   return 2;
 }
 
@@ -1594,9 +1612,17 @@ static void scr_table_key_order(const char *const *keys, const size_t *lens, siz
   }
 }
 
+/* The value console.table reads: +1, or NULL with the exception pending
+ * when a typed reference's view failed to build (materialize answers a
+ * retained undefined then, which no caller may read as the value). */
 static ScrDyn *scr_table_view(ScrDyn *d) {
-  if (d->kind == SCR_DYN_TYPED_REF) return scr_dyn_typed_ref_materialize(d);
-  return scr_dyn_retain(d);
+  if (d->kind != SCR_DYN_TYPED_REF) return scr_dyn_retain(d);
+  ScrDyn *view = scr_dyn_typed_ref_materialize(d);
+  if (scr_exc_pending()) {
+    scr_dyn_release(view);
+    return NULL;
+  }
+  return view;
 }
 
 static ScrDyn *scr_table_properties_view(ScrDyn *d) {
@@ -1842,6 +1868,7 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
                         ? scr_console_inst_colors_mode(inst, 0)
                         : scr_console_target_colors_mode(2, scr_process_is_tty(1));
   ScrDyn *data = scr_table_view(data_in);
+  if (!data) return; /* its view failed to build; the exception stands */
   ScrDyn *props = properties->kind == SCR_DYN_UNDEF ? NULL : scr_table_properties_view(properties);
   if (scr_exc_pending()) {
     scr_dyn_release(props);
@@ -1861,7 +1888,7 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
       scr_table_fence("console.table of this value has no lowering");
     } else {
       ScrStr *text = scr_insp_dyn_s(data, 2);
-      if (!scr_exc_pending()) scr_console_emit(inst, text);
+      if (text && !scr_exc_pending()) scr_console_emit(inst, text);
       scr_str_release(text);
     }
     if (props) scr_dyn_release(props);
@@ -1879,6 +1906,7 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
     if (!raw) break;
     ScrDyn *item = scr_table_view(raw);
     scr_dyn_release(raw);
+    if (!item) break; /* the row's view failed to build; exception pending */
     bool primitive = scr_table_primitive(item);
     if (!primitive && (item->kind == SCR_DYN_HANDLE || item->kind == SCR_DYN_PROMISE ||
                        (item->kind == SCR_DYN_FUNC && props))) {

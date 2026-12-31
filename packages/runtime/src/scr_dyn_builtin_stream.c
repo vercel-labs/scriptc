@@ -793,15 +793,21 @@ static ScrDyn *bcs_emit(ScrStream *s, ScrDyn *const *args, size_t argc) {
         scr_dyn_throw(scr_dyn_retain(first));
       } else {
         ScrStr *shown = scr_insp_dyn(first, 0, 2);
-        ScrJsonBuf text;
-        scr_jb_init(&text);
-        scr_jb_puts(&text, "Unhandled error. (");
-        scr_jb_put_str(&text, shown);
-        scr_jb_putc(&text, ')');
-        scr_str_release(shown);
-        ScrStr *message = scr_jb_finish(&text);
-        scr_throw_error_msg_code(SCR_ERR_ERROR, message->data, message->len, "ERR_UNHANDLED_ERROR");
-        scr_str_release(message);
+        /* The payload's own render failed (a reentrant inspection during a
+         * sorted comparator threw): its exception is the program's, and the
+         * tail below answers nothing for it rather than replacing it with
+         * ERR_UNHANDLED_ERROR. */
+        if (shown) {
+          ScrJsonBuf text;
+          scr_jb_init(&text);
+          scr_jb_puts(&text, "Unhandled error. (");
+          scr_jb_put_str(&text, shown);
+          scr_jb_putc(&text, ')');
+          scr_str_release(shown);
+          ScrStr *message = scr_jb_finish(&text);
+          scr_throw_error_msg_code(SCR_ERR_ERROR, message->data, message->len, "ERR_UNHANDLED_ERROR");
+          scr_str_release(message);
+        }
       }
     } else {
       ScrError *err = bcs_error_of(first);

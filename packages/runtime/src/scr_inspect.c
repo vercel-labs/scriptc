@@ -31,6 +31,7 @@
 #include "scr_optional.h"
 #include "scr_util_style.h"
 
+#include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,19 @@
 
 static void insp_oom(void) {
   scr_trap("scriptc: out of memory\n");
+}
+
+/* A typed reference's checked view for the inspector: +1, or NULL with the
+ * exception pending. scr_dyn_typed_ref_materialize answers a retained
+ * undefined when the view's build throws, which no caller here may take for
+ * a view (nor compose text around, nor read options from). */
+static ScrDyn *insp_materialize(const ScrDyn *d) {
+  ScrDyn *view = scr_dyn_typed_ref_materialize(d);
+  if (scr_exc_pending()) {
+    scr_dyn_release(view);
+    return NULL;
+  }
+  return view;
 }
 
 /* ── a tiny append-only byte buffer ──────────────────────────────────── */
@@ -83,6 +97,15 @@ static ScrStr *ib_take(InspBuf *b) {
   ScrStr *out = scr_str_new(b->data ? b->data : "", b->len);
   free(b->data);
   return out;
+}
+
+/* Releases a buffer whose text nobody takes: an entry a failed render
+ * never finished composing. */
+static void ib_reset(InspBuf *b) {
+  free(b->data);
+  b->data = NULL;
+  b->len = 0;
+  b->cap = 0;
 }
 
 /* ── WTF-8 iteration + JS length/width measures ──────────────────────── */
@@ -201,9 +224,16 @@ static SCR_TL bool g_colors;
  * options): each styled leaf answers its call instead of the palette's
  * codes, and colors wins when the options set both, as Node's does. */
 static SCR_TL const ScrDyn *g_stylize;
-static SCR_TL bool g_render_failed;
 
 static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth);
+/* The scope every call from a render into program code runs in (below). */
+static double insp_user_scope_begin(void);
+static void insp_user_scope_end(double token);
+static void insp_fail_frame(void);
+static void insp_prop_child_undo(void);
+static bool insp_failed(void);
+static ScrStr *insp_boundary(ScrStr *out);
+static ScrStr *insp_buf_take(InspBuf *b);
 
 /* Where a render hands back the last answer the stylize callback gave that
  * was not a string (owned by the slot's owner): scr_insp_inspect_value
@@ -321,19 +351,38 @@ static SCR_TL size_t g_style_marks_cap;
 /* ctx.stylize(text, styleType) for the callback in force: +1, or NULL with
  * the exception pending. `what` is the call site Node's TypeError names. */
 static ScrStr *insp_stylize_answer(ScrStr *text, InspStyle style, const char *what) {
+  /* The callback is user code: a render that already failed dispatches no
+   * more of it, and a second failure cannot follow the first. */
+  if (insp_failed()) return NULL;
   const char *type = insp_style_name(style);
   ScrStr *type_text = scr_str_new(type, strlen(type));
   ScrDyn *argv[2] = {scr_dyn_new_str(text), scr_dyn_new_str(type_text)};
   scr_str_release(type_text);
-  ScrDyn *result = scr_dyn_call((ScrDyn *)g_stylize, argv, 2, what);
+  /* The callback can inspect another value, which starts its own render and
+   * resets the circular bookkeeping and indentation the outer walk is using:
+   * run it in a context of its own and restore the outer one, as the palette
+   * hook does. */
+  /* The answer's string coercion is user code too (a toString or
+   * Symbol.toPrimitive on an object the callback returned): it runs inside
+   * the same nested context as the call. The verbatim slot is the outer
+   * render's, which the nested context hides, so it is read before. */
+  ScrDyn **verbatim_out = g_verbatim_out;
+  ScrDyn *callback = (ScrDyn *)g_stylize; /* the scope below resets it */
+  double user_scope = insp_user_scope_begin();
+  ScrDyn *result = scr_dyn_call(callback, argv, 2, what);
+  ScrStr *out = result ? scr_dyn_string_coerce_js(result) : NULL;
+  insp_user_scope_end(user_scope);
   scr_dyn_release(argv[0]);
   scr_dyn_release(argv[1]);
-  if (!result) return NULL;
-  if (result->kind != SCR_DYN_STR && g_verbatim_out != NULL) {
-    scr_dyn_release(*g_verbatim_out);
-    *g_verbatim_out = scr_dyn_retain(result);
+  if (!out || scr_exc_pending()) {
+    scr_str_release(out);
+    scr_dyn_release(result);
+    return NULL;
   }
-  ScrStr *out = scr_dyn_string_coerce_js(result);
+  if (result->kind != SCR_DYN_STR && verbatim_out != NULL) {
+    scr_dyn_release(*verbatim_out);
+    *verbatim_out = scr_dyn_retain(result);
+  }
   scr_dyn_release(result);
   return out;
 }
@@ -352,74 +401,147 @@ static void insp_style_mark_push(InspBuf *b, InspStyle style) {
   g_style_marks_len++;
 }
 
-static void insp_style_open(InspBuf *b, InspStyle style) {
+/* The span helpers answer a status the caller must act on: false means the
+ * render failed (the exception is pending) and the caller drops the text it
+ * was composing and answers NULL itself. */
+#if defined(__GNUC__) || defined(__clang__)
+#define INSP_MUST_CHECK __attribute__((warn_unused_result))
+#else
+#define INSP_MUST_CHECK
+#endif
+
+/* Opens a span. Answers false when the palette lookup threw (the exception is
+ * pending and the frame is marked) or the render had already failed, in which
+ * case no span opened and the caller must not close one; a render without
+ * styling and a palette with no entry for the style both answer true, the
+ * second leaving the text plain. */
+static INSP_MUST_CHECK bool insp_style_open(InspBuf *b, InspStyle style) {
+  if (insp_failed()) return false;
   if (g_stylize) {
     insp_style_mark_push(b, style);
-    return;
+    return true;
   }
   if (!scr_insp_style_pair_hook) {
-    if (style == INSP_NAME) return;
+    if (style == INSP_NAME) return true;
     char code[8];
     int n = snprintf(code, sizeof code, "\x1b[%um", insp_style_codes[style][0]);
     ib_bytes(b, code, (size_t)n);
-    return;
+    return true;
   }
   ScrStr *open = NULL, *close = NULL;
   const char *type = insp_style_name(style);
-  if (!insp_style_pair_any(type, strlen(type), &open, &close)) return;
+  if (!insp_style_pair_any(type, strlen(type), &open, &close)) {
+    scr_str_release(open);
+    scr_str_release(close);
+    if (scr_exc_pending()) {
+      insp_fail_frame();
+      return false;
+    }
+    return true;
+  }
   insp_style_emit(b, open);
   scr_str_release(open);
   scr_str_release(close);
+  return true;
 }
 
-static void insp_style_close(InspBuf *b, InspStyle style) {
+/* Closes a span. Answers false when the callback or the palette lookup threw
+ * (the exception is pending and the frame is marked), or when the render
+ * failed inside the span: the exception is pending either way. */
+static INSP_MUST_CHECK bool insp_style_close(InspBuf *b, InspStyle style) {
   if (g_stylize) {
-    if (g_style_marks_len == 0) return;
+    if (g_style_marks_len == 0) return !insp_failed();
     InspStyleMark mark = g_style_marks[--g_style_marks_len];
-    ScrStr *text = scr_str_new(b->data + mark.start, b->len - mark.start);
+    /* The mark is popped either way (the stack must stay balanced), and a
+     * render that failed inside the span dispatches no callback for it. */
+    if (insp_failed()) return false;
+    /* An empty buffer has no storage yet: no pointer arithmetic on NULL. */
+    ScrStr *text = b->data ? scr_str_new(b->data + mark.start, b->len - mark.start)
+                           : scr_str_new("", 0);
     ScrStr *out = insp_stylize_answer(text, mark.style, "fn");
     scr_str_release(text);
     b->len = mark.start;
     if (out) {
       ib_str(b, out);
       scr_str_release(out);
-    } else {
-      g_render_failed = true;
+      return true;
     }
-    return;
+    /* The callback threw: the frame being styled must not lay out what it
+     * has, and no further dispatch runs for it. */
+    insp_fail_frame();
+    return false;
   }
+  if (insp_failed()) return false;
   if (!scr_insp_style_pair_hook) {
-    if (style == INSP_NAME) return;
+    if (style == INSP_NAME) return true;
     char code[8];
     int n = snprintf(code, sizeof code, "\x1b[%um", insp_style_codes[style][1]);
     ib_bytes(b, code, (size_t)n);
-    return;
+    return true;
   }
   ScrStr *open = NULL, *close = NULL;
   const char *type = insp_style_name(style);
-  if (!insp_style_pair_any(type, strlen(type), &open, &close)) return;
+  if (!insp_style_pair_any(type, strlen(type), &open, &close)) {
+    scr_str_release(open);
+    scr_str_release(close);
+    if (scr_exc_pending()) {
+      insp_fail_frame();
+      return false;
+    }
+    return true;
+  }
   insp_style_emit(b, close);
   scr_str_release(open);
   scr_str_release(close);
+  return true;
 }
 
-/* ctx.stylize(text, style): +1; moves `text` in. */
+/* Appends `text` as one span of `style` (plain when the render does not
+ * style). false when the span's open or close failed: the exception is
+ * pending, and the caller drops what it was composing and answers NULL. */
+static INSP_MUST_CHECK bool insp_span(InspBuf *b, InspStyle style, const char *text, size_t len) {
+  if (!insp_styling()) {
+    ib_bytes(b, text, len);
+    return true;
+  }
+  if (!insp_style_open(b, style)) return false;
+  ib_bytes(b, text, len);
+  return insp_style_close(b, style);
+}
+
+static INSP_MUST_CHECK bool insp_span_cstr(InspBuf *b, InspStyle style, const char *text) {
+  return insp_span(b, style, text, strlen(text));
+}
+
+/* ctx.stylize(text, style): +1; moves `text` in. A NULL text is an entry
+ * whose own render failed (the exception is pending) and stays NULL. */
 static ScrStr *insp_styled(ScrStr *text, InspStyle style) {
+  if (!text) return NULL;
+  /* A render that already failed dispatches no style callback: the text is
+   * dropped and the failure stands. */
+  if (insp_failed()) {
+    scr_str_release(text);
+    return NULL;
+  }
   if (!insp_styling()) return text;
   if (g_stylize) {
     ScrStr *out = insp_stylize_answer(text, style, "fn");
     scr_str_release(text);
     if (out == NULL) {
-      g_render_failed = true;
-      return scr_str_new("", 0);
+      /* The callback threw: the frame being styled must not lay out what it
+       * has, and no further style dispatch runs for it. */
+      insp_fail_frame();
+      return NULL; /* the failure answers nothing */
     }
     return out;
   }
   InspBuf b = {0};
   if (!scr_insp_style_pair_hook) {
-    insp_style_open(&b, style);
-    ib_str(&b, text);
-    insp_style_close(&b, style);
+    if (!insp_style_open(&b, style) || (ib_str(&b, text), !insp_style_close(&b, style))) {
+      scr_str_release(text);
+      ib_reset(&b);
+      return NULL;
+    }
   } else {
     ScrStr *open = NULL, *close = NULL;
     const char *type = insp_style_name(style);
@@ -434,7 +556,16 @@ static ScrStr *insp_styled(ScrStr *text, InspStyle style) {
     scr_str_release(close);
   }
   scr_str_release(text);
-  return ib_take(&b);
+  /* A palette lookup that threw inside the spans leaves the partial text to
+   * drop: the render's failure is the answer, not unstyled output. */
+  ScrStr *out = ib_take(&b);
+  if (scr_exc_pending()) {
+    scr_str_release(out);
+    /* The frame being styled fails with it, as at the span helpers. */
+    insp_fail_frame();
+    return NULL;
+  }
+  return out;
 }
 
 static ScrStr *insp_styled_lit(const char *text, size_t len, InspStyle style) {
@@ -445,13 +576,14 @@ static ScrStr *insp_styled_lit(const char *text, size_t len, InspStyle style) {
  * literal codes, outside the customizable palette: `\u001b[2m…\u001b[22m`
  * around the entry's own colored rendering. */
 static ScrStr *insp_faint(ScrStr *text) {
+  if (!text) return NULL; /* the entry's own render failed */
   if (!g_colors) return text;
   InspBuf b = {0};
   ib_cstr(&b, "\x1b[2m");
   ib_str(&b, text);
   ib_cstr(&b, "\x1b[22m");
   scr_str_release(text);
-  return ib_take(&b);
+  return insp_buf_take(&b);
 }
 
 /* The SC2020 refusal for colored renderings of values whose styles this
@@ -464,7 +596,7 @@ static ScrStr *insp_colors_fence(const char *what) {
   ScrStr *message = ib_take(&b);
   scr_throw_error_msg_code(SCR_ERR_ERROR, message->data, message->len, "SC2020");
   scr_str_release(message);
-  return scr_str_new("", 0);
+  return NULL; /* the fence threw; the render answers nothing */
 }
 
 static ScrStr *insp_colors_fence_values(const char *cls) {
@@ -549,6 +681,7 @@ static size_t insp_entry_len(const ScrStr *s) {
  * calls run in or by the runtime reader; the setters answer the previous
  * value so a wrapper can restore it. */
 static SCR_TL bool g_numeric_separator;
+static SCR_TL bool g_custom_inspect = true; /* ctx.customInspect */
 
 bool scr_insp_numeric_separator(bool enabled) {
   bool previous = g_numeric_separator;
@@ -599,20 +732,37 @@ static int insp_fmt_num_prop(char *buf, size_t size, const char *key, double val
  * the bracketed key takes the 'string' style and the count the 'number'
  * style. The layout measures the entry with the codes stripped, so the
  * plain form is exactly the same text. +1. */
-static ScrStr *insp_styled_num_prop(const char *key, double value) {
+static ScrStr *insp_num_prop(const char *key, double value, bool style_key) {
   char plain[64];
   int n = insp_fmt_num_prop(plain, sizeof plain, key, value);
   if (!insp_styling()) return scr_str_new(plain, (size_t)n);
   const char *digits = plain + strlen(key) + 2;
   InspBuf out = {0};
-  insp_style_open(&out, INSP_STRING);
+  if (style_key && !insp_style_open(&out, INSP_STRING)) {
+    ib_reset(&out);
+    return NULL;
+  }
   ib_cstr(&out, key);
-  insp_style_close(&out, INSP_STRING);
-  ib_cstr(&out, ": ");
-  insp_style_open(&out, INSP_NUMBER);
+  if ((style_key && !insp_style_close(&out, INSP_STRING)) ||
+      (ib_cstr(&out, ": "), !insp_style_open(&out, INSP_NUMBER))) {
+    ib_reset(&out);
+    return NULL;
+  }
   ib_cstr(&out, digits);
-  insp_style_close(&out, INSP_NUMBER);
-  return ib_take(&out);
+  if (!insp_style_close(&out, INSP_NUMBER)) {
+    ib_reset(&out);
+    return NULL;
+  }
+  ScrStr *styled = ib_take(&out);
+  if (scr_exc_pending()) {
+    scr_str_release(styled);
+    return NULL;
+  }
+  return styled;
+}
+
+static ScrStr *insp_styled_num_prop(const char *key, double value) {
+  return insp_num_prop(key, value, true);
 }
 
 /* formatNumber: JS ToString EXCEPT -0 renders as '-0'. Under the render's
@@ -643,7 +793,7 @@ ScrStr *scr_insp_f64(double x) {
     ib_char(&out, '.');
     insp_group_frac_into(&out, buf + dot + 1, n - dot - 1);
   }
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* formatBigInt: the decimal digits group like formatNumber's integers.
@@ -659,7 +809,7 @@ ScrStr *scr_insp_bigint(ScrBigInt *v) {
   insp_group_int_into(&out, text->data + start, digits - start);
   ib_char(&out, 'n');
   scr_str_release(text);
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* ── string quoting (strEscape) ──────────────────────────────────────── */
@@ -755,7 +905,9 @@ static SCR_TL double g_compact = 3; /* ctx.compact: a number, -1 for false, -2 f
 static SCR_TL bool g_sorted;         /* ctx.sorted === true */
 /* ctx.sorted as a comparator function (borrowed): the sort orders each
  * composite's rendered entries by its answer, as Node sorts the output
- * array, instead of by their text. */
+ * array, instead of by their text. A comparator that throws aborts the
+ * whole render: no further frame sorts, and the render's boundary reports
+ * the failure with that exception pending (insp_end_tail). */
 static SCR_TL const ScrDyn *g_sort_comparator;
 static SCR_TL double g_max_array_length = 100; /* ctx.maxArrayLength */
 static SCR_TL double g_max_string_length = 10000; /* ctx.maxStringLength */
@@ -846,15 +998,88 @@ void scr_insp_begin(double recurse) {
   }
 }
 
+/* Node's indentation bookkeeping has no finally: a throw that leaves a
+ * formatter (formatMap's `indentationLvl += 2`, formatProperty's `+= diff`)
+ * skips its decrement, and when a getter's try contains that throw the rest
+ * of the inspect call prints at the leaked level. The first frame that
+ * unwinds for a failure records the level Node's formatters still held at
+ * the throw; a contained failure (insp_accessor_text) carries it forward. */
+static SCR_TL bool g_fail_indent_set;
+static SCR_TL size_t g_fail_indent;
+
+static void insp_note_fail_indent(size_t indent) {
+  if (g_fail_indent_set) return;
+  g_fail_indent_set = true;
+  g_fail_indent = indent;
+}
+
 /* Drop the top frame without emitting it, for a render that failed after
  * its frame opened: the exception is pending and the caller unwinds. */
 static void insp_frame_pop(void) {
   if (g_nframes == 0) return;
+  /* The frame's own formatter was running when its child failed. */
+  if (scr_exc_pending()) insp_note_fail_indent(g_indent);
   InspFrame *f = &g_frames[--g_nframes];
   for (size_t i = 0; i < f->len; i++) scr_str_release(f->items[i]);
   free(f->items);
   g_indent -= f->indent;
 }
+
+/* A child render failed inside the frame that is open: the frame must not
+ * lay out or style the text it already holds, and its end answers NULL so
+ * the failure walks up to the render's boundary. */
+static SCR_TL size_t g_fail_floor; /* frames the current render owns start here */
+
+static void insp_fail_frame(void) {
+  /* Only the frames the current render opened are marked: a failure inside
+   * reentrant user code (a stylize callback that inspects a value, say) ends
+   * that inner render, and a program that handles its exception keeps the
+   * render that called it alive. */
+  if (g_nframes > g_fail_floor) insp_top()->failed = true;
+}
+
+/* Undo scr_insp_prop_child for a property whose value never composed: the
+ * frame's own entries restore it in scr_insp_property, and a value that
+ * failed composes nothing to restore it. */
+static void insp_prop_child_undo(void) {
+  if (g_compact == -2) g_indent -= 1;
+}
+
+/* The text a composing helper answers, with the rule applied at the helper:
+ * a style callback that threw inside it leaves the partial text to drop, and
+ * the failure propagates as NULL instead of unstyled output. */
+static ScrStr *insp_buf_take(InspBuf *b) {
+  ScrStr *out = ib_take(b);
+  if (scr_exc_pending()) {
+    scr_str_release(out);
+    return NULL;
+  }
+  return out;
+}
+
+/* A public render boundary's answer: no text while an exception is pending,
+ * even when a frame composed some before it failed, so a caller composing a
+ * message cannot swallow the exception into text of its own. */
+static ScrStr *insp_boundary(ScrStr *out) {
+  /* Every failing render path answers NULL and never text with an exception
+   * pending. This assertion makes the test suite catch a path that still
+   * composes text before it fails; the release below keeps it safe in a
+   * build without assertions. */
+  assert(out == NULL || !scr_exc_pending());
+  if (out != NULL && scr_exc_pending()) {
+    scr_str_release(out);
+    return NULL;
+  }
+  return out;
+}
+
+/* Whether the render in progress has failed: a sorted comparator or a
+ * stylize callback threw (insp_end_tail, insp_styled), or a child render
+ * answered NULL with the exception pending. Nothing past this point runs
+ * program code, so no getter, custom inspector or comparator runs on a
+ * value whose inspection already owes the caller an exception, and none
+ * of them can swallow that exception into the text being built. */
+static bool insp_failed(void) { return scr_exc_pending(); }
 
 /* Append one already-rendered entry (borrowed; retained here). is_num
  * mirrors `typeof value[i] === 'number'` — it decides grid grouping's
@@ -967,10 +1192,13 @@ static const void *insp_container_key(const ScrDyn *d) {
 }
 
 /* Pops the value's seen entry after its frame closed. scr_insp_end already
- * wrote the `<ref *N>` prefix of a circular target. */
+ * wrote the `<ref *N>` prefix of a circular target. A NULL body is that
+ * frame's failed render (the exception is pending): the entry still leaves
+ * the seen stack, and the caller unwinds. */
 ScrStr *scr_insp_ref_wrap(const void *v, ScrStr *s) {
   (void)v;
   if (g_nseen > 0) g_nseen--;
+  if (!s) return NULL;
   return scr_str_retain(s);
 }
 
@@ -1134,17 +1362,15 @@ static bool insp_item_less(void *ctx, uint64_t x, uint64_t y, bool *failed) {
   const ScrDyn *comparator = ctx;
   ScrDyn *argv[2] = {scr_dyn_new_str((ScrStr *)(uintptr_t)x),
                      scr_dyn_new_str((ScrStr *)(uintptr_t)y)};
-  scr_insp_nested_begin();
+  double user_scope = insp_user_scope_begin();
   ScrDyn *result = scr_dyn_call((ScrDyn *)comparator, argv, 2, "comparefn");
-  scr_insp_nested_restore();
+  /* The answer's numeric coercion (valueOf) is user code: it runs in the
+   * comparator's nested context. */
+  double value = 0;
+  bool ok = result != NULL && scr_dyn_number_coerce_js(result, &value);
+  insp_user_scope_end(user_scope);
   scr_dyn_release(argv[0]);
   scr_dyn_release(argv[1]);
-  if (!result) {
-    *failed = true;
-    return false;
-  }
-  double value = 0;
-  bool ok = scr_dyn_number_coerce_js(result, &value);
   scr_dyn_release(result);
   if (!ok || scr_exc_pending()) {
     *failed = true;
@@ -1210,14 +1436,19 @@ static bool insp_below_break_length(InspFrame *f, size_t start, const ScrStr *ba
  * entry (excluded from the grid); sort_tail is the number of trailing
  * entries sorted, or INSP_SORT_ALL for the whole frame. */
 static ScrStr *insp_promise_rejected_entry(ScrStr *text) {
+  /* Always consumes `text`, the failure path included. */
   ScrStr *tag = insp_styled_lit("<rejected>", 10, INSP_SPECIAL);
+  if (!tag) {
+    scr_str_release(text);
+    return NULL; /* the tag's styling failed; exception pending */
+  }
   InspBuf eb = {0};
   ib_str(&eb, tag);
   scr_str_release(tag);
   ib_char(&eb, ' ');
   ib_bytes(&eb, text->data, text->len);
   scr_str_release(text);
-  return ib_take(&eb);
+  return insp_buf_take(&eb);
 }
 
 static ScrStr *insp_promise_braced(ScrStr *entry, double recurse) {
@@ -1265,6 +1496,7 @@ bool scr_insp_promise_blocks(ScrPromise *p, double recurse, double depth) {
 ScrStr *scr_insp_promise_blocked(ScrPromise *p, double recurse, double depth) {
   double circular = scr_insp_circ_check(p);
   if (circular > 0) return scr_insp_circular(circular);
+  (void)recurse;
   (void)depth;
   return insp_styled_lit("[Promise]", 9, INSP_SPECIAL);
 }
@@ -1306,12 +1538,20 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
                              bool trailing_more, size_t sort_tail) {
   size_t frame_idx = g_nframes - 1;
   InspFrame *f = &g_frames[frame_idx];
-  if (f->failed) {
+  /* A child failed while this frame's formatter ran: Node's level then
+   * still holds the frame's own increment. */
+  if (f->failed || scr_exc_pending()) insp_note_fail_indent(g_indent);
+  /* The frame's indentation is given back before either exit below: a
+   * failed frame answers NULL, and its drop does not restore it. */
+  g_indent -= f->indent;
+  /* A frame closes with text only when nothing failed while it was open: a
+   * child that left an exception pending (even one no loop marked) ends the
+   * inspection here, before any layout or style dispatch. */
+  if (f->failed || scr_exc_pending()) {
     insp_frame_drop();
     return NULL;
   }
-  g_indent -= f->indent;
-  if (g_sorted && f->len > 1) {
+  if (g_sorted && f->len > 1 && !scr_exc_pending()) {
     size_t from = 0;
     if (sort_tail != INSP_SORT_ALL) {
       from = sort_tail > 1 && sort_tail <= f->len ? f->len - sort_tail : f->len;
@@ -1319,6 +1559,9 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
     if (from < f->len) {
       if (g_sort_comparator) {
         if (!insp_sort_items(f, from)) {
+          /* Node sorts after the frame's formatter returned: its own
+           * increment is already given back. */
+          insp_note_fail_indent(g_indent);
           insp_frame_drop();
           return NULL;
         }
@@ -1337,9 +1580,12 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
     char buf[32];
     int n = snprintf(buf, sizeof buf, "<ref *%d>", ref_id);
     InspBuf rb = {0};
-    if (insp_styling()) insp_style_open(&rb, INSP_SPECIAL);
-    ib_bytes(&rb, buf, (size_t)n);
-    if (insp_styling()) insp_style_close(&rb, INSP_SPECIAL);
+    if (!insp_span(&rb, INSP_SPECIAL, buf, (size_t)n)) {
+      /* The prefix's span failed: the frame ends here, before any layout. */
+      ib_reset(&rb);
+      insp_frame_drop();
+      return NULL;
+    }
     if (g_compact == -2) {
       /* Node's compact: true keeps the reference on the opening brace. */
       ib_char(&rb, ' ');
@@ -1353,6 +1599,14 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
       }
       ref_base = ib_take(&rb);
       base = ref_base;
+    }
+    /* The prefix's spans take style callbacks: a failure there ends the
+     * frame here, before any layout or further dispatch. */
+    if (insp_failed()) {
+      if (ref_base) scr_str_release(ref_base);
+      if (ref_open) scr_str_release(ref_open);
+      insp_frame_drop();
+      return NULL;
     }
   }
   /* Styling the prefix runs `inspect.styles.special`'s getter, and a getter
@@ -1447,7 +1701,7 @@ done:;
   g_nframes--;
   if (ref_base) scr_str_release(ref_base);
   if (ref_open) scr_str_release(ref_open);
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* The generated container walks: an object-type composite sorts its whole
@@ -1476,7 +1730,22 @@ typedef struct {
   size_t seen_cap;
   const void *circ[64];
   int ncirc;
-  bool render_failed;
+  size_t nframes;
+  size_t fail_floor;
+  /* The walk's one-shot hand-offs to the next frame or container (a seen
+   * entry the next scr_insp_begin pushes, the seen key of the next
+   * container) and the inherited-value hold: they belong to the outer walk,
+   * and a reentrant render that consumed them would steal the outer frame's
+   * circular bookkeeping. The verbatim slot is the outer top-level render's
+   * too. */
+  const void *pending_seen;
+  const void *seen_alias;
+  int hold_seen;
+  ScrDyn **verbatim_out;
+  /* The walk's record of Node's leaked indentation (g_fail_indent): a
+   * failure inside the nested render is that render's own. */
+  bool fail_indent_set;
+  size_t fail_indent;
 } InspSaved;
 
 static SCR_TL InspSaved *g_saved;
@@ -1497,40 +1766,85 @@ void scr_insp_nested_begin(void) {
   sv->seen_cap = g_seen_cap;
   memcpy(sv->circ, g_circ, sizeof g_circ);
   sv->ncirc = g_ncirc;
-  sv->render_failed = g_render_failed;
+  sv->nframes = g_nframes;
+  sv->fail_floor = g_fail_floor;
+  sv->pending_seen = g_pending_seen;
+  sv->seen_alias = g_seen_alias;
+  sv->hold_seen = g_insp_hold_seen;
+  sv->verbatim_out = g_verbatim_out;
+  sv->fail_indent_set = g_fail_indent_set;
+  sv->fail_indent = g_fail_indent;
   g_indent = 0;
   g_cur_depth = 0;
   g_seen = NULL;
   g_nseen = g_seen_cap = 0;
   g_ncirc = 0;
-  g_render_failed = false;
+  /* The nested render owns only the frames it opens: a failure inside it
+   * marks none of the caller's. */
+  g_fail_floor = g_nframes;
+  g_pending_seen = NULL;
+  g_seen_alias = NULL;
+  g_insp_hold_seen = 0;
+  g_verbatim_out = NULL;
+  g_fail_indent_set = false;
+}
+
+/* Program code the walk calls outside any frame of its own (a stack, tag or
+ * option getter, a toJSON): it can inspect or log another value, which
+ * starts a render of its own. That render runs in a nested context, so it
+ * neither consumes the hand-offs meant for the walk's next frame nor resets
+ * the walk's seen stack and circular numbering. */
+
+/* Gives the caller's state back from a saved nested context, after the
+ * nested render's frames were dropped. The seen storage is the nested
+ * render's own and is freed. */
+static void insp_saved_restore(const InspSaved *sv) {
+  free(g_seen);
+  g_seen = sv->seen;
+  g_nseen = sv->nseen;
+  g_seen_cap = sv->seen_cap;
+  memcpy(g_circ, sv->circ, sizeof g_circ);
+  g_ncirc = sv->ncirc;
+  g_fail_floor = sv->fail_floor;
+  g_pending_seen = sv->pending_seen;
+  g_seen_alias = sv->seen_alias;
+  g_insp_hold_seen = sv->hold_seen;
+  g_verbatim_out = sv->verbatim_out;
+  g_fail_indent_set = sv->fail_indent_set;
+  g_fail_indent = sv->fail_indent;
+}
+
+/* Drops the frames above `nframes`: a nested render that failed with its
+ * frames still open. */
+static void insp_frames_drop_to(size_t nframes) {
+  while (g_nframes > nframes) {
+    InspFrame *f = &g_frames[--g_nframes];
+    for (size_t i = 0; i < f->len; i++) scr_str_release(f->items[i]);
+    free(f->items);
+  }
 }
 
 /* nested_end's restore alone: the caller's context returns. */
 void scr_insp_nested_restore(void) {
   InspSaved *sv = &g_saved[--g_nsaved];
-  free(g_seen);
+  /* The nested render may have failed with its frames still open: drop them
+   * here, as the unwind does, so the caller's walk keeps its own. */
+  insp_frames_drop_to(sv->nframes);
   g_indent = sv->indent;
   g_cur_depth = sv->cur_depth;
-  g_seen = sv->seen;
-  g_nseen = sv->nseen;
-  g_seen_cap = sv->seen_cap;
-  memcpy(g_circ, sv->circ, sizeof g_circ);
-  g_ncirc = sv->ncirc;
-  g_render_failed = sv->render_failed;
+  insp_saved_restore(sv);
 }
 
 ScrStr *scr_insp_nested_end(ScrStr *prefix, ScrStr *inner) {
   InspSaved *sv = &g_saved[--g_nsaved];
-  free(g_seen);
+  insp_frames_drop_to(sv->nframes);
   g_indent = sv->indent;
   g_cur_depth = sv->cur_depth;
-  g_seen = sv->seen;
-  g_nseen = sv->nseen;
-  g_seen_cap = sv->seen_cap;
-  memcpy(g_circ, sv->circ, sizeof g_circ);
-  g_ncirc = sv->ncirc;
-  g_render_failed = sv->render_failed;
+  insp_saved_restore(sv);
+  if (!inner) return NULL; /* the nested render failed; exception pending */
+  /* An inner render that composed text and still left an exception pending
+   * answers nothing, as at the outer boundaries. */
+  if (scr_exc_pending()) return NULL; /* both inputs are borrowed */
   InspBuf out = {0};
   ib_str(&out, prefix);
   ib_char(&out, ' ');
@@ -1539,7 +1853,7 @@ ScrStr *scr_insp_nested_end(ScrStr *prefix, ScrStr *inner) {
     ib_char(&out, c);
     if (c == '\n') ib_spaces(&out, g_indent);
   }
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* The inspector's state at the start of a top-level render. A render that
@@ -1555,6 +1869,14 @@ typedef struct {
   size_t ncall;
   size_t indent;
   double cur_depth;
+  /* The seen entry handed to the next frame when the mark was taken: a
+   * render that a getter or callback runs between that hand-off and the
+   * frame it is meant for gives it back as it found it. */
+  const void *pending_seen;
+  /* The open frame's failure mark when the mark was taken: a render the
+   * caller's try contains (a compiled getter's) can mark that frame as it
+   * fails, and the caught failure must not end the frame's own render. */
+  bool top_failed;
 } InspMark;
 
 static size_t insp_call_depth(void);         /* custom calls open, below */
@@ -1570,29 +1892,24 @@ void scr_insp_mark(void) {
     g_marks = realloc(g_marks, g_marks_cap * sizeof(InspMark));
     if (!g_marks) insp_oom();
   }
-  g_marks[g_nmarks++] = (InspMark){g_nframes, g_nsaved, g_nseen, insp_call_depth(), g_indent, g_cur_depth};
+  g_marks[g_nmarks++] = (InspMark){g_nframes,       g_nsaved,  g_nseen,       insp_call_depth(),
+                                   g_indent,        g_cur_depth, g_pending_seen,
+                                   g_nframes > 0 && insp_top()->failed};
 }
 
 void scr_insp_unwind(void) {
   InspMark m = g_marks[--g_nmarks];
   insp_call_unwind(m.ncall);
-  while (g_nframes > m.nframes) {
-    InspFrame *f = &g_frames[--g_nframes];
-    for (size_t i = 0; i < f->len; i++) scr_str_release(f->items[i]);
-    free(f->items);
-  }
-  while (g_nsaved > m.nsaved) {
-    InspSaved *sv = &g_saved[--g_nsaved];
-    free(g_seen);
-    g_seen = sv->seen;
-    g_seen_cap = sv->seen_cap;
-    memcpy(g_circ, sv->circ, sizeof g_circ);
-    g_ncirc = sv->ncirc;
-  }
+  insp_frames_drop_to(m.nframes);
+  /* Innermost first, so the last context restored is the outermost one the
+   * refused render opened: its fail floor, leaked-indentation record and
+   * hand-offs are the caller's. */
+  while (g_nsaved > m.nsaved) insp_saved_restore(&g_saved[--g_nsaved]);
   if (g_nseen > m.nseen) g_nseen = m.nseen;
   g_indent = m.indent;
   g_cur_depth = m.cur_depth;
-  g_pending_seen = NULL;
+  g_pending_seen = m.pending_seen;
+  if (g_nframes > 0 && g_nframes == m.nframes) insp_top()->failed = m.top_failed;
 }
 
 /* ── string values (formatPrimitive's string half) ───────────────────── */
@@ -1671,21 +1988,33 @@ ScrStr *scr_insp_str(ScrStr *s) {
           ib_cstr(&out, " +\n");
           ib_spaces(&out, g_indent + 2);
         }
-        if (insp_styling()) insp_style_open(&out, INSP_STRING);
-        insp_quote_into(&out, v + chunk_start, end - chunk_start);
-        if (insp_styling()) insp_style_close(&out, INSP_STRING);
+        if (insp_styling()) {
+          if (!insp_style_open(&out, INSP_STRING)) goto styled_failed;
+          insp_quote_into(&out, v + chunk_start, end - chunk_start);
+          if (!insp_style_close(&out, INSP_STRING)) goto styled_failed;
+        } else {
+          insp_quote_into(&out, v + chunk_start, end - chunk_start);
+        }
         chunk_start = end;
         first = false;
       }
     }
-  } else {
-    if (insp_styling()) insp_style_open(&out, INSP_STRING);
+  } else if (insp_styling()) {
+    if (!insp_style_open(&out, INSP_STRING)) goto styled_failed;
     insp_quote_into(&out, v, vlen);
-    if (insp_styling()) insp_style_close(&out, INSP_STRING);
+    if (!insp_style_close(&out, INSP_STRING)) goto styled_failed;
+  } else {
+    insp_quote_into(&out, v, vlen);
   }
   if (trailer[0]) ib_cstr(&out, trailer);
   free(val.data);
-  return ib_take(&out);
+  return insp_buf_take(&out);
+styled_failed:
+  /* The style callback threw: the partial text is dropped and the failure
+   * propagates. */
+  free(val.data);
+  ib_reset(&out);
+  return NULL;
 }
 
 /* ── regex / Buffer / Error leaves ───────────────────────────────────── */
@@ -1698,7 +2027,7 @@ ScrStr *scr_insp_regex(ScrRegex *re) {
   ib_bytes(&out, re->source->data, re->source->len);
   ib_char(&out, '/');
   ib_bytes(&out, re->flags->data, re->flags->len);
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* Named properties of a typed array, Buffer or DataView (its
@@ -1720,7 +2049,8 @@ static ScrStr *insp_held_entry(ScrDyn *owner, const ScrDynProp *held, const ScrS
                                double recurse, double depth);
 static void insp_table_symbols(ScrDyn *table, ScrDyn *owner, double recurse, double depth);
 static bool insp_fmt_object(const ScrDyn *value);
-static void insp_key_into(InspBuf *b, const char *key, size_t len);
+static INSP_MUST_CHECK bool insp_key_into(InspBuf *b, const char *key, size_t len);
+static ScrStr *insp_key_text(const char *key, size_t len, bool brackets);
 
 /* An entry's borrowed fields held for a render that runs user code: the key
  * copied into an owned string, and the data value (or both accessor
@@ -1805,18 +2135,32 @@ static ScrStr *insp_view_property(ScrDyn *props, const ScrBytes *b, ScrDyn *box,
     if (owned) scr_dyn_release(self);
   }
   if (!val) {
+    if (!held.accessor) insp_prop_child_undo();
     scr_str_release(key);
     insp_prop_drop(&held, own_key);
     if (symbol) scr_dyn_release(symbol);
     return NULL;
   }
-  InspBuf kb = {0};
   bool brackets = !held.enumerable && bracket_hidden;
-  if (brackets) ib_char(&kb, '[');
-  if (key) ib_bytes(&kb, key->data, key->len);
-  else insp_key_into(&kb, own_key->data, own_key->len);
-  if (brackets) ib_char(&kb, ']');
-  ScrStr *keyStr = ib_take(&kb);
+  ScrStr *keyStr;
+  if (key) {
+    InspBuf kb = {0};
+    if (brackets) ib_char(&kb, '[');
+    ib_bytes(&kb, key->data, key->len);
+    if (brackets) ib_char(&kb, ']');
+    keyStr = ib_take(&kb);
+  } else {
+    keyStr = insp_key_text(own_key->data, own_key->len, brackets);
+  }
+  if (!keyStr) {
+    /* The key's span failed after the value composed: both are dropped. */
+    if (!held.accessor) insp_prop_child_undo();
+    scr_str_release(val);
+    scr_str_release(key);
+    insp_prop_drop(&held, own_key);
+    if (symbol) scr_dyn_release(symbol);
+    return NULL;
+  }
   ScrStr *entry = scr_insp_property(keyStr, val, !held.accessor);
   scr_str_release(keyStr);
   scr_str_release(key);
@@ -1841,6 +2185,13 @@ void scr_insp_prop_child(bool object_type) {
  * wider than breakLength starts on the next line at the value's own
  * indentation. */
 ScrStr *scr_insp_property(ScrStr *key, ScrStr *value, bool object_type) {
+  /* A key or a value whose rendering failed (the exception is pending):
+   * the entry is left out, and the extra indent an object property's value
+   * added under compact: true is given back all the same. */
+  if (!key || !value) {
+    if (g_compact == -2 && object_type) g_indent -= 1;
+    return NULL;
+  }
   InspBuf out = {0};
   ib_bytes(&out, key->data, key->len);
   ib_char(&out, ':');
@@ -1853,7 +2204,7 @@ ScrStr *scr_insp_property(ScrStr *key, ScrStr *value, bool object_type) {
   }
   ib_bytes(&out, value->data, value->len);
   if (g_compact == -2 && object_type) g_indent -= 1;
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 static size_t insp_view_property_count(ScrDyn *props) {
@@ -1896,10 +2247,20 @@ static ScrStr *insp_buffer_body(ScrBytes *b, ScrDyn *box) {
   bool first = true;
   for (size_t k = 0; k < insp_view_property_slots(b->properties); k++) {
     ScrStr *entry = insp_view_property(b->properties, b, box, k, 1, 2, false);
+    /* An entry that threw ends the inspection with its exception, whether or
+     * not it composed text before it failed; a NULL without one is a slot
+     * that does not show, which the walk steps over. */
     if (!entry) {
-      /* An entry that threw ends the inspection with its exception. */
-      if (scr_exc_pending()) return NULL;
+      if (scr_exc_pending()) {
+        ib_reset(&out);
+        return NULL;
+      }
       continue;
+    }
+    if (scr_exc_pending()) {
+      scr_str_release(entry);
+      ib_reset(&out);
+      return NULL;
     }
     if (!first || b->len) ib_cstr(&out, ", ");
     first = false;
@@ -1907,7 +2268,7 @@ static ScrStr *insp_buffer_body(ScrBytes *b, ScrDyn *box) {
     scr_str_release(entry);
   }
   ib_char(&out, '>');
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 ScrStr *scr_insp_buffer(ScrBytes *b) { return insp_buffer_body(b, NULL); }
@@ -1949,7 +2310,7 @@ static ScrStr *scr_insp_array_buffer(const ScrBytes *h, const char *cls, double 
     ib_char(&out, '[');
     ib_cstr(&out, cls);
     ib_char(&out, ']');
-    return ib_take(&out);
+    return insp_buf_take(&out);
   }
   size_t len = (size_t)scr_bytes_byte_len(h);
   size_t shown = (double)len < g_max_array_length ? len : (size_t)g_max_array_length;
@@ -1958,9 +2319,12 @@ static ScrStr *scr_insp_array_buffer(const ScrBytes *h, const char *cls, double 
   if (shown) scr_bytes_read(h, 0, head, shown);
   static const char hex[] = "0123456789abcdef";
   InspBuf contents = {0};
-  if (insp_styling()) insp_style_open(&contents, INSP_SPECIAL);
-  ib_cstr(&contents, "[Uint8Contents]");
-  if (insp_styling()) insp_style_close(&contents, INSP_SPECIAL);
+  if (!insp_span_cstr(&contents, INSP_SPECIAL, "[Uint8Contents]")) {
+    /* The label's span failed: no frame opened yet, nothing renders. */
+    free(head);
+    ib_reset(&contents);
+    return NULL;
+  }
   ib_cstr(&contents, ": <");
   for (size_t i = 0; i < shown; i++) {
     if (i) ib_char(&contents, ' ');
@@ -1980,6 +2344,12 @@ static ScrStr *scr_insp_array_buffer(const ScrBytes *h, const char *cls, double 
   scr_insp_entry(entry, false);
   scr_str_release(entry);
   entry = insp_styled_num_prop("[byteLength]", (double)len);
+  if (!entry || insp_failed()) {
+    /* The count's spans failed: the frame is dropped and nothing renders. */
+    scr_str_release(entry);
+    insp_frame_pop();
+    return NULL;
+  }
   scr_insp_entry(entry, false);
   scr_str_release(entry);
   InspBuf open = {0};
@@ -2001,21 +2371,41 @@ static ScrStr *scr_insp_array_buffer(const ScrBytes *h, const char *cls, double 
 static ScrStr *insp_data_view_body(const ScrBytes *b, double recurse, double depth,
                                    ScrDyn *box) {
   if (recurse > depth) return scr_str_new("[DataView]", 10);
-  if (insp_hidden_shared_view(b)) return scr_str_new("", 0);
+  /* The refusal of a shared backing view throws: nothing renders for it. */
+  if (insp_hidden_shared_view(b)) return NULL;
   const ScrBytes *owner = b->backing ? b->backing : b;
   scr_insp_begin(recurse + 1);
   ScrStr *entry = insp_styled_num_prop("[byteLength]", scr_bytes_byte_len(b));
   scr_insp_entry(entry, false);
   scr_str_release(entry);
+  if (insp_failed()) {
+    insp_frame_pop();
+    return NULL;
+  }
   entry = insp_styled_num_prop("[byteOffset]", scr_bytes_byte_offset(b));
   scr_insp_entry(entry, false);
   scr_str_release(entry);
+  if (insp_failed()) {
+    insp_frame_pop();
+    return NULL;
+  }
   ScrStr *buffer = scr_insp_array_buffer(owner, owner->shared ? "SharedArrayBuffer" : "ArrayBuffer",
                                          recurse + 1, depth);
+  if (!buffer || insp_failed()) {
+    scr_str_release(buffer);
+    /* The buffer's own rendering failed: this frame is dropped and the
+     * exception ends the inspection, as any failed child render does. */
+    insp_frame_pop();
+    return NULL;
+  }
   InspBuf eb = {0};
-  if (insp_styling()) insp_style_open(&eb, INSP_STRING);
-  ib_cstr(&eb, "[buffer]");
-  if (insp_styling()) insp_style_close(&eb, INSP_STRING);
+  if (!insp_span_cstr(&eb, INSP_STRING, "[buffer]")) {
+    /* The label's span failed: the entry and the frame are dropped. */
+    ib_reset(&eb);
+    scr_str_release(buffer);
+    insp_frame_pop();
+    return NULL;
+  }
   ib_cstr(&eb, ": ");
   ib_bytes(&eb, buffer->data, buffer->len);
   scr_str_release(buffer);
@@ -2023,11 +2413,23 @@ static ScrStr *insp_data_view_body(const ScrBytes *b, double recurse, double dep
   scr_insp_entry(entry, false);
   scr_str_release(entry);
   for (size_t k = 0; k < insp_view_property_slots(b->properties); k++) {
+    if (insp_failed()) {
+      insp_frame_pop();
+      return NULL;
+    }
     entry = insp_view_property(b->properties, b, box, k, recurse + 1, depth, true);
     if (!entry) {
-      /* An entry that threw ends the inspection with its exception. */
-      if (scr_exc_pending()) return NULL;
-      continue;
+      /* A NULL without an exception is a slot that does not show. */
+      if (!scr_exc_pending()) continue;
+      insp_frame_pop();
+      return NULL;
+    }
+    if (scr_exc_pending()) {
+      /* An entry that threw ends the inspection with its exception, and the
+       * frame this render opened is dropped with it. */
+      scr_str_release(entry);
+      insp_frame_pop();
+      return NULL;
     }
     scr_insp_entry(entry, false);
     scr_str_release(entry);
@@ -2238,17 +2640,17 @@ static bool insp_core_frame(const char *line, size_t len) {
 }
 
 /* Appends one styled span: `text` in the given style when the rendering is
- * colored, plain otherwise. */
-static void insp_spanned_into(InspBuf *b, const char *text, size_t len, InspStyle style) {
-  if (insp_styling()) insp_style_open(b, style);
-  ib_bytes(b, text, len);
-  if (insp_styling()) insp_style_close(b, style);
+ * colored, plain otherwise. false when the span failed (exception pending). */
+static INSP_MUST_CHECK bool insp_spanned_into(InspBuf *b, const char *text, size_t len,
+                                              InspStyle style) {
+  return insp_span(b, style, text, len);
 }
 
 /* Node's markNodeModules: the package name of each `/node_modules/<name>/`
  * segment of a frame line takes the 'module' style, `@scope/name` included;
- * a "node_modules" that is not a whole path segment stays plain. */
-static void insp_mark_node_modules_into(InspBuf *b, const char *line, size_t len) {
+ * a "node_modules" that is not a whole path segment stays plain. false when a
+ * span failed (exception pending; `b` holds partial text to drop). */
+static INSP_MUST_CHECK bool insp_mark_node_modules_into(InspBuf *b, const char *line, size_t len) {
   size_t last = 0, from = 0;
   bool marked = false;
   for (;;) {
@@ -2274,13 +2676,14 @@ static void insp_mark_node_modules_into(InspBuf *b, const char *line, size_t len
       while (next < len && line[next] != before) next++;
       name_end = next;
     }
-    insp_spanned_into(b, line + name_start, name_end - name_start, INSP_MODULE);
+    if (!insp_spanned_into(b, line + name_start, name_end - name_start, INSP_MODULE)) return false;
     last = name_end;
     from = name_end;
     marked = true;
   }
   if (!marked) ib_bytes(b, line, len);
   else ib_bytes(b, line + last, len - last);
+  return true;
 }
 
 /* Node's markCwd over one line: `dir` (`cwd`, or its file:// href when the
@@ -2289,9 +2692,11 @@ static void insp_mark_node_modules_into(InspBuf *b, const char *line, size_t len
  * directory, and a closing parenthesis that ends such a line on its own.
  * Appends the marked line and answers true; false, with nothing appended,
  * when the line does not carry the directory — which is what makes
- * formatError retry with the href. */
+ * formatError retry with the href. A span that fails sets *failed (the
+ * exception is pending and `b` holds partial text to drop) and answers true,
+ * so no retry runs. */
 static bool insp_mark_cwd_into(InspBuf *b, const char *line, size_t len, const char *dir,
-                               size_t dir_len) {
+                               size_t dir_len, bool *failed) {
   size_t pos = SIZE_MAX;
   for (size_t k = 0; dir_len && k + dir_len <= len; k++)
     if (memcmp(line + k, dir, dir_len) == 0) {
@@ -2311,9 +2716,12 @@ static bool insp_mark_cwd_into(InspBuf *b, const char *line, size_t len, const c
   if (dir_end > len) dir_end = len;
   if (end < dir_end) end = dir_end;
   ib_bytes(b, line, start);
-  insp_spanned_into(b, line + start, dir_end - start, INSP_UNDEFINED);
+  if (!insp_spanned_into(b, line + start, dir_end - start, INSP_UNDEFINED)) {
+    *failed = true;
+    return true;
+  }
   ib_bytes(b, line + dir_end, end - dir_end);
-  if (trailing_paren) insp_spanned_into(b, ")", 1, INSP_UNDEFINED);
+  if (trailing_paren && !insp_spanned_into(b, ")", 1, INSP_UNDEFINED)) *failed = true;
   return true;
 }
 
@@ -2409,14 +2817,15 @@ static ScrStr *insp_cwd_to_file_url(const char *cwd, size_t len) {
       ib_char(&out, (char)c);
     }
   }
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* formatError's colored stack: the "Name: message" header stays plain, and
  * each frame line is dim when it names a builtin module, else marked by
  * markNodeModules and markCwd (retried with the working directory's
  * file:// href, percent-encoded as pathToFileURL spells it). The caller
- * adds the indentation, as Node's final replaceAll does. +1. */
+ * adds the indentation, as Node's final replaceAll does. +1, or NULL with the
+ * exception pending when a frame's span failed (the palette threw). */
 static ScrStr *insp_colored_stack(const ScrStr *stack) {
   size_t start = SIZE_MAX;
   for (size_t i = 0; i + 7 <= stack->len; i++)
@@ -2427,7 +2836,7 @@ static ScrStr *insp_colored_stack(const ScrStr *stack) {
   InspBuf out = {0};
   if (start == SIZE_MAX) {
     ib_bytes(&out, stack->data, stack->len);
-    return ib_take(&out);
+    return insp_buf_take(&out);
   }
   ib_bytes(&out, stack->data, start);
   char cwd_buf[4096];
@@ -2443,38 +2852,53 @@ static ScrStr *insp_colored_stack(const ScrStr *stack) {
     const char *line = stack->data + pos;
     size_t len = line_end - pos;
     ib_char(&out, '\n');
+    bool failed = false;
     if (insp_core_frame(line, len)) {
-      insp_spanned_into(&out, line, len, INSP_UNDEFINED);
+      failed = !insp_spanned_into(&out, line, len, INSP_UNDEFINED);
     } else {
       InspBuf marked = {0};
-      insp_mark_node_modules_into(&marked, line, len);
-      ScrStr *modules = ib_take(&marked);
-      if (!insp_mark_cwd_into(&out, modules->data, modules->len, cwd, cwd_len) &&
-          !insp_mark_cwd_into(&out, modules->data, modules->len, href ? href->data : NULL,
-                              href ? href->len : 0))
-        ib_bytes(&out, modules->data, modules->len);
-      scr_str_release(modules);
+      if (!insp_mark_node_modules_into(&marked, line, len)) {
+        ib_reset(&marked);
+        failed = true;
+      } else {
+        ScrStr *modules = ib_take(&marked);
+        if (!insp_mark_cwd_into(&out, modules->data, modules->len, cwd, cwd_len, &failed) &&
+            !insp_mark_cwd_into(&out, modules->data, modules->len, href ? href->data : NULL,
+                                href ? href->len : 0, &failed))
+          ib_bytes(&out, modules->data, modules->len);
+        scr_str_release(modules);
+      }
+    }
+    if (failed) {
+      /* A frame's span failed: the stack composes nothing. */
+      scr_str_release(href);
+      ib_reset(&out);
+      return NULL;
     }
     if (line_end >= stack->len) break;
     pos = line_end + 1;
   }
   scr_str_release(href);
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* Appends the base an error's stack renders as: the stack text itself, or
- * Node's bracket form when it carries no frame line. */
-static void insp_stack_base_into(InspBuf *b, const ScrStr *stack) {
+ * Node's bracket form when it carries no frame line. false when the colored
+ * stack failed (the exception is pending; `b` may hold partial text the
+ * caller drops). */
+static INSP_MUST_CHECK bool insp_stack_base_into(InspBuf *b, const ScrStr *stack) {
   bool frames = insp_stack_has_frames(stack);
   if (!frames) ib_char(b, '[');
   if (frames && g_colors) {
     ScrStr *colored = insp_colored_stack(stack);
+    if (!colored) return false;
     insp_indented_into(b, colored);
     scr_str_release(colored);
   } else {
     insp_indented_into(b, stack);
   }
   if (!frames) ib_char(b, ']');
+  return true;
 }
 
 /* Node's constructor name of a runtime error class, which improveStack
@@ -2538,29 +2962,38 @@ static ScrStr *insp_improve_stack(const ScrStr *text, const char *name, size_t n
     ib_char(&out, ']');
   }
   ib_bytes(&out, text->data + name_len, text->len - name_len);
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
-/* An error's own `cause` property and whether it is enumerable, read where
- * `e.cause` reads it: the error's checked-dynamic node when it has one,
- * else its slot. NULL when it has none (borrowed; `view` holds a
- * materialized node the caller releases). */
-static ScrDyn *insp_error_cause(ScrError *e, bool *enumerable, ScrDyn **view) {
+/* An error's own `cause` property, read where `e.cause` reads it: the
+ * error's checked-dynamic node when it has one, else its slot. Answers
+ * whether there is one; *prop is the entry (borrowed: a data value, or an
+ * accessor, which has no value and renders as one), *owner the node that
+ * holds it (borrowed, NULL for the slot), and *view a materialized node the
+ * caller releases. False with the exception pending when the view's build
+ * threw. */
+static bool insp_error_cause(ScrError *e, ScrDynProp *prop, ScrDyn **owner, ScrDyn **view) {
   *view = NULL;
+  *owner = NULL;
+  memset(prop, 0, sizeof *prop);
   ScrDyn *node = scr_errdyn_view_of(e);
-  if (node != NULL && node->kind == SCR_DYN_TYPED_REF) node = *view = scr_dyn_typed_ref_materialize(node);
-  if (node != NULL && node->kind == SCR_DYN_OBJ) {
-    for (size_t i = 0; i < scr_dyn_obj_count(node); i++) {
-      ScrDynProp ent = scr_dyn_obj_prop_at(node, i);
-      if (ent.key_len == 5 && memcmp(ent.key, "cause", 5) == 0) {
-        *enumerable = ent.enumerable;
-        return ent.value;
-      }
-    }
-    return NULL;
+  if (node != NULL && node->kind == SCR_DYN_TYPED_REF) {
+    node = *view = insp_materialize(node);
+    if (node == NULL) return false; /* the view's build threw; exception pending */
   }
-  *enumerable = e->cause_enumerable;
-  return e->error_cause;
+  if (node != NULL && node->kind == SCR_DYN_OBJ) {
+    size_t i = scr_dyn_obj_index_of(node, "cause", 5);
+    if (i == SIZE_MAX) return false;
+    *prop = scr_dyn_obj_prop_at(node, i);
+    *owner = node;
+    return true;
+  }
+  if (e->error_cause == NULL) return false;
+  prop->key = "cause";
+  prop->key_len = 5;
+  prop->value = e->error_cause;
+  prop->enumerable = e->cause_enumerable;
+  return true;
 }
 
 /* Whether an error subclass instance's property bag (its properties
@@ -2578,11 +3011,14 @@ bool scr_insp_error_bag_has_properties(ScrDyn *bag) {
 
 /* Whether a program-declared error subclass instance has an own `cause`. */
 bool scr_insp_error_has_cause(ScrError *e) {
-  bool enumerable;
-  ScrDyn *view;
-  bool has = insp_error_cause(e, &enumerable, &view) != NULL;
+  ScrDynProp prop;
+  ScrDyn *owner, *view;
+  bool has = insp_error_cause(e, &prop, &owner, &view);
   scr_dyn_release(view);
-  return has;
+  /* A view whose build threw answers no with that exception pending: the
+   * compiled caller checks for it after the call (insp.errorHasCause may
+   * throw) and the render fails, without asking for the cause. */
+  return has && !scr_exc_pending();
 }
 
 /* The entry formatError prints for an error's own `cause`: `cause: value`
@@ -2590,36 +3026,62 @@ bool scr_insp_error_has_cause(ScrError *e) {
  * is not (the constructor's options). The caller checked that it has one
  * (scr_insp_error_has_cause). +1 */
 ScrStr *scr_insp_error_cause(ScrError *e, double recurse, double depth) {
-  bool enumerable;
-  ScrDyn *view;
-  ScrDyn *cause = insp_error_cause(e, &enumerable, &view);
-  ScrStr *value = cause != NULL ? insp_dyn_walk(cause, recurse, depth) : scr_str_new("undefined", 9);
+  if (scr_exc_pending()) return NULL; /* a failure the caller has not checked yet */
+  ScrDynProp prop;
+  ScrDyn *owner, *view;
+  /* The cause is borrowed from the error's view, and its render runs program
+   * code (getters, custom inspectors) that can replace the view's `cause`:
+   * it is held for the length of the render. */
+  bool has = insp_error_cause(e, &prop, &owner, &view);
+  if (scr_exc_pending()) {
+    scr_dyn_release(view);
+    return NULL; /* the error's view failed to build */
+  }
+  bool enumerable = prop.enumerable;
+  ScrStr *value;
+  if (!has || (!prop.accessor && prop.value == NULL)) {
+    value = scr_str_new("undefined", 9);
+  } else {
+    /* An accessor renders as Node's formatProperty renders one: the label,
+     * or the getter's answer under ctx.getters. */
+    ScrStr *key = NULL;
+    ScrDynProp held = insp_prop_hold(&prop, &key);
+    value = held.accessor ? insp_accessor_value(&held, owner, recurse, depth)
+                          : insp_dyn_walk(held.value, recurse, depth);
+    insp_prop_drop(&held, key);
+  }
   scr_dyn_release(view);
+  if (!value) return NULL; /* the cause's own render failed, exception pending */
   InspBuf out = {0};
   ib_cstr(&out, enumerable ? "cause: " : "[cause]: ");
   ib_bytes(&out, value->data, value->len);
   scr_str_release(value);
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* A runtime error through its node: the cached one, or one built from its
  * fields. The stack comes from the error itself — a field-built node's
  * shared `stack` accessor has no error behind it to resolve. */
-ScrStr *scr_insp_error_node(ScrError *e, double recurse, double depth) {
+static ScrStr *insp_error_node_body(ScrError *e, double recurse, double depth) {
+  /* Reading the stack runs the error's accessors: with an exception already
+   * pending, none of it runs for this value, and the exception stands. */
+  if (scr_exc_pending()) return NULL;
   bool pending = scr_exc_pending();
+  double user_scope = insp_user_scope_begin();
   ScrStr *stack = scr_error_stack(e);
+  insp_user_scope_end(user_scope);
   insp_swallow_new_exc(pending);
   ScrDyn *view = scr_errdyn_view_of(e);
   if (view != NULL && view->kind == SCR_DYN_OBJ) {
     ScrStr *out = insp_dyn_error(view, recurse, depth, e, stack, true, NULL);
     scr_str_release(stack);
-    return out;
+    return insp_boundary(out);
   }
   ScrDyn *fields = scr_error_dyn_fields(e);
   ScrStr *out = insp_dyn_error(fields, recurse, depth, e, stack, true, NULL);
   scr_dyn_release(fields);
   scr_str_release(stack);
-  return out;
+  return insp_boundary(out);
 }
 
 /* Errors: formatError over the error's stack — the captured frames under
@@ -2632,9 +3094,11 @@ ScrStr *scr_insp_error_node(ScrError *e, double recurse, double depth) {
  * 'ENOENT', ... }`). Other errors render a stamped `code` slot as their one
  * extra property, and `[Error]` beyond depth. Stack and message newlines
  * indent like Node's formatError tail. */
-ScrStr *scr_insp_error(ScrError *e, double recurse, double depth) {
+static ScrStr *insp_error_body(ScrError *e, double recurse, double depth) {
+  /* The same entry guard as scr_insp_error_node. */
+  if (scr_exc_pending()) return NULL;
   if (e->vt >= &scr_error_vts[0] && e->vt < &scr_error_vts[SCR_ERR_COUNT])
-    return scr_insp_error_node(e, recurse, depth);
+    return insp_boundary(scr_insp_error_node(e, recurse, depth));
   bool has_code = e->code != NULL; /* the stamped slot, read directly (borrowed) */
   if (has_code && recurse > depth) {
     /* `[${getCtxStyle(...)}]` with the trailing space sliced: [Name] */
@@ -2642,14 +3106,22 @@ ScrStr *scr_insp_error(ScrError *e, double recurse, double depth) {
     ib_char(&out, '[');
     ib_str(&out, e->name);
     ib_char(&out, ']');
-    return ib_take(&out);
+    return insp_boundary(ib_take(&out));
   }
   bool pending = scr_exc_pending();
+  double user_scope = insp_user_scope_begin();
   ScrStr *stack = scr_error_stack(e);
+  insp_user_scope_end(user_scope);
   insp_swallow_new_exc(pending);
   InspBuf base = {0};
   if (stack != NULL && stack->len) {
-    insp_stack_base_into(&base, stack);
+    if (!insp_stack_base_into(&base, stack)) {
+      /* The colored stack failed: every value this render holds is released
+       * and the failure answers NULL. */
+      ib_reset(&base);
+      scr_str_release(stack);
+      return insp_boundary(NULL);
+    }
   } else {
     ib_char(&base, '[');
     ib_str(&base, e->name);
@@ -2661,7 +3133,7 @@ ScrStr *scr_insp_error(ScrError *e, double recurse, double depth) {
   }
   scr_str_release(stack);
   ScrStr *base_str = ib_take(&base);
-  if (!has_code) return base_str;
+  if (!has_code) return insp_boundary(base_str);
   scr_insp_begin(recurse + 1);
   {
     InspBuf entry = {0};
@@ -2669,6 +3141,14 @@ ScrStr *scr_insp_error(ScrError *e, double recurse, double depth) {
     ScrStr *code = scr_str_new(e->code->data, e->code->len);
     ScrStr *quoted = scr_insp_str(code);
     scr_str_release(code);
+    if (!quoted) {
+      /* A style callback threw inside the quoted code: the entry composes
+       * nothing, and the error's text is dropped with the frame. */
+      ib_reset(&entry);
+      insp_frame_pop();
+      scr_str_release(base_str);
+      return NULL;
+    }
     ib_str(&entry, quoted);
     scr_str_release(quoted);
     ScrStr *entry_str = ib_take(&entry);
@@ -2681,7 +3161,32 @@ ScrStr *scr_insp_error(ScrError *e, double recurse, double depth) {
   scr_str_release(b0);
   scr_str_release(b1);
   scr_str_release(base_str);
-  return out;
+  return insp_boundary(out);
+}
+
+/* The render entry boundary scr_insp_dyn draws, for the compiled error
+ * renders: the render owns the frames it opens (its fail floor), and a
+ * top-level render is a fresh ctx, so an indentation a contained failure
+ * leaked ends with it. Inside a walk the leak is the walk's, as Node's. */
+static ScrStr *insp_error_entry(ScrStr *(*body)(ScrError *, double, double), ScrError *e,
+                                double recurse, double depth) {
+  if (scr_exc_pending()) return NULL;
+  size_t outer_floor = g_fail_floor;
+  bool top_level = g_nframes == 0;
+  size_t outer_indent = g_indent;
+  g_fail_floor = g_nframes;
+  ScrStr *out = body(e, recurse, depth);
+  g_fail_floor = outer_floor;
+  if (top_level) g_indent = outer_indent;
+  return insp_boundary(out);
+}
+
+ScrStr *scr_insp_error_node(ScrError *e, double recurse, double depth) {
+  return insp_error_entry(insp_error_node_body, e, recurse, depth);
+}
+
+ScrStr *scr_insp_error(ScrError *e, double recurse, double depth) {
+  return insp_error_entry(insp_error_body, e, recurse, depth);
 }
 
 /* ── dyn values (the checked-dynamic JSON dyn) ───────────────────────── */
@@ -2722,34 +3227,59 @@ static ScrStr *insp_accessor_threw(ScrDyn *err, const char *label, double recurs
   /* Node's formatProperty styles the label alone; the space, the
    * `<Inspection threw (...)>` wrapper and its `]` are not part of the
    * label's span. */
-  if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
-  ib_char(&b, '[');
-  ib_cstr(&b, label);
-  ib_char(&b, ':');
-  if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
-  ib_cstr(&b, " <Inspection threw (");
-  ib_bytes(&b, text->data, text->len);
-  ib_cstr(&b, ")>");
-  if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
-  ib_char(&b, ']');
-  if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
+  InspBuf lb = {0};
+  ib_char(&lb, '[');
+  ib_cstr(&lb, label);
+  ib_char(&lb, ':');
+  bool ok = insp_span(&b, INSP_SPECIAL, lb.data, lb.len);
+  ib_reset(&lb);
+  if (ok) {
+    ib_cstr(&b, " <Inspection threw (");
+    ib_bytes(&b, text->data, text->len);
+    ib_cstr(&b, ")>");
+    ok = insp_span(&b, INSP_SPECIAL, "]", 1);
+  }
   scr_str_release(text);
-  return ib_take(&b);
+  if (!ok) {
+    /* A label span failed: the text is dropped and the failure answers. */
+    ib_reset(&b);
+    return NULL;
+  }
+  return insp_buf_take(&b);
 }
 
 /* The `[Label...]` text an INVOKED accessor property renders as: a null
  * and the primitives read `[Label: <value>]`, an object or a function
  * `[Label] <value>` (Node's formatProperty). Rendering the result counts
  * as part of the getter: when it throws, the accessor answers the threw
- * label instead of letting the exception end the inspection. +1, or NULL
- * with an exception pending (the thrown value's own rendering threw). */
+ * label instead of letting the exception end the inspection, and the walk
+ * goes on with the next property. +1, or NULL with an exception pending
+ * (the thrown value's own rendering threw). */
 static ScrStr *insp_accessor_text(ScrDyn *value, const char *label, double recurse,
                                   double depth) {
+  /* The result's render is inside Node's try: a render that fails here, a
+   * sorted comparator that threw included, is the threw answer, and the
+   * failure it marked stays contained instead of ending the inspection. */
+  /* A primitive result opens no frame, so a style failure on it marks the
+   * frame the accessor itself renders into: that mark is the contained
+   * failure's, not the frame's, and is scoped to the render. */
+  bool outer_frame_failed = g_nframes > 0 ? insp_top()->failed : false;
+  bool outer_fail_indent_set = g_fail_indent_set;
+  size_t outer_fail_indent = g_fail_indent;
+  g_fail_indent_set = false;
+  size_t start_indent = g_indent;
   scr_insp_mark();
   ScrStr *text = insp_dyn_walk(value, recurse, depth);
   scr_insp_unwind();
-  if (!text) return NULL;
-  if (scr_exc_pending()) {
+  bool failed = !text || scr_exc_pending();
+  if (g_nframes > 0) insp_top()->failed = outer_frame_failed;
+  /* The contained failure keeps Node's leaked indentation (see
+   * g_fail_indent) for the rest of this inspect call. */
+  if (failed && g_fail_indent_set && g_fail_indent > start_indent)
+    g_indent += g_fail_indent - start_indent;
+  g_fail_indent_set = outer_fail_indent_set;
+  g_fail_indent = outer_fail_indent;
+  if (failed) {
     scr_str_release(text);
     ScrCaught *caught = scr_exc_take();
     if (!caught) return NULL;
@@ -2765,20 +3295,24 @@ static ScrStr *insp_accessor_text(ScrDyn *value, const char *label, double recur
   /* The label's span covers `[Getter]` / `[Getter:` only: the space after
    * it and the closing `]` of the primitive form are plain text, as in
    * Node's formatProperty. */
-  if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
-  ib_char(&b, '[');
-  ib_cstr(&b, label);
-  ib_char(&b, object ? ']' : ':');
-  if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
-  ib_char(&b, ' ');
-  ib_bytes(&b, text->data, text->len);
-  scr_str_release(text);
-  if (!object) {
-    if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
-    ib_char(&b, ']');
-    if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
+  InspBuf lb = {0};
+  ib_char(&lb, '[');
+  ib_cstr(&lb, label);
+  ib_char(&lb, object ? ']' : ':');
+  bool ok = insp_span(&b, INSP_SPECIAL, lb.data, lb.len);
+  ib_reset(&lb);
+  if (ok) {
+    ib_char(&b, ' ');
+    ib_bytes(&b, text->data, text->len);
+    if (!object) ok = insp_span(&b, INSP_SPECIAL, "]", 1);
   }
-  return ib_take(&b);
+  scr_str_release(text);
+  if (!ok) {
+    /* A label span failed: the text is dropped and the failure answers. */
+    ib_reset(&b);
+    return NULL;
+  }
+  return insp_buf_take(&b);
 }
 
 /* An INVOKED accessor property's value for the lowered renders, which
@@ -2801,6 +3335,9 @@ ScrStr *scr_insp_accessor_result(ScrDyn *value, ScrStr *label, double recurse, d
  * value's own rendering threw). */
 static ScrStr *insp_accessor_value(const ScrDynProp *ent, ScrDyn *owner, double recurse,
                                    double depth) {
+  /* No getter runs once the render has failed: its result's rendering could
+   * take the pending exception for its own and swallow it. */
+  if (insp_failed()) return NULL;
   ScrDynProp held = *ent;
   bool get = held.getter && held.getter->kind == SCR_DYN_FUNC;
   bool set = held.setter && held.setter->kind == SCR_DYN_FUNC;
@@ -2849,10 +3386,12 @@ static ScrStr *insp_accessor_value(const ScrDynProp *ent, ScrDyn *owner, double 
   return out;
 }
 
-static void insp_key_into(InspBuf *b, const char *key, size_t len) {
+/* Appends formatProperty's key text. false when its span failed (the
+ * exception is pending; `b` holds partial text the caller drops). */
+static INSP_MUST_CHECK bool insp_key_into(InspBuf *b, const char *key, size_t len) {
   if (len == 9 && memcmp(key, "__proto__", 9) == 0) {
     ib_cstr(b, "['__proto__']");
-    return;
+    return true;
   }
   bool bare = len > 0;
   for (size_t i = 0; bare && i < len; i++) {
@@ -2861,24 +3400,35 @@ static void insp_key_into(InspBuf *b, const char *key, size_t len) {
     bool tail_ok = head_ok || (c >= '0' && c <= '9');
     bare = i == 0 ? head_ok : tail_ok;
   }
-  if (bare) {
-    if (insp_styling()) insp_style_open(b, INSP_NAME);
-    ib_bytes(b, key, len);
-    if (insp_styling()) insp_style_close(b, INSP_NAME);
-  } else {
-    if (insp_styling()) insp_style_open(b, INSP_STRING);
+  if (bare) return insp_span(b, INSP_NAME, key, len);
+  if (!insp_styling()) {
     insp_quote_into(b, key, len);
-    if (insp_styling()) insp_style_close(b, INSP_STRING);
+    return true;
   }
+  if (!insp_style_open(b, INSP_STRING)) return false;
+  insp_quote_into(b, key, len);
+  return insp_style_close(b, INSP_STRING);
+}
+
+/* formatProperty's key as its own text, bracketed for a hidden key: +1, or
+ * NULL with the exception pending when its span failed. */
+static ScrStr *insp_key_text(const char *key, size_t len, bool brackets) {
+  InspBuf b = {0};
+  if (brackets) ib_char(&b, '[');
+  if (!insp_key_into(&b, key, len)) {
+    ib_reset(&b);
+    return NULL;
+  }
+  if (brackets) ib_char(&b, ']');
+  return insp_buf_take(&b);
 }
 
 /* Property-name rendering for the synthesized index-signature record
  * helpers (their keys are runtime strings, so the bare-or-quoted ladder
  * must run here): insp_key_into over a ScrStr. Borrows; result +1. */
 ScrStr *scr_insp_key(ScrStr *k) {
-  InspBuf b = {0};
-  insp_key_into(&b, k->data, k->len);
-  return ib_take(&b);
+  if (!k) return NULL; /* the key's own render failed; exception pending */
+  return insp_key_text(k->data, k->len, false);
 }
 
 /* The full inspect over a dyn tree — the one runtime type whose SHAPE
@@ -2946,7 +3496,7 @@ static const ScrDynProp *insp_error_hidden_entry(const ScrDyn *d, const char *ke
 /* How many properties formatError prints after the stack: the enumerable
  * own properties other than name, message and stack, plus a non-enumerable
  * `cause` and an `errors` array (AggregateError's). */
-static size_t insp_error_extra(const ScrDyn *d) {
+static size_t insp_error_extra(const ScrDyn *d, bool *errors_accessor) {
   size_t extra = 0;
   for (size_t i = 0; i < scr_dyn_obj_count(d); i++) {
     ScrDynProp ent = scr_dyn_obj_prop_at(d, i);
@@ -2967,8 +3517,44 @@ static size_t insp_error_extra(const ScrDyn *d) {
   ScrDynProp cause_prop, errors_prop;
   const ScrDynProp *cause = insp_error_hidden_entry(d, "cause", 5, &cause_prop);
   const ScrDynProp *errors = insp_error_hidden_entry(d, "errors", 6, &errors_prop);
-  if (errors && errors->value->kind != SCR_DYN_ARR) errors = NULL;
+  /* An accessor `errors` is listed only when its getter answers an array
+   * (insp_error_errors_probe, which the caller runs once): not counted here. */
+  *errors_accessor = errors != NULL && errors->accessor;
+  if (errors && (errors->accessor || errors->value->kind != SCR_DYN_ARR)) errors = NULL;
   return extra + (cause != NULL) + (errors != NULL);
+}
+
+/* formatError's `err.errors` read, for an own accessor `errors`: Node gets
+ * it once (the getter runs, in the user scope), lists the key only when
+ * the answer is an array and the property is still the error's own, and
+ * swallows a throw. Answers whether to list it;
+ * false, running nothing, for a data property or none. */
+static bool insp_error_errors_probe(ScrDyn *d) {
+  size_t i = scr_dyn_obj_index_of(d, "errors", 6);
+  if (i == SIZE_MAX) return false;
+  ScrDynProp ent = scr_dyn_obj_prop_at(d, i);
+  if (!ent.accessor || ent.getter == NULL || ent.getter->kind != SCR_DYN_FUNC) return false;
+  if (scr_exc_pending()) return false;
+  /* Held across the call: the getter may delete the property. */
+  ScrDyn *getter = scr_dyn_retain(ent.getter);
+  double scope = insp_user_scope_begin();
+  scr_dyn_this_push_dyn(d);
+  ScrDyn *answer = scr_dyn_call(getter, NULL, 0, "getter");
+  scr_dyn_this_pop();
+  insp_user_scope_end(scope);
+  scr_dyn_release(getter);
+  bool array = answer != NULL && answer->kind == SCR_DYN_ARR;
+  scr_dyn_release(answer);
+  insp_swallow_new_exc(false);
+  /* Node lists the key when `ArrayIsArray(errors) && hasOwnProperty(err,
+   * 'errors')`, the own check after the get: a getter that deletes its
+   * own property leaves nothing to list. */
+  return array && !scr_exc_pending() && scr_dyn_obj_index_of(d, "errors", 6) != SIZE_MAX;
+}
+
+static bool insp_error_has_accessor_errors(const ScrDyn *d) {
+  size_t i = scr_dyn_obj_index_of(d, "errors", 6);
+  return i != SIZE_MAX && scr_dyn_obj_prop_at(d, i).accessor;
 }
 
 /* The own entries a showHidden error prints: every own string key and
@@ -2998,19 +3584,19 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
    * `error`): Node's [Circular *N], and <ref *N> on the outer rendering. */
   double circular = scr_insp_circ_check(d);
   if (circular != 0) return scr_insp_circular(circular);
-  /* The depth answer is decided before any stack getter runs, as Node's
-   * is; its [Name] form names the `name` the error reads then. */
-  const ScrDyn *depth_name = insp_error_slot(d, "name", 4);
-  size_t extra = g_show_hidden ? insp_error_shown(d) : insp_error_extra(d);
-  if (extra > 0 && recurse > depth) {
-    /* `[${getCtxStyle(...)}]` with the trailing space sliced: [Name] */
-    InspBuf out = {0};
-    ib_char(&out, '[');
-    if (depth_name != NULL) ib_str(&out, depth_name->v.str);
-    else ib_cstr(&out, "Error");
-    ib_char(&out, ']');
-    return ib_take(&out);
-  }
+  /* Node snapshots the error's keys, then formatError runs in full -- the
+   * stack getter, the name and message reads, the `errors` get -- and only
+   * then does the depth answer its [Name] form, when keys remain (none
+   * left prints the stack form at any depth). That form is getCtxStyle's
+   * constructor name (`[TypeError]` whatever `name` says); with no class
+   * known, the `name` the error had before those getters ran, held (+1)
+   * across them: a getter can replace or delete the property that lends
+   * it. */
+  const ScrDyn *depth_slot = insp_error_slot(d, "name", 4);
+  ScrStr *depth_name = depth_slot != NULL ? scr_str_retain(depth_slot->v.str) : NULL;
+  bool hidden_errors_accessor = false;
+  size_t extra = g_show_hidden ? insp_error_shown(d) : insp_error_extra(d, &hidden_errors_accessor);
+  int errors_listed = -1;
   /* The constructor name Node's improveStack compares the error's `name`
    * against: the capsule's class when the caller names it, else the view's
    * class, else the runtime error class behind it. */
@@ -3030,7 +3616,9 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
   ScrStr *owned_stack = NULL;
   {
     bool pending = scr_exc_pending();
+    double user_scope = insp_user_scope_begin();
     owned_stack = scr_error_dyn_stack_text(d);
+    insp_user_scope_end(user_scope);
     bool threw = !pending && scr_exc_pending();
     insp_swallow_new_exc(pending);
     /* The shared accessor resolves its error through the identity cache,
@@ -3060,12 +3648,40 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
     const ScrDyn *slot = insp_error_slot(d, "message", 7);
     if (slot != NULL) message_text = scr_str_retain(slot->v.str);
   }
-  bool assertion = name_text != NULL && name_text->len == 14 &&
-                   memcmp(name_text->data, "AssertionError", 14) == 0;
+  /* AssertionError's own [util.inspect.custom] (depth 0, actual and
+   * expected shortened) runs only under customInspect, and only for a real
+   * AssertionError: the class when the error is known, else the name. */
+  bool assertion = g_custom_inspect &&
+                   (owner != NULL ? owner->vt == &scr_error_vts[SCR_ERR_ASSERTION]
+                                  : name_text != NULL && name_text->len == 14 &&
+                                        memcmp(name_text->data, "AssertionError", 14) == 0);
   double value_depth = assertion ? recurse : depth;
   /* Node snapshots the error's keys before formatError reads the stack, so
    * a key a `stack` getter adds does not print: the count decided above,
    * before the getter ran, is what the tail renders. */
+  /* formatError's `err.errors` get, after the stack, name and message: an
+   * accessor's answer decides whether the key lists. */
+  if (insp_error_has_accessor_errors(d)) {
+    errors_listed = insp_error_errors_probe(d);
+    if (hidden_errors_accessor && errors_listed) extra++;
+  }
+  if (extra > 0 && recurse > depth) {
+    /* `[${getCtxStyle(...)}]` with the trailing space sliced: [Name] */
+    InspBuf out = {0};
+    ib_char(&out, '[');
+    const char *constructor = class_name != NULL ? class_name : native_class;
+    if (constructor != NULL) ib_cstr(&out, constructor);
+    else if (depth_name != NULL) ib_str(&out, depth_name);
+    else ib_cstr(&out, "Error");
+    ib_char(&out, ']');
+    scr_str_release(depth_name);
+    scr_str_release(name_text);
+    scr_str_release(message_text);
+    scr_str_release(owned_stack);
+    scr_error_release(resolved);
+    return insp_buf_take(&out);
+  }
+  scr_str_release(depth_name);
   size_t shown = extra;
   const ScrStr *text = owned_stack;
   /* getStackString's fallback: Error.prototype.toString from the slots. */
@@ -3089,8 +3705,9 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       ? insp_improve_stack(text, name_data, name_len, display, strlen(display))
       : scr_str_retain((ScrStr *)text);
   InspBuf base = {0};
+  bool base_ok = true;
   if (improved->len) {
-    insp_stack_base_into(&base, improved);
+    base_ok = insp_stack_base_into(&base, improved);
   } else {
     ib_char(&base, '[');
     ib_char(&base, ']');
@@ -3101,6 +3718,12 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
   scr_str_release(message_text);
   scr_str_release(owned_stack);
   scr_error_release(resolved);
+  if (!base_ok) {
+    /* The colored stack failed: the values above are released, no frame has
+     * opened yet, and the failure answers NULL. */
+    ib_reset(&base);
+    return NULL;
+  }
   ScrStr *base_str = ib_take(&base);
   if (shown == 0) return base_str;
   /* The hidden entries are read after the stack getter, and their values
@@ -3109,13 +3732,17 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
   ScrDynProp cause_prop, errors_prop;
   const ScrDynProp *cause = insp_error_hidden_entry(d, "cause", 5, &cause_prop);
   const ScrDynProp *errors = insp_error_hidden_entry(d, "errors", 6, &errors_prop);
-  if (errors && errors->value->kind != SCR_DYN_ARR) errors = NULL;
-  ScrDyn *hidden_value[2] = {
-      cause ? scr_dyn_retain(cause->value) : NULL,
-      errors ? scr_dyn_retain(errors->value) : NULL};
-  ScrStr *hidden_key[2] = {
-      cause ? scr_str_new(cause->key, cause->key_len) : NULL,
-      errors ? scr_str_new(errors->key, errors->key_len) : NULL};
+  /* An accessor `errors` lists when its getter answered an array (the
+   * probe above), and renders as an accessor; a data one when it is one. */
+  if (errors && (errors->accessor ? errors_listed != 1 : errors->value->kind != SCR_DYN_ARR))
+    errors = NULL;
+  /* Held as properties: either can be an accessor (no value), which
+   * renders as Node's formatProperty renders one. */
+  const ScrDynProp *hidden[2] = {cause, errors};
+  ScrDynProp hidden_held[2];
+  ScrStr *hidden_key[2] = {NULL, NULL};
+  for (size_t i = 0; i < 2; i++)
+    if (hidden[i]) hidden_held[i] = insp_prop_hold(hidden[i], &hidden_key[i]);
   scr_insp_begin(recurse + 1);
   scr_insp_seen_push(d);
   if (g_show_hidden) {
@@ -3123,13 +3750,17 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
      * `[stack]` (an accessor), `[message]`, `[cause]`, the program's
      * properties — with hidden keys bracketed, then the symbol keys. */
     for (size_t i = 0; i < scr_dyn_obj_count(d); i++) {
+      if (insp_failed()) break;
       ScrDynProp ent = scr_dyn_obj_prop_at(d, i);
       if (!insp_obj_shows(&ent)) continue;
       bool shortened = assertion && ((ent.key_len == 6 && memcmp(ent.key, "actual", 6) == 0) ||
                                      (ent.key_len == 8 && memcmp(ent.key, "expected", 8) == 0));
       if (!shortened) {
         ScrStr *entry = insp_table_entry(d, d, &ent, recurse + 1, value_depth);
-        if (!entry) break;
+        if (!entry) {
+          insp_fail_frame();
+          break;
+        }
         scr_insp_entry(entry, false);
         scr_str_release(entry);
         if (scr_exc_pending()) break;
@@ -3137,16 +3768,34 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       }
       ScrStr *held_key = NULL;
       ScrDynProp held = insp_prop_hold(&ent, &held_key);
-      ScrDyn *value = insp_assertion_ellipsis(held.value);
+      /* An accessor has no value to shorten: it renders as an accessor. */
+      ScrDyn *value = held.accessor ? NULL : insp_assertion_ellipsis(held.value);
       /* The key renders before the value, whose own getters can change this
        * error's entries; the key and the value are held for both. */
       InspBuf eb = {0};
       if (!ent.enumerable) ib_char(&eb, '[');
-      insp_key_into(&eb, held_key->data, held_key->len);
+      if (!insp_key_into(&eb, held_key->data, held_key->len)) {
+        /* The key's span failed: no value renders, and the dump ends. */
+        ib_reset(&eb);
+        scr_dyn_release(value);
+        insp_prop_drop(&held, held_key);
+        insp_fail_frame();
+        break;
+      }
       if (!ent.enumerable) ib_char(&eb, ']');
       ib_cstr(&eb, ": ");
-      ScrStr *val = insp_dyn_walk(value, recurse + 1, value_depth);
+      ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, value_depth)
+                                  : insp_dyn_walk(value, recurse + 1, value_depth);
       scr_dyn_release(value);
+      if (!val) {
+        /* The value's own render failed; its exception ends the dump, the
+         * entry's unfinished text is dropped with it, and the frame answers
+         * NULL instead of laying out what it has. */
+        ib_reset(&eb);
+        insp_prop_drop(&held, held_key);
+        insp_fail_frame();
+        break;
+      }
       ib_bytes(&eb, val->data, val->len);
       scr_str_release(val);
       insp_prop_drop(&held, held_key);
@@ -3160,6 +3809,7 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
     /* The default view: the enumerable own properties other than name,
      * message and stack, then a hidden cause and errors. */
     for (size_t i = 0; i < scr_dyn_obj_count(d); i++) {
+      if (insp_failed()) break;
       ScrDynProp ent = scr_dyn_obj_prop_at(d, i);
       if (!ent.enumerable) continue;
       if ((ent.key_len == 4 && memcmp(ent.key, "name", 4) == 0) ||
@@ -3170,14 +3820,35 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
                                      (ent.key_len == 8 && memcmp(ent.key, "expected", 8) == 0));
       ScrStr *held_key = NULL;
       ScrDynProp held = insp_prop_hold(&ent, &held_key);
-      ScrDyn *value = shortened ? insp_assertion_ellipsis(held.value) : scr_dyn_retain(held.value);
+      /* An accessor has no value (to shorten or walk): it renders as an
+       * accessor, as Node's formatProperty renders one. */
+      ScrDyn *value = held.accessor ? NULL
+                      : shortened   ? insp_assertion_ellipsis(held.value)
+                                    : scr_dyn_retain(held.value);
       /* The key renders before the value, whose own getters can change this
        * error's entries; the key and the value are held for both. */
       InspBuf eb = {0};
-      insp_key_into(&eb, held_key->data, held_key->len);
+      if (!insp_key_into(&eb, held_key->data, held_key->len)) {
+        /* The key's span failed: no value renders, and the dump ends. */
+        ib_reset(&eb);
+        scr_dyn_release(value);
+        insp_prop_drop(&held, held_key);
+        insp_fail_frame();
+        break;
+      }
       ib_cstr(&eb, ": ");
-      ScrStr *val = insp_dyn_walk(value, recurse + 1, value_depth);
+      ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, value_depth)
+                                  : insp_dyn_walk(value, recurse + 1, value_depth);
       scr_dyn_release(value);
+      if (!val) {
+        /* The value's own render failed; its exception ends the dump, the
+         * entry's unfinished text is dropped with it, and the frame answers
+         * NULL instead of laying out what it has. */
+        ib_reset(&eb);
+        insp_prop_drop(&held, held_key);
+        insp_fail_frame();
+        break;
+      }
       ib_bytes(&eb, val->data, val->len);
       scr_str_release(val);
       insp_prop_drop(&held, held_key);
@@ -3188,17 +3859,32 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
     /* The own enumerable symbols getKeys appends after the string keys. */
     size_t nsymbols = d->symbol_keys ? d->symbol_keys->v.arr.len : 0;
     for (size_t i = 0; i < nsymbols && i < (d->symbol_keys ? d->symbol_keys->v.arr.len : 0); i++) {
+      /* A failed entry above ends the walk: the entries that follow render
+       * nothing, so no getter runs after that failure. */
+      if (insp_failed()) break;
       ScrDynProp ent;
       if (!scr_insp_symbol_entry(d, i, &ent) || !ent.enumerable) continue;
       ScrStr *own_key = NULL;
       ScrDynProp held = insp_prop_hold(&ent, &own_key);
-      ScrStr *key = insp_dyn_walk(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
+      ScrDyn *symbol = scr_dyn_retain(d->symbol_keys->v.arr.items[i]);
+      ScrStr *key = insp_dyn_walk(symbol, recurse + 1, depth);
+      scr_dyn_release(symbol);
       if (!held.accessor) scr_insp_prop_child(true);
       ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, value_depth)
                                   : insp_dyn_walk(held.value, recurse + 1, value_depth);
       if (!val) {
+        if (!held.accessor) insp_prop_child_undo();
         scr_str_release(key);
         insp_prop_drop(&held, own_key);
+        insp_fail_frame();
+        break;
+      }
+      if (!key) {
+        /* The symbol key's own render failed; its exception ends the walk. */
+        if (!held.accessor) insp_prop_child_undo();
+        scr_str_release(val);
+        insp_prop_drop(&held, own_key);
+        insp_fail_frame();
         break;
       }
       ScrStr *entry = scr_insp_property(key, val, !held.accessor);
@@ -3210,8 +3896,15 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       if (scr_exc_pending()) break;
     }
     for (size_t i = 0; i < 2; i++) {
-      if (!hidden_value[i]) continue;
-      ScrStr *val = insp_dyn_walk(hidden_value[i], recurse + 1, value_depth);
+      if (!hidden[i]) continue;
+      ScrStr *val = hidden_held[i].accessor
+          ? insp_accessor_value(&hidden_held[i], d, recurse + 1, value_depth)
+          : insp_dyn_walk(hidden_held[i].value, recurse + 1, value_depth);
+      if (!val) {
+        /* The value's own render failed; exception pending. */
+        insp_fail_frame();
+        break;
+      }
       InspBuf eb = {0};
       ib_char(&eb, '[');
       ib_str(&eb, hidden_key[i]);
@@ -3223,10 +3916,8 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       scr_str_release(entry);
     }
   }
-  for (size_t i = 0; i < 2; i++) {
-    scr_dyn_release(hidden_value[i]);
-    scr_str_release(hidden_key[i]);
-  }
+  for (size_t i = 0; i < 2; i++)
+    if (hidden[i]) insp_prop_drop(&hidden_held[i], hidden_key[i]);
   ScrStr *b0 = scr_str_new("{", 1);
   ScrStr *b1 = scr_str_new("}", 1);
   ScrStr *body = scr_insp_end(base_str, b0, b1, recurse + 1, false, false);
@@ -3250,7 +3941,7 @@ static ScrStr *scr_insp_class_tag(const char *cls, const char *tail) {
     ib_cstr(&out, cls);
     ib_char(&out, ']');
   }
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* Node prints a @@toStringTag that ends with "." and the constructor name
@@ -3271,7 +3962,9 @@ static bool insp_tag_names_class(const char *tag, const char *cls) {
  * nonempty string other than the name. An own tag field is listed with
  * the fields instead. A getter that throws shows no tag, as in Node. */
 static ScrStr *insp_inherited_tag(const ScrDyn *instance, const ScrStr *name) {
+  double user_scope = insp_user_scope_begin();
   ScrStr *tag = scr_dyn_typed_ref_class_tag(instance);
+  insp_user_scope_end(user_scope);
   if (!tag && scr_exc_pending()) scr_exc_clear();
   if (tag && (tag->len == 0 || (tag->len == name->len && memcmp(tag->data, name->data, name->len) == 0))) {
     scr_str_release(tag);
@@ -3291,15 +3984,16 @@ static ScrStr *scr_insp_weak_collection(const char *label, double recurse, doubl
     ib_char(&out, '[');
     ib_cstr(&out, label);
     ib_char(&out, ']');
-    return ib_take(&out);
+    return insp_buf_take(&out);
   }
   ib_cstr(&out, label);
   ib_cstr(&out, " { ");
-  if (insp_styling()) insp_style_open(&out, INSP_SPECIAL);
-  ib_cstr(&out, "<items unknown>");
-  if (insp_styling()) insp_style_close(&out, INSP_SPECIAL);
+  if (!insp_span_cstr(&out, INSP_SPECIAL, "<items unknown>")) {
+    ib_reset(&out);
+    return NULL;
+  }
   ib_cstr(&out, " }");
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* A native iterator: the array and string iterators print Node's empty
@@ -3330,7 +4024,7 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
     ib_cstr(&out, label);
     ib_char(&out, ']');
     if (collection) scr_dyn_release(collection);
-    return ib_take(&out);
+    return insp_buf_take(&out);
   }
   size_t remaining = 0;
   if (map) {
@@ -3342,16 +4036,34 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
     ib_cstr(&out, label);
     ib_cstr(&out, " {  }");
     if (collection) scr_dyn_release(collection);
-    return ib_take(&out);
+    return insp_buf_take(&out);
   }
+  /* Node's formatIterator takes previewEntries' snapshot before anything
+   * renders: the entries it lists are fixed then, and a render callback
+   * that deletes an entry or clears the collection changes neither the
+   * pairs shown nor the "... more items" count. The shown entries are read
+   * (and held) here, under the iteration guard, and rendered after. */
+  size_t shown = remaining;
+  if ((double)shown > g_max_array_length) shown = g_max_array_length > 0 ? (size_t)g_max_array_length : 0;
+  ScrDyn **firsts = shown ? calloc(shown, sizeof *firsts) : NULL;
+  ScrDyn **seconds = shown && pairs ? calloc(shown, sizeof *seconds) : NULL;
+  if (shown && (!firsts || (pairs && !seconds))) scr_trap("scriptc: out of memory\n");
+  size_t taken = 0;
+  scr_map_iter_enter(map);
+  for (double i = scr_map_iter_skip(map, index); i < scr_map_iter_count(map) && taken < shown; i++) {
+    if (!scr_map_iter_live(map, i)) continue;
+    if (pairs) {
+      firsts[taken] = scr_map_dyn_key(map, i);
+      seconds[taken] = kind == 3 ? scr_dyn_retain(firsts[taken]) : scr_map_dyn_value(map, i);
+    } else {
+      firsts[taken] = kind == 2 && selection == 0 ? scr_map_dyn_value(map, i) : scr_map_dyn_key(map, i);
+    }
+    taken++;
+  }
+  scr_map_iter_exit(map);
   ScrStr *base = scr_str_new(label, strlen(label));
   scr_insp_begin(recurse + 1);
-  scr_map_iter_enter(map);
-  size_t shown = 0;
-  for (double i = scr_map_iter_skip(map, index);
-       i < scr_map_iter_count(map) && (double)shown < g_max_array_length; i++) {
-    if (!scr_map_iter_live(map, i)) continue;
-    shown++;
+  for (size_t at = 0; at < taken && !insp_failed(); at++) {
     ScrStr *text;
     if (pairs) {
       /* formatMapIterInner lays each entry out as the pair `[ key, value ]`
@@ -3361,16 +4073,16 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
        * its "... 1 more item" tail. A key or value keeps its own limit
        * inside the pair. */
       scr_insp_begin(recurse + 1);
-      ScrDyn *key = scr_map_dyn_key(map, i);
-      ScrStr *slot = insp_dyn_walk(key, recurse + 1, depth);
+      ScrStr *slot = insp_dyn_walk(firsts[at], recurse + 1, depth);
       scr_insp_entry(slot, false);
       scr_str_release(slot);
-      ScrDyn *value = kind == 3 ? scr_dyn_retain(key) : scr_map_dyn_value(map, i);
-      scr_dyn_release(key);
-      slot = insp_dyn_walk(value, recurse + 1, depth);
-      scr_dyn_release(value);
-      scr_insp_entry(slot, false);
-      scr_str_release(slot);
+      /* A key whose render failed ends the pair: no program code runs for
+       * the value. */
+      if (!insp_failed()) {
+        slot = insp_dyn_walk(seconds[at], recurse + 1, depth);
+        scr_insp_entry(slot, false);
+        scr_str_release(slot);
+      }
       ScrStr *empty = scr_str_new("", 0);
       ScrStr *pb0 = scr_str_new("[", 1);
       ScrStr *pb1 = scr_str_new("]", 1);
@@ -3379,18 +4091,17 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
       scr_str_release(pb0);
       scr_str_release(pb1);
     } else {
-      ScrDyn *item = kind == 2 && selection == 0 ? scr_map_dyn_value(map, i) : scr_map_dyn_key(map, i);
-      text = insp_dyn_walk(item, recurse + 1, depth);
-      scr_dyn_release(item);
+      text = insp_dyn_walk(firsts[at], recurse + 1, depth);
     }
     scr_insp_entry(text, false);
     scr_str_release(text);
-    /* The render above may have consumed the iterator, which ended the
-     * collection's iteration guard; hold it again for the rest of the walk
-     * so the entries this loop still reads do not move under it. */
-    if (map->iter_depth == 0) scr_map_iter_enter(map);
   }
-  scr_map_iter_exit(map);
+  for (size_t at = 0; at < taken; at++) {
+    scr_dyn_release(firsts[at]);
+    if (seconds) scr_dyn_release(seconds[at]);
+  }
+  free(firsts);
+  free(seconds);
   if (remaining > shown) {
     ScrStr *more = scr_insp_more_items((double)(remaining - shown));
     scr_insp_entry(more, false);
@@ -3420,13 +4131,13 @@ static ScrStr *scr_insp_generator(const ScrDyn *d) {
   if (tag[0] == '!') {
     static const char message[] = "util.inspect of this iterator object is not supported yet";
     scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return scr_str_new("", 0);
+    return NULL; /* the refusal threw; the render answers nothing */
   }
   InspBuf out = {0};
   ib_cstr(&out, "Object [");
   ib_cstr(&out, tag);
   ib_cstr(&out, "] {}");
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, bool is_map) {
@@ -3442,7 +4153,7 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   ib_cstr(&head, count);
   if (size == 0) {
     ib_cstr(&head, " {}");
-    return ib_take(&head);
+    return insp_buf_take(&head);
   }
   if (recurse > depth) {
     scr_str_release(ib_take(&head));
@@ -3474,14 +4185,29 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   scr_map_iter_exit(map);
   ScrStr *base = ib_take(&head);
   scr_insp_begin(recurse + 1);
+  ScrStr *out = NULL;
   for (size_t e = 0; e < taken; e++) {
+    /* Stop at the first failed key or value: the entries after it are not
+     * rendered, so no getter runs on a frame that already owes the
+     * comparator's exception, and this frame is dropped so the walk
+     * unwinds from the depth the collection rendered at. */
+    if (insp_failed()) goto failed;
     ScrStr *k = insp_dyn_walk(keys[e], recurse + 1, depth);
+    if (!k || insp_failed()) {
+      scr_str_release(k);
+      goto failed;
+    }
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
     ScrStr *v = insp_dyn_walk(values[e], recurse + 1, depth);
+    if (!v || insp_failed()) {
+      scr_str_release(k);
+      scr_str_release(v);
+      goto failed;
+    }
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");
@@ -3492,12 +4218,6 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     scr_insp_entry(entry, false);
     scr_str_release(entry);
   }
-  for (size_t e = 0; e < taken; e++) {
-    scr_dyn_release(keys[e]);
-    if (is_map) scr_dyn_release(values[e]);
-  }
-  free(keys);
-  free(values);
   if (size > taken) {
     ScrStr *more = scr_insp_more_items((double)(size - taken));
     scr_insp_entry(more, false);
@@ -3505,10 +4225,20 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   }
   ScrStr *b0 = scr_str_new("{", 1);
   ScrStr *b1 = scr_str_new("}", 1);
-  ScrStr *out = scr_insp_end(base, b0, b1, recurse + 1, false, false);
-  scr_str_release(base);
+  out = scr_insp_end(base, b0, b1, recurse + 1, false, false);
   scr_str_release(b0);
   scr_str_release(b1);
+  goto released;
+failed:
+  insp_frame_pop();
+released:
+  for (size_t e = 0; e < taken; e++) {
+    scr_dyn_release(keys[e]);
+    if (is_map) scr_dyn_release(values[e]);
+  }
+  free(keys);
+  free(values);
+  scr_str_release(base);
   return out;
 }
 
@@ -3551,6 +4281,7 @@ static bool insp_index_key(const char *key, size_t len) {
  * the table lent it. */
 static ScrStr *insp_table_entry(ScrDyn *table, ScrDyn *owner, const ScrDynProp *ent,
                                 double recurse, double depth) {
+  (void)table; /* the entry is the table's; its owner runs the getter */
   ScrStr *key = NULL;
   ScrDynProp held = insp_prop_hold(ent, &key);
   ScrStr *out = insp_held_entry(owner, &held, key, recurse, depth);
@@ -3566,17 +4297,18 @@ static ScrStr *insp_held_entry(ScrDyn *owner, const ScrDynProp *held, const ScrS
   if (!held->accessor) scr_insp_prop_child(true);
   ScrStr *val = held->accessor ? insp_accessor_value(held, owner, recurse, depth)
                                : insp_dyn_walk(held->value, recurse, depth);
-  if (!val) return NULL;
-  InspBuf eb = {0};
-  if (held->enumerable) {
-    insp_key_into(&eb, key->data, key->len);
-  } else {
-    /* formatProperty's hidden key: the key's rendering in brackets. */
-    ib_char(&eb, '[');
-    insp_key_into(&eb, key->data, key->len);
-    ib_char(&eb, ']');
+  if (!val) {
+    if (!held->accessor) insp_prop_child_undo();
+    return NULL;
   }
-  ScrStr *key_text = ib_take(&eb);
+  /* formatProperty's hidden key: the key's rendering in brackets. */
+  ScrStr *key_text = insp_key_text(key->data, key->len, !held->enumerable);
+  if (!key_text) {
+    /* The key's span failed after the value composed: both are dropped. */
+    if (!held->accessor) insp_prop_child_undo();
+    scr_str_release(val);
+    return NULL;
+  }
   ScrStr *entry = scr_insp_property(key_text, val, !held->accessor);
   scr_str_release(key_text);
   scr_str_release(val);
@@ -3591,6 +4323,7 @@ static void insp_table_symbols(ScrDyn *table, ScrDyn *owner, double recurse, dou
   size_t nsymbols = table->symbol_keys ? table->symbol_keys->v.arr.len : 0;
   for (size_t i = 0; i < nsymbols && i < (table->symbol_keys ? table->symbol_keys->v.arr.len : 0);
        i++) {
+    if (insp_failed()) break;
     ScrDynProp found;
     if (!scr_insp_symbol_entry(table, i, &found)) continue;
     ScrDyn *symbol = scr_dyn_retain(table->symbol_keys->v.arr.items[i]);
@@ -3601,9 +4334,20 @@ static void insp_table_symbols(ScrDyn *table, ScrDyn *owner, double recurse, dou
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse, depth)
                                 : insp_dyn_walk(held.value, recurse, depth);
     if (!val) {
+      if (!held.accessor) insp_prop_child_undo();
       scr_str_release(key);
       insp_prop_drop(&held, own_key);
       scr_dyn_release(symbol);
+      insp_fail_frame();
+      break;
+    }
+    if (!key) {
+      /* The symbol key's own render failed; its exception ends the walk. */
+      if (!held.accessor) insp_prop_child_undo();
+      scr_str_release(val);
+      insp_prop_drop(&held, own_key);
+      scr_dyn_release(symbol);
+      insp_fail_frame();
       break;
     }
     InspBuf eb = {0};
@@ -3633,7 +4377,9 @@ static ScrStr *insp_plain_object_tag(ScrDyn *d) {
   if (!key) return NULL;
   ScrDynProp own;
   if (scr_dyn_own_symbol_prop(d, key, &own) && (own.enumerable || g_show_hidden)) return NULL;
+  double user_scope = insp_user_scope_begin();
   ScrDyn *tag = scr_dyn_symbol_key_get(d, key, true);
+  insp_user_scope_end(user_scope);
   if (!tag) {
     if (scr_exc_pending()) scr_exc_clear();
     return NULL;
@@ -3655,7 +4401,7 @@ static ScrStr *insp_plain_object_prefix(const ScrDyn *d, const ScrStr *tag) {
     ib_bytes(&out, tag->data, tag->len);
     ib_char(&out, ']');
   }
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* The object Node's constructor walk visits after `node`: its stored
@@ -3665,7 +4411,7 @@ static ScrStr *insp_plain_object_prefix(const ScrDyn *d, const ScrStr *tag) {
 static const ScrDyn *insp_proto_link(const ScrDyn *node) {
   const ScrDyn *next = node->prototype;
   if (next && next->kind == SCR_DYN_TYPED_REF) {
-    ScrDyn *view = scr_dyn_typed_ref_materialize(next);
+    ScrDyn *view = insp_materialize(next);
     bool cached = view == next->v.typed_ref.materialized;
     scr_dyn_release(view);
     return cached ? view : NULL;
@@ -3758,20 +4504,30 @@ static ScrStr *insp_proto_entry(const ScrDyn *name, const ScrDyn *symbol,
                      : set ? "[Setter]" : "undefined";
     val = scr_str_new(text, strlen(text));
   }
+  if (!val) return NULL; /* the value's own render failed, exception pending */
+  /* The symbol key renders before the entry's text is allocated: a key that
+   * fails answers NULL with nothing to release. */
+  ScrStr *key = symbol ? insp_dyn_walk((ScrDyn *)symbol, recurse + 1, depth) : NULL;
+  if (symbol && !key) {
+    scr_str_release(val);
+    return NULL;
+  }
   InspBuf eb = {0};
   if (!enumerable) ib_char(&eb, '[');
   if (symbol) {
-    ScrStr *key = insp_dyn_walk((ScrDyn *)symbol, recurse + 1, depth);
     ib_bytes(&eb, key->data, key->len);
     scr_str_release(key);
-  } else {
-    insp_key_into(&eb, name->v.str->data, name->v.str->len);
+  } else if (!insp_key_into(&eb, name->v.str->data, name->v.str->len)) {
+    /* The key's span failed after the value composed: both are dropped. */
+    ib_reset(&eb);
+    scr_str_release(val);
+    return NULL;
   }
   if (!enumerable) ib_char(&eb, ']');
   ib_cstr(&eb, ": ");
   ib_bytes(&eb, val->data, val->len);
   scr_str_release(val);
-  return ib_take(&eb);
+  return insp_buf_take(&eb);
 }
 
 /* Node's addPrototypeProperties: the inherited properties a showHidden
@@ -3793,7 +4549,16 @@ static size_t insp_proto_props(ScrDyn *d, double recurse, double depth, bool ren
   }
   ScrDyn **seen = NULL;
   size_t nseen = 0, seen_cap = 0;
-  for (size_t level = 0; layer != NULL && level < 3; level++, layer = insp_proto_link(layer)) {
+  /* Each layer is held for its whole pass: the entries' getters and custom
+   * inspectors are program code, which can unlink the layer from the chain
+   * (Object.setPrototypeOf) and drop the last reference to it. The next link
+   * is read from the held layer before it is released. */
+  ScrDyn *held_layer = layer ? scr_dyn_retain((ScrDyn *)layer) : NULL;
+  for (size_t level = 0; held_layer != NULL && level < 3; level++) {
+    layer = held_layer;
+    /* A failed entry above ends the walk: the inherited entries that follow
+     * render nothing, so no getter runs after that failure. */
+    if (insp_failed()) break;
     if (!insp_proto_layer_lists(layer)) break;
     ScrDyn *names = scr_dyn_get_own_property_names(layer);
     if (!names) break;
@@ -3803,6 +4568,7 @@ static size_t insp_proto_props(ScrDyn *d, double recurse, double depth, bool ren
       break;
     }
     for (size_t i = 0; i < names->v.arr.len; i++) {
+      if (insp_failed()) break;
       ScrDyn *name = names->v.arr.items[i];
       if (name->kind != SCR_DYN_STR) continue;
       const ScrStr *key = name->v.str;
@@ -3828,6 +4594,7 @@ static size_t insp_proto_props(ScrDyn *d, double recurse, double depth, bool ren
     }
     if (!(render && scr_exc_pending())) {
       for (size_t i = 0; i < symbols->v.arr.len; i++) {
+        if (insp_failed()) break;
         ScrDyn *symbol = symbols->v.arr.items[i];
         bool shown = !insp_proto_seen_has(seen, nseen, symbol) &&
                      scr_dyn_own_symbol_entry(d, symbol) == NULL;
@@ -3852,7 +4619,12 @@ static size_t insp_proto_props(ScrDyn *d, double recurse, double depth, bool ren
     scr_dyn_release(names);
     scr_dyn_release(symbols);
     if (render && scr_exc_pending()) break;
+    const ScrDyn *next = insp_proto_link(held_layer);
+    ScrDyn *held_next = next ? scr_dyn_retain((ScrDyn *)next) : NULL;
+    scr_dyn_release(held_layer);
+    held_layer = held_next;
   }
+  scr_dyn_release(held_layer);
   if (render) {
     if (g_nseen > 0) g_nseen--;
     /* A circular target keeps its place in the frame so that its close
@@ -3875,6 +4647,10 @@ static size_t insp_proto_props(ScrDyn *d, double recurse, double depth, bool ren
 static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double depth,
                             const char *cls, const char *skip_key) {
   const size_t skip_len = skip_key ? strlen(skip_key) : 0;
+  /* Node decides the prefix before it formats any property, so a getter or
+   * custom inspector that replaces the prototype while the entries render
+   * does not change it. */
+  const bool null_proto = d->null_proto;
   /* A plain object with a tag takes Node's tagged prefix in all three
    * forms: `Object [Math] {}`, `[Object [Math]]` past the depth limit,
    * and `Object [Math] { key: value }`. */
@@ -3893,9 +4669,14 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
     shown += scr_insp_symbol_entry(d, i, &ent);
   }
   shown += insp_proto_props(d, recurse, depth, false);
+  /* A typed prototype whose view failed to build ends the render. */
+  if (scr_exc_pending()) {
+    scr_str_release(tagged);
+    return NULL;
+  }
   if (tagged && (shown == 0 || recurse > depth)) {
     InspBuf out = {0};
-    bool bracket = shown != 0 && !d->null_proto;
+    bool bracket = shown != 0 && !null_proto;
     if (bracket) ib_char(&out, '[');
     ib_bytes(&out, tagged->data, tagged->len);
     ib_cstr(&out, bracket ? "]" : shown == 0 ? " {}" : "");
@@ -3904,12 +4685,12 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
   }
   if (shown == 0) {
     if (cls) return scr_insp_class_tag(cls, " {}");
-    return d->null_proto ? scr_str_new("[Object: null prototype] {}", 27)
+    return null_proto ? scr_str_new("[Object: null prototype] {}", 27)
                          : scr_str_new("{}", 2);
   }
   if (recurse > depth) {
     if (cls) return insp_styled(scr_insp_class_tag(cls, NULL), INSP_SPECIAL);
-    return d->null_proto ? insp_styled_lit("[Object: null prototype]", 24, INSP_SPECIAL)
+    return null_proto ? insp_styled_lit("[Object: null prototype]", 24, INSP_SPECIAL)
                          : insp_styled_lit("[Object]", 8, INSP_SPECIAL);
   }
   scr_insp_begin(recurse + 1);
@@ -3923,19 +4704,22 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse + 1, depth)
                                 : insp_dyn_walk(held.value, recurse + 1, depth);
     if (!val) {
+      if (!held.accessor) insp_prop_child_undo();
       insp_prop_drop(&held, own_key);
+      insp_fail_frame();
       break;
     }
-    InspBuf eb = {0};
-    if (held.enumerable) {
-      insp_key_into(&eb, own_key->data, own_key->len);
-    } else {
-      /* formatProperty's hidden key: the key's rendering in brackets. */
-      ib_char(&eb, '[');
-      insp_key_into(&eb, own_key->data, own_key->len);
-      ib_char(&eb, ']');
+    /* formatProperty's hidden key: the key's rendering in brackets. */
+    ScrStr *key_text = insp_key_text(own_key->data, own_key->len, !held.enumerable);
+    if (!key_text) {
+      /* The key's span failed after the value composed: both are dropped and
+       * the frame fails. */
+      if (!held.accessor) insp_prop_child_undo();
+      scr_str_release(val);
+      insp_prop_drop(&held, own_key);
+      insp_fail_frame();
+      break;
     }
-    ScrStr *key_text = ib_take(&eb);
     ScrStr *entry = scr_insp_property(key_text, val, !held.accessor);
     scr_str_release(key_text);
     scr_str_release(val);
@@ -3945,17 +4729,34 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
     if (scr_exc_pending()) break;
   }
   for (size_t i = 0; i < nsymbols && i < (d->symbol_keys ? d->symbol_keys->v.arr.len : 0); i++) {
+    /* A failed string key ended the walk above: the symbol-keyed entries
+     * that follow render nothing, so no getter runs after that failure. */
+    if (insp_failed()) break;
     ScrDynProp found;
     if (!scr_insp_symbol_entry(d, i, &found)) continue;
     ScrStr *own_key = NULL;
     ScrDynProp held = insp_prop_hold(&found, &own_key);
-    ScrStr *key = insp_dyn_walk(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
+    /* The symbol is held across its render, whose style callback is program
+     * code that can delete the property and drop the table's reference. */
+    ScrDyn *symbol = scr_dyn_retain(d->symbol_keys->v.arr.items[i]);
+    ScrStr *key = insp_dyn_walk(symbol, recurse + 1, depth);
+    scr_dyn_release(symbol);
     if (!held.accessor) scr_insp_prop_child(true);
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse + 1, depth)
                                 : insp_dyn_walk(held.value, recurse + 1, depth);
     if (!val) {
+      if (!held.accessor) insp_prop_child_undo();
       scr_str_release(key);
       insp_prop_drop(&held, own_key);
+      insp_fail_frame();
+      break;
+    }
+    if (!key) {
+      /* The symbol key's own render failed; its exception ends the walk. */
+      if (!held.accessor) insp_prop_child_undo();
+      scr_str_release(val);
+      insp_prop_drop(&held, own_key);
+      insp_fail_frame();
       break;
     }
     InspBuf eb = {0};
@@ -3978,7 +4779,7 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
   if (!scr_exc_pending()) insp_proto_props(d, recurse, depth, true);
   ScrStr *base = cls             ? scr_str_new(cls, strlen(cls))
                  : tagged        ? tagged
-                 : d->null_proto ? scr_str_new("[Object: null prototype]", 24)
+                 : null_proto ? scr_str_new("[Object: null prototype]", 24)
                                  : scr_str_new("", 0);
   ScrStr *b0 = scr_str_new("{", 1);
   ScrStr *b1 = scr_str_new("}", 1);
@@ -4006,7 +4807,8 @@ static ScrStr *insp_bytes_bigint(const ScrBytes *b, size_t i) {
  * The buffer carries no properties either way — a view's properties belong
  * to the view, and the runtime refuses properties on an ArrayBuffer — and
  * the fast path runs before the depth check, so the form holds at every
- * depth. Borrows b; +1. */
+ * depth. Borrows b; +1, or NULL with the exception pending when the count's
+ * span failed. */
 static ScrStr *insp_backing_buffer(const ScrBytes *b) {
   const ScrBytes *owner = b->backing ? b->backing : b;
   const char *cls = owner->shared ? "SharedArrayBuffer" : "ArrayBuffer";
@@ -4017,11 +4819,54 @@ static ScrStr *insp_backing_buffer(const ScrBytes *b) {
   InspBuf out = {0};
   ib_cstr(&out, cls);
   ib_cstr(&out, " { [byteLength]: ");
-  if (insp_styling()) insp_style_open(&out, INSP_NUMBER);
-  ib_bytes(&out, count, (size_t)n);
-  if (insp_styling()) insp_style_close(&out, INSP_NUMBER);
+  if (!insp_span(&out, INSP_NUMBER, count, (size_t)n)) {
+    ib_reset(&out);
+    return NULL;
+  }
   ib_cstr(&out, " }");
-  return ib_take(&out);
+  return insp_buf_take(&out);
+}
+
+/* Node's extraKeys for a typed array under showHidden, appended to the open
+ * frame after the elements: the four counts and the backing buffer. false
+ * when one of their renders failed (the exception is pending); the caller
+ * drops the frame. */
+static bool insp_typed_array_extras(const ScrBytes *b) {
+  size_t elem = scr_bytes_elem_size(b->elem);
+  const struct {
+    const char *key;
+    double value;
+  } counts[] = {
+      {"[BYTES_PER_ELEMENT]", (double)elem},
+      {"[length]", (double)b->len},
+      {"[byteLength]", (double)(b->len * elem)},
+      {"[byteOffset]", scr_bytes_byte_offset(b)},
+  };
+  for (size_t i = 0; i < sizeof counts / sizeof *counts; i++) {
+    ScrStr *s = insp_styled_num_prop(counts[i].key, counts[i].value);
+    if (!s || insp_failed()) {
+      scr_str_release(s);
+      return false;
+    }
+    scr_insp_entry(s, false);
+    scr_str_release(s);
+  }
+  ScrStr *owner = insp_backing_buffer(b);
+  if (!owner) return false;
+  InspBuf eb = {0};
+  if (!insp_span_cstr(&eb, INSP_STRING, "[buffer]")) {
+    ib_reset(&eb);
+    scr_str_release(owner);
+    return false;
+  }
+  ib_cstr(&eb, ": ");
+  ib_bytes(&eb, owner->data, owner->len);
+  scr_str_release(owner);
+  ScrStr *s = insp_buf_take(&eb);
+  if (!s) return false;
+  scr_insp_entry(s, false);
+  scr_str_release(s);
+  return true;
 }
 
 /* A numeric typed array (not a Buffer): `Uint8Array(n) [ ... ]` with
@@ -4041,7 +4886,7 @@ static ScrStr *insp_typed_array_body(ScrBytes *b, double recurse, double depth,
     InspBuf out = {0};
     ib_bytes(&out, prefix, (size_t)pn);
     ib_char(&out, ']');
-    return ib_take(&out);
+    return insp_buf_take(&out);
   }
   if (recurse > depth) {
     char tag[64];
@@ -4049,10 +4894,11 @@ static ScrStr *insp_typed_array_body(ScrBytes *b, double recurse, double depth,
                    : snprintf(tag, sizeof tag, "[%s]", scr_bytes_elem_name(b->elem));
     return insp_styled_lit(tag, (size_t)n, INSP_SPECIAL);
   }
-  if (insp_hidden_shared_view(b)) return scr_str_new("", 0);
+  /* The refusal of a shared backing view throws: nothing renders for it. */
+  if (insp_hidden_shared_view(b)) return NULL;
   scr_insp_begin(recurse + 1);
   size_t shown = (double)b->len < g_max_array_length ? b->len : (size_t)g_max_array_length;
-  for (size_t i = 0; i < shown; i++) {
+  for (size_t i = 0; i < shown && !insp_failed(); i++) {
     /* A BigInt element has no double form: read it as a BigInt. */
 #ifdef SCR_JS_OBJECT_MODEL
     bool bigint = scr_bytes_elem_is_bigint(b->elem);
@@ -4071,40 +4917,34 @@ static ScrStr *insp_typed_array_body(ScrBytes *b, double recurse, double depth,
     scr_str_release(m);
   }
   size_t entries = shown + (more ? 1 : 0);
-  if (g_show_hidden) {
-    /* Node's extraKeys for a typed array, after the elements. */
-    size_t elem = scr_bytes_elem_size(b->elem);
-    ScrStr *s = insp_styled_num_prop("[BYTES_PER_ELEMENT]", (double)elem);
-    scr_insp_entry(s, false);
-    scr_str_release(s);
-    s = insp_styled_num_prop("[length]", (double)b->len);
-    scr_insp_entry(s, false);
-    scr_str_release(s);
-    s = insp_styled_num_prop("[byteLength]", (double)(b->len * elem));
-    scr_insp_entry(s, false);
-    scr_str_release(s);
-    s = insp_styled_num_prop("[byteOffset]", scr_bytes_byte_offset(b));
-    scr_insp_entry(s, false);
-    scr_str_release(s);
-    ScrStr *owner = insp_backing_buffer(b);
-    InspBuf eb = {0};
-    if (insp_styling()) insp_style_open(&eb, INSP_STRING);
-    ib_cstr(&eb, "[buffer]");
-    if (insp_styling()) insp_style_close(&eb, INSP_STRING);
-    ib_cstr(&eb, ": ");
-    ib_bytes(&eb, owner->data, owner->len);
-    scr_str_release(owner);
-    s = ib_take(&eb);
-    scr_insp_entry(s, false);
-    scr_str_release(s);
+  if (g_show_hidden && !insp_failed()) {
+    /* Node's extraKeys for a typed array, after the elements (an empty
+     * array's included). A failed extra drops the frame this render opened
+     * and answers NULL with its exception. */
+    if (!insp_typed_array_extras(b)) {
+      insp_frame_pop();
+      return NULL;
+    }
     entries += 5;
   }
   for (size_t k = 0; nprops && k < insp_view_property_slots(props); k++) {
+    if (insp_failed()) {
+      insp_frame_pop();
+      return NULL;
+    }
     ScrStr *entry = insp_view_property(props, b, box, k, recurse + 1, depth, true);
     if (!entry) {
-      /* An entry that threw ends the inspection with its exception. */
-      if (scr_exc_pending()) return NULL;
-      continue;
+      /* A NULL without an exception is a slot that does not show. */
+      if (!scr_exc_pending()) continue;
+      insp_frame_pop();
+      return NULL;
+    }
+    if (scr_exc_pending()) {
+      /* An entry that threw ends the inspection with its exception, and the
+       * frame this render opened is dropped with it. */
+      scr_str_release(entry);
+      insp_frame_pop();
+      return NULL;
     }
     /* Node's grouping pads by the element at the entry's output position. */
     scr_insp_entry(entry, entries < b->len);
@@ -4141,7 +4981,6 @@ ScrStr *scr_insp_typed_array(ScrBytes *b, double recurse, double depth) {
  * object itself renders normally; any other value renders in its place.
  * Class instances held as checked-dynamic values have compiled methods
  * only, so one whose class defines the method throws SC2020. */
-static SCR_TL bool g_custom_inspect = true; /* ctx.customInspect */
 /* ctx.depth as the options gave it, for the custom functions' depth
  * argument and options when the render's depth is unbounded: 0 the number
  * g_depth_number (Infinity or NaN), 1 null, 2 undefined. */
@@ -4183,7 +5022,9 @@ typedef struct {
   const ScrDyn *user_options;
   const ScrDyn *sorted_comparator;
   const ScrDyn *stylize;
-  bool render_failed;
+  const char *hidden_surface;
+  bool hidden_spec;
+  size_t style_marks_len; /* the open stylize spans of the walk that called */
   size_t nsaved;  /* the nested-context stack's depth before the call */
   size_t nframes; /* the frame stack's depth before the call */
 } InspCallSaved;
@@ -4235,8 +5076,9 @@ double scr_insp_custom_call_begin(void) {
   sv->user_options = g_user_options;
   sv->sorted_comparator = g_sort_comparator;
   sv->stylize = g_stylize;
-  sv->render_failed = g_render_failed;
-  g_render_failed = false;
+  sv->hidden_surface = g_hidden_surface;
+  sv->hidden_spec = g_hidden_spec;
+  sv->style_marks_len = g_style_marks_len;
   g_colors = false;
   g_sort_comparator = NULL;
   g_stylize = NULL;
@@ -4270,7 +5112,9 @@ static InspCallSaved *insp_call_options_restore(size_t depth) {
   g_user_options = sv->user_options;
   g_sort_comparator = sv->sorted_comparator;
   g_stylize = sv->stylize;
-  g_render_failed = sv->render_failed;
+  g_hidden_surface = sv->hidden_surface;
+  g_hidden_spec = sv->hidden_spec;
+  g_style_marks_len = sv->style_marks_len;
   g_max_string_length = sv->max_string_length;
   scr_insp_layout(sv->break_length, sv->compact, sv->sorted, sv->max_array_length);
   return sv;
@@ -4287,6 +5131,19 @@ void scr_insp_custom_call_end(double token) {
   g_pending_seen = NULL;
   while (g_nsaved > sv->nsaved) scr_insp_nested_restore();
 }
+
+/* Every call from a render into program code (a getter, a stylize or sort
+ * callback, the palette's inspect.styles getters, a toJSON, a stack or tag
+ * accessor, the [util.inspect.custom] lookups) runs in this scope: a fresh
+ * ctx as a custom function's call gets one. The code can log or inspect
+ * another value, and none of that render's state may be the walk's, nor the
+ * walk's options its: every per-render global (layout, colors, stylize,
+ * sorted, showHidden, getters, the depth and string limits, the seen and
+ * circular bookkeeping, the frame hand-offs, the open style spans and the
+ * failure records) is set aside, reset to Node's defaults, and given back
+ * at the end, a throw included. */
+static double insp_user_scope_begin(void) { return scr_insp_custom_call_begin(); }
+static void insp_user_scope_end(double token) { scr_insp_custom_call_end(token); }
 
 /* scr_insp_unwind's share: the options of custom calls the refused render
  * left open. */
@@ -4327,7 +5184,7 @@ static ScrStr *insp_color_component(const ScrDyn *pair, double index) {
   if (pair->kind == SCR_DYN_TYPED_REF) {
     /* A pair the source typed (a tuple or an array field of a record)
      * reads through its materialized view, as a plain array would. */
-    ScrDyn *view = scr_dyn_typed_ref_materialize(pair);
+    ScrDyn *view = insp_materialize(pair);
     if (!view) return NULL;
     ScrStr *text = insp_color_component(view, index);
     scr_dyn_release(view);
@@ -4365,7 +5222,7 @@ static ScrStr *insp_color_component(const ScrDyn *pair, double index) {
  * plain object's would. Moves `table` in; answers the view (+1). */
 static ScrDyn *insp_table_view(ScrDyn *table) {
   if (table->kind != SCR_DYN_TYPED_REF) return table;
-  ScrDyn *view = scr_dyn_typed_ref_materialize(table);
+  ScrDyn *view = insp_materialize(table);
   scr_dyn_release(table);
   return view;
 }
@@ -4427,6 +5284,8 @@ static bool insp_style_pair(const char *type, size_t len, ScrStr **open, ScrStr 
  * built-in defaults otherwise. The built-ins also cover regexp (red) and
  * module (underline), which only a custom styles table names. */
 static bool insp_style_pair_any(const char *type, size_t len, ScrStr **open, ScrStr **close) {
+  /* The palette's hooks are user code too: no lookup once the render failed. */
+  if (insp_failed()) return false;
   if (scr_insp_style_pair_hook) {
     /* The hook reads inspect.styles and inspect.colors per styled leaf, so
      * the getters that answer can run user code in the middle of the outer
@@ -4435,9 +5294,9 @@ static bool insp_style_pair_any(const char *type, size_t len, ScrStr **open, Scr
      * and can push frame storage that moves the outer frames. Run the hook
      * in a context of its own, like Node's stylize callbacks, and restore
      * the outer one afterwards. */
-    scr_insp_nested_begin();
+    double user_scope = insp_user_scope_begin();
     bool ok = scr_insp_style_pair_hook(type, len, open, close);
-    scr_insp_nested_restore();
+    insp_user_scope_end(user_scope);
     return ok;
   }
   static const struct {
@@ -4636,7 +5495,7 @@ static ScrDyn *insp_default_options_set(ScrClosure *closure, ScrDyn *const *args
   }
   ScrDyn *target = insp_default_options();
   if (!target) return NULL;
-  ScrDyn *view = value->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(value)
+  ScrDyn *view = value->kind == SCR_DYN_TYPED_REF ? insp_materialize(value)
                                                    : scr_dyn_retain(value);
   if (!view) return NULL;
   if (view->kind == SCR_DYN_OBJ) {
@@ -4731,6 +5590,28 @@ static void insp_opt_set(ScrDyn *options, const char *key, ScrDyn *value /* move
   scr_dyn_obj_set(options, key, strlen(key), value);
 }
 
+/* The own keys of an options layer, copied in order before any of them is
+ * read: a spread copies [[OwnPropertyKeys]] first (Node's
+ * CopyDataProperties), so a getter that deletes the key it lends, or adds
+ * one, cannot make the walk skip an option or visit one twice. */
+static ScrStr **insp_options_keys(const ScrDyn *layer, size_t *count) {
+  *count = 0;
+  if (layer->kind != SCR_DYN_OBJ) return NULL;
+  size_t n = scr_dyn_obj_count(layer);
+  ScrStr **keys = n ? calloc(n, sizeof *keys) : NULL;
+  if (n && !keys) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < n; i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(layer, i);
+    keys[(*count)++] = scr_str_new(ent.key ? ent.key : "", ent.key_len);
+  }
+  return keys;
+}
+
+static void insp_options_keys_release(ScrStr **keys, size_t count) {
+  for (size_t i = 0; i < count; i++) scr_str_release(keys[i]);
+  free(keys);
+}
+
 /* getUserOptions(ctx) for the render in progress at `depth`. +1. */
 static ScrDyn *insp_user_options(double depth) {
   ScrDyn *options = scr_dyn_new_obj();
@@ -4778,22 +5659,28 @@ static ScrDyn *insp_user_options(double depth) {
   }
   insp_opt_set(options, "numericSeparator", scr_dyn_new_bool(g_numeric_separator));
   if (g_user_options && g_user_options->kind == SCR_DYN_OBJ) {
-    for (size_t i = 0; i < scr_dyn_obj_count(g_user_options); i++) {
-      ScrDynProp ent = scr_dyn_obj_prop_at(g_user_options, i);
-      if (!ent.enumerable) continue;
-      /* The read below runs the property's getter, which can delete it and
-       * free the key the entry lends; copy the key before the read. */
-      ScrStr *own_key = scr_str_new(ent.key ? ent.key : "", ent.key_len);
-      ScrDyn *value =
-          scr_dyn_obj_read((ScrDyn *)g_user_options, own_key->data, own_key->len);
+    /* Captured (and held) before any read: each read runs in the user scope,
+     * which resets g_user_options to the fresh defaults' NULL. */
+    ScrDyn *user = scr_dyn_retain((ScrDyn *)g_user_options);
+    size_t count = 0;
+    ScrStr **keys = insp_options_keys(user, &count);
+    for (size_t i = 0; i < count; i++) {
+      /* Looked up again: a getter an earlier read ran may have deleted this
+       * key, which then contributes nothing, as in Node's spread. */
+      if (!scr_dyn_obj_enumerable(user, keys[i]->data, keys[i]->len)) continue;
+      double user_scope = insp_user_scope_begin();
+      ScrDyn *value = scr_dyn_obj_read(user, keys[i]->data, keys[i]->len);
+      insp_user_scope_end(user_scope);
       if (!value) {
-        scr_str_release(own_key);
+        insp_options_keys_release(keys, count);
+        scr_dyn_release(user);
         scr_dyn_release(options);
         return NULL;
       }
-      scr_dyn_obj_set(options, own_key->data, own_key->len, value);
-      scr_str_release(own_key);
+      scr_dyn_obj_set(options, keys[i]->data, keys[i]->len, value);
     }
+    insp_options_keys_release(keys, count);
+    scr_dyn_release(user);
   }
   return options;
 }
@@ -4856,7 +5743,9 @@ static ScrStr *insp_perf_entry(ScrDyn *d, double recurse, double depth, bool *th
     *thrown = true;
     return NULL;
   }
+  double read_scope = insp_user_scope_begin(); /* a toJSON getter is program code */
   ScrDyn *to_json = scr_dyn_obj_read(d, "toJSON", 6);
+  insp_user_scope_end(read_scope);
   if (to_json == NULL || !scr_dyn_is_callable(to_json)) {
     scr_dyn_release(to_json);
     if (scr_exc_pending()) {
@@ -4868,9 +5757,11 @@ static ScrStr *insp_perf_entry(ScrDyn *d, double recurse, double depth, bool *th
     *thrown = true;
     return NULL;
   }
+  double user_scope = insp_user_scope_begin();
   scr_dyn_this_push_dyn(d);
   ScrDyn *json = scr_dyn_call(to_json, NULL, 0, "toJSON");
   scr_dyn_this_pop();
+  insp_user_scope_end(user_scope);
   scr_dyn_release(to_json);
   if (json == NULL) {
     *thrown = true;
@@ -4920,7 +5811,10 @@ static ScrStr *insp_user_custom(ScrDyn *d, double recurse, double depth, bool *t
     ScrDyn *key = scr_dyn_inspect_custom_symbol();
     if (!key) return NULL;
     if (d->kind != SCR_DYN_OBJ && d->kind != SCR_DYN_ARR && d->kind != SCR_DYN_FUNC) return NULL;
+    /* The [util.inspect.custom] member can be a getter: program code. */
+    double get_scope = insp_user_scope_begin();
     fn = scr_dyn_reflect_get(d, key, d);
+    insp_user_scope_end(get_scope);
     if (!fn) {
       *thrown = true;
       return NULL;
@@ -4937,19 +5831,50 @@ static ScrStr *insp_user_custom(ScrDyn *d, double recurse, double depth, bool *t
     return NULL;
   }
   *present = true;
-  /* A constructor's prototype object renders normally. */
-  ScrDyn *ctor = !compiled && d->kind == SCR_DYN_OBJ ? scr_dyn_obj_read(d, "constructor", 11) : NULL;
-  if (ctor && ctor->kind == SCR_DYN_FUNC) {
-    ScrDyn *prototype = scr_dyn_fn_get(ctor, "prototype", 9);
-    bool own_prototype = prototype == d;
-    scr_dyn_release(prototype);
-    if (own_prototype) {
+  /* A constructor's prototype object renders normally. Node tests
+   * ObjectGetOwnPropertyDescriptor(value, 'constructor')?.value?.prototype:
+   * only an own data `constructor` counts (an accessor's getter never runs),
+   * and the one read that can run program code is that value's `prototype`,
+   * whose throw leaves the inspection without calling the custom function. */
+  ScrDyn *ctor = NULL;
+  if (!compiled && d->kind == SCR_DYN_OBJ) {
+    size_t at = scr_dyn_obj_index_of(d, "constructor", 11);
+    if (at != SIZE_MAX) {
+      ScrDynProp ent = scr_dyn_obj_prop_at(d, at);
+      if (!ent.accessor && ent.value) ctor = scr_dyn_retain(ent.value);
+    }
+  }
+  ScrDyn *prototype = NULL;
+  /* A Function constructor's prototype is a function prototype, never the
+   * object being inspected (and this runtime gives it no value): no read.
+   * A Proxy's read runs its get trap, whose throw propagates. */
+  if (ctor && !scr_dyn_is_function_constructor(ctor) &&
+      (ctor->kind == SCR_DYN_FUNC || ctor->kind == SCR_DYN_OBJ || ctor->kind == SCR_DYN_PROXY)) {
+    double ctor_scope = insp_user_scope_begin();
+    if (ctor->kind == SCR_DYN_PROXY) {
+      ScrStr *key = scr_str_new("prototype", 9);
+      prototype = scr_dyn_proxy_get(ctor, key);
+      scr_str_release(key);
+    } else {
+      prototype = ctor->kind == SCR_DYN_FUNC ? scr_dyn_fn_get(ctor, "prototype", 9)
+                                             : scr_dyn_obj_read(ctor, "prototype", 9);
+    }
+    insp_user_scope_end(ctor_scope);
+    if (scr_exc_pending()) {
+      scr_dyn_release(prototype);
       scr_dyn_release(ctor);
       scr_dyn_release(fn);
+      *thrown = true;
       return NULL;
     }
   }
+  bool own_prototype = prototype != NULL && prototype == d;
+  scr_dyn_release(prototype);
   scr_dyn_release(ctor);
+  if (own_prototype) {
+    scr_dyn_release(fn);
+    return NULL;
+  }
   ScrDyn *args[3];
   /* ctx.depth - recurseTimes, or null for a null depth. */
   args[0] = scr_insp_custom_depth(recurse, depth);
@@ -5026,7 +5951,7 @@ ScrStr *scr_insp_custom_text(ScrStr *text) {
     ib_char(&out, text->data[i]);
     if (text->data[i] == '\n') ib_spaces(&out, g_indent);
   }
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 /* Node's RegExp rendering: `/source/flags`, and, when the value is within
@@ -5086,7 +6011,16 @@ static ScrStr *scr_insp_regexp_props(ScrDyn *d, double recurse, double depth) {
       appended = true;
       InspBuf lb = {0};
       ib_cstr(&lb, "[lastIndex]: ");
-      ScrStr *num = insp_styled(scr_insp_f64(((const ScrRegex *)d->v.handle.ptr)->last_index), INSP_NUMBER);
+      ScrStr *num = insp_styled(scr_insp_f64(((const ScrRegex *)d->v.handle.ptr)->last_index),
+                                INSP_NUMBER);
+      if (!num) {
+        /* The style callback threw: the entry composes nothing, and the
+         * frame this render opened fails with it. */
+        ib_reset(&lb);
+        insp_prop_drop(&held, own_key);
+        insp_fail_frame();
+        break;
+      }
       ib_bytes(&lb, num->data, num->len);
       scr_str_release(num);
       ScrStr *entry = ib_take(&lb);
@@ -5095,7 +6029,10 @@ static ScrStr *scr_insp_regexp_props(ScrDyn *d, double recurse, double depth) {
     }
     ScrStr *entry = insp_held_entry(d, &held, own_key, recurse + 1, depth);
     insp_prop_drop(&held, own_key);
-    if (!entry) break;
+    if (!entry) {
+      insp_fail_frame();
+      break;
+    }
     scr_insp_entry(entry, false);
     scr_str_release(entry);
     if (scr_exc_pending()) break;
@@ -5103,12 +6040,18 @@ static ScrStr *scr_insp_regexp_props(ScrDyn *d, double recurse, double depth) {
   if (!appended && !scr_exc_pending()) {
     InspBuf lb = {0};
     ib_cstr(&lb, "[lastIndex]: ");
-    ScrStr *num = insp_styled(scr_insp_f64(((const ScrRegex *)d->v.handle.ptr)->last_index), INSP_NUMBER);
-    ib_bytes(&lb, num->data, num->len);
-    scr_str_release(num);
-    ScrStr *entry = ib_take(&lb);
-    scr_insp_entry(entry, false);
-    scr_str_release(entry);
+    ScrStr *num = insp_styled(scr_insp_f64(((const ScrRegex *)d->v.handle.ptr)->last_index),
+                              INSP_NUMBER);
+    if (!num) {
+      ib_reset(&lb);
+      insp_fail_frame();
+    } else {
+      ib_bytes(&lb, num->data, num->len);
+      scr_str_release(num);
+      ScrStr *entry = ib_take(&lb);
+      scr_insp_entry(entry, false);
+      scr_str_release(entry);
+    }
   }
   if (table && !scr_exc_pending()) insp_table_symbols(table, d, recurse + 1, depth);
   ScrStr *b0 = scr_str_new("{", 1);
@@ -5174,7 +6117,7 @@ static ScrStr *scr_insp_dyn_func(ScrDyn *d, double recurse, double depth) {
     scr_str_release(tag);
     static const char message[] = "util.inspect of a class with static fields through unknown is not supported yet";
     scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return scr_str_new("", 0);
+    return NULL; /* the refusal threw; the render answers nothing */
   }
   if (g_show_hidden) {
     /* Node's showHidden dump lists every own key: length, name, prototype,
@@ -5186,12 +6129,13 @@ static ScrStr *scr_insp_dyn_func(ScrDyn *d, double recurse, double depth) {
       scr_dyn_release(table);
       scr_str_release(tag);
       insp_hidden_throw("class");
-      return scr_str_new("", 0);
+      return NULL; /* the refusal threw; the render answers nothing */
     }
     ScrDyn *ftable = table ? table : scr_dyn_function_properties(d);
     if (!ftable) {
       scr_str_release(tag);
-      return scr_str_new("", 0);
+      /* The table's build threw: the render answers nothing. */
+      return NULL;
     }
     size_t shown = 0;
     for (size_t i = 0; i < scr_dyn_obj_count(ftable); i++) {
@@ -5227,7 +6171,10 @@ static ScrStr *scr_insp_dyn_func(ScrDyn *d, double recurse, double depth) {
       ScrDynProp ent = scr_dyn_obj_prop_at(ftable, i);
       if (!insp_obj_shows(&ent)) continue;
       ScrStr *entry = insp_table_entry(ftable, d, &ent, recurse + 1, depth);
-      if (!entry) break;
+      if (!entry) {
+        insp_fail_frame();
+        break;
+      }
       scr_insp_entry(entry, false);
       scr_str_release(entry);
       if (scr_exc_pending()) break;
@@ -5344,7 +6291,19 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
     ScrStr *name = scr_sp_key_at(sp, (double)i);
     ScrStr *value = scr_sp_val_at(sp, (double)i);
     ScrStr *name_text = scr_insp_str(name);
-    ScrStr *value_text = scr_insp_str(value);
+    /* A failed name short-circuits: the value's spans run no style code. */
+    ScrStr *value_text = name_text && !scr_exc_pending() ? scr_insp_str(value) : NULL;
+    if (!name_text || !value_text || scr_exc_pending()) {
+      /* A style callback threw inside either half: the entries already built
+       * are dropped with the render. */
+      scr_str_release(name_text);
+      scr_str_release(value_text);
+      scr_str_release(name);
+      scr_str_release(value);
+      for (size_t k = 0; k < i; k++) scr_str_release(items[k]);
+      free(items);
+      return NULL;
+    }
     InspBuf item = {0};
     ib_str(&item, name_text);
     ib_cstr(&item, " => ");
@@ -5373,7 +6332,7 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
     if (text->data[k] == '\n') ib_spaces(&indented, g_indent);
   }
   scr_str_release(text);
-  return ib_take(&indented);
+  return insp_buf_take(&indented);
 }
 
 /* assert.ifError reaches util.inspect's defaults through scr_optional.h.
@@ -5402,19 +6361,28 @@ static ScrStr *insp_custom(ScrDyn *d, double recurse, double depth, bool *thrown
 }
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
-  bool outer_failed = g_render_failed;
-  g_render_failed = false;
+  /* A render runs program code (getters, custom inspectors, the style
+   * tables): none of it runs for a value whose inspection already owes the
+   * caller an exception. */
+  if (scr_exc_pending()) return NULL;
+  size_t outer_floor = g_fail_floor;
+  /* A top-level render is a fresh ctx: an indentation a contained failure
+   * leaked ends with it. Inside a walk the leak is the walk's, as Node's. */
+  bool top_level = g_nframes == 0;
+  size_t outer_indent = g_indent;
+  g_fail_floor = g_nframes;
   ScrStr *out = insp_dyn_walk(d, recurse, depth);
-  bool failed = g_render_failed && scr_exc_pending();
-  g_render_failed = outer_failed;
-  if (failed && out != NULL) {
-    scr_str_release(out);
-    out = NULL;
-  }
-  return out;
+  g_fail_floor = outer_floor;
+  if (top_level) g_indent = outer_indent;
+  /* The boundary rule: a render that left an exception pending answers no
+   * text, even when a frame composed some before it failed. */
+  return insp_boundary(out);
 }
 
 static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
+  /* A render that already failed runs no more of the program's code, whose
+   * getters and custom inspectors could swallow the pending exception. */
+  if (insp_failed()) return NULL;
   if (d->kind == SCR_DYN_PROXY) {
     ScrDyn *target = scr_dyn_proxy_target(d, NULL);
     if (target == NULL) return insp_styled_lit("<Revoked Proxy>", 15, INSP_SPECIAL);
@@ -5428,12 +6396,14 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
     bool thrown;
     ScrStr *custom = insp_custom(d, recurse, depth, &thrown);
     if (custom) return custom;
-    if (thrown) return scr_str_new("", 0);
+    /* The custom inspector threw: nothing renders for the value, and the
+     * exception it left pending ends the inspection. */
+    if (thrown) return NULL;
   }
   const char *refused = g_show_hidden ? insp_hidden_refusal(d) : NULL;
   if (refused) {
     insp_hidden_throw(refused);
-    return scr_str_new("", 0);
+    return NULL; /* the refusal threw; its exception ends the render */
   }
   switch (d->kind) {
     case SCR_DYN_NULL:
@@ -5486,7 +6456,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         InspBuf eb = {0};
         ib_cstr(&eb, prefix);
         ib_cstr(&eb, "[]");
-        return ib_take(&eb);
+        return insp_buf_take(&eb);
       }
       if (recurse > depth) {
         if (!cls) return insp_styled_lit("[Array]", 7, INSP_SPECIAL);
@@ -5524,6 +6494,8 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
           scr_insp_entry(s, false);
           scr_str_release(s);
           i = next;
+          /* The hole marker's style failed: no further element renders. */
+          if (scr_exc_pending()) break;
           continue;
         }
         ScrDyn *item = scr_dyn_retain(d->v.arr.items[i++]);
@@ -5548,14 +6520,21 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         /* The own non-enumerable `length`, after the items. Node's
          * grouping reads value[k] for every output position k, this one
          * included. */
-        char line[48];
-        int n = insp_fmt_num_prop(line, sizeof line, "[length]", (double)len);
-        ScrStr *s = scr_str_new(line, (size_t)n);
-        scr_insp_entry(s, scr_dyn_arr_has_index(d, entries) && d->v.arr.items[entries]->kind == SCR_DYN_NUM);
-        scr_str_release(s);
-        entries++;
+        /* formatProperty's entry: the bracketed key bare (the 'name' style
+         * has no color), the count in the 'number' style. */
+        ScrStr *s = insp_num_prop("[length]", (double)len, false);
+        if (!s) {
+          insp_fail_frame();
+        } else {
+          scr_insp_entry(s, scr_dyn_arr_has_index(d, entries) && d->v.arr.items[entries]->kind == SCR_DYN_NUM);
+          scr_str_release(s);
+          entries++;
+        }
       }
       for (size_t k = 0;; k++) {
+        /* A failed element above ends the walk: no trailing property
+         * renders, so no getter runs after that failure. */
+        if (insp_failed()) break;
         /* A getter above may have rematerialized the array's view, which
          * swaps its properties table: resolve it for each entry. */
         const ScrDyn *live_props = d->v.arr.properties;
@@ -5569,13 +6548,24 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, depth)
                                     : insp_dyn_walk(held.value, recurse + 1, depth);
         if (!val) {
+          /* formatArray composes an array's trailing property itself, so it
+           * takes no property-child indent: nothing is undone here. */
           insp_prop_drop(&held, own_key);
+          insp_fail_frame();
           break;
         }
         InspBuf eb = {0};
         /* formatProperty's hidden key: the key's rendering in brackets. */
         if (!held.enumerable) ib_char(&eb, '[');
-        insp_key_into(&eb, own_key->data, own_key->len);
+        if (!insp_key_into(&eb, own_key->data, own_key->len)) {
+          /* The key's span failed after the value composed: both are
+           * dropped and the frame fails. */
+          ib_reset(&eb);
+          scr_str_release(val);
+          insp_prop_drop(&held, own_key);
+          insp_fail_frame();
+          break;
+        }
         if (!held.enumerable) ib_char(&eb, ']');
         ib_cstr(&eb, ": ");
         ib_bytes(&eb, val->data, val->len);
@@ -5592,6 +6582,8 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         sort_tail++;
       }
       for (size_t k = 0;; k++) {
+        /* A failed entry above ends the walk, symbol-keyed ones included. */
+        if (insp_failed()) break;
         const ScrDyn *live_keys = d->symbol_keys;
         if (!live_keys || k >= live_keys->v.arr.len) break;
         ScrDynProp ent;
@@ -5608,8 +6600,17 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, depth)
                                     : insp_dyn_walk(held.value, recurse + 1, depth);
         if (!val) {
+          /* No property-child indent is taken in this loop either. */
           scr_str_release(key);
           insp_prop_drop(&held, own_key);
+          insp_fail_frame();
+          break;
+        }
+        if (!key) {
+          /* The symbol key's own render failed; its exception ends the walk. */
+          scr_str_release(val);
+          insp_prop_drop(&held, own_key);
+          insp_fail_frame();
           break;
         }
         InspBuf eb = {0};
@@ -5710,6 +6711,12 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
       if (d->v.handle.tag == SCR_DYNH_ITERATOR) {
         ScrStr *iterator = scr_insp_native_iterator(d, recurse, depth);
         if (iterator) return iterator;
+        /* No text here is either a handle's iterator, which keeps the
+         * unsupported answer below, or a render that failed inside the
+         * iterator (a sorted comparator threw in one of its entries). The
+         * second one's exception is the program's: the SC2020 answer below
+         * would replace it. */
+        if (scr_exc_pending()) return NULL;
       }
       /* An island object prints as Node's util.inspect prints it; only a
        * program that links the island units, which install the table, can
@@ -5724,7 +6731,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ib_cstr(&out, ops->cls);
         ib_cstr(&out, " with customInspect: false is not supported yet");
         { ScrStr *refused = ib_take(&out); scr_throw_error_msg_code(SCR_ERR_ERROR, refused->data, refused->len, "SC2020"); scr_str_release(refused); }
-        return scr_str_new("", 0);
+        return NULL; /* the refusal threw; the render answers nothing */
       }
       if (ops->inspect_text)
         return recurse > depth ? insp_bracketed_class(ops->cls) : ops->inspect_text(d->v.handle.ptr);
@@ -5744,7 +6751,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
             InspBuf out = {0};
             ib_cstr(&out, ops->cls);
             ib_cstr(&out, " {}");
-            return ib_take(&out);
+            return insp_buf_take(&out);
           }
           if (!ops->inspect_bracketed_past_depth) return scr_str_new(ops->cls, strlen(ops->cls));
           return insp_bracketed_class(ops->cls);
@@ -5755,8 +6762,12 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
          * step and recurse until the stack ends. The next container frame
          * (the view's own object) keys itself by the handle through
          * insp_container_key, exactly as the compiled inspect helpers key a
-         * view by the value behind it. */
-        g_seen_alias = d->v.handle.ptr;
+         * view by the value behind it. A nested-view inspector renders in a
+         * context of its own, so its alias is installed inside that context
+         * (below): set out here, the nested context would set it aside and
+         * hand it back to the caller afterwards. */
+        bool nested_view = ops->inspect_view_nested;
+        if (!nested_view) g_seen_alias = d->v.handle.ptr;
         ScrDyn *view = ops->inspect_view(d->v.handle.ptr);
         /* A custom inspector may refuse the value by throwing (a released
          * stream writer's desiredSize does) or build no view at all (a
@@ -5766,11 +6777,18 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
          * util.inspect boundary throws. The alias is cleared first so a
          * failed build leaves no half-walked identity behind. */
         if (view == NULL) {
-          g_seen_alias = NULL;
-          return scr_str_new("", 0);
+          /* The view's build threw (a released writer's desiredSize does) or
+           * the value refuses to render at all: the frame being composed for
+           * it must not lay out, and no further style dispatch runs. */
+          if (!nested_view) g_seen_alias = NULL;
+          insp_fail_frame();
+          return NULL;
         }
-        if (ops->inspect_view_nested) {
+        if (nested_view) {
           scr_insp_nested_begin();
+          /* Consumed by the view's own container inside the nested render;
+           * nested_end gives the caller back its own alias. */
+          g_seen_alias = d->v.handle.ptr;
           ScrStr *inner = insp_dyn_walk(view, 0, depth);
           g_seen_alias = NULL;
           scr_dyn_release(view);
@@ -5783,6 +6801,10 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ScrStr *body = insp_dyn_walk(view, recurse, depth);
         g_seen_alias = NULL;
         scr_dyn_release(view);
+        /* The view's own render failed (a sorted comparator threw inside
+         * it): there is no text to compose a class name around, and the
+         * exception ends the inspection here. */
+        if (!body) return NULL;
         if (ops->inspect_view_bare) return body;
         /* A circular target's `<ref *N> ` prefix goes before the class
          * name, as Node's formatValue writes the base first. */
@@ -5802,7 +6824,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ib_char(&out, ' ');
         ib_bytes(&out, body->data + ref_len, body->len - ref_len);
         scr_str_release(body);
-        return ib_take(&out);
+        return insp_buf_take(&out);
       }
       /* Node prints the class's full property dump (ServerResponse {
        * ... }) — internals we do not model. Throw the 'not supported yet'
@@ -5812,7 +6834,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
       ib_cstr(&out, scr_dyn_handle_cls(d));
       ib_cstr(&out, " is not supported yet");
       { ScrStr *refused = ib_take(&out); scr_throw_error_msg_code(SCR_ERR_ERROR, refused->data, refused->len, "SC2020"); scr_str_release(refused); }
-      return scr_str_new("", 0);
+      return NULL; /* the refusal threw; the render answers nothing */
     }
 
     case SCR_DYN_TYPED_REF: {
@@ -5829,12 +6851,15 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         }
         ScrStr *body = insp_dyn_walk(view, recurse, depth);
         scr_dyn_release(view);
+        /* The view's render failed: no body to prefix with the class
+         * name, and the exception ends the inspection. */
+        if (!body) return NULL;
         InspBuf out = {0};
         ib_cstr(&out, cls);
         ib_char(&out, ' ');
         ib_bytes(&out, body->data, body->len);
         scr_str_release(body);
-        return ib_take(&out);
+        return insp_buf_take(&out);
       }
       /* A class instance already on the traversal stack renders as
        * [Circular *N]. The key is the native instance, the same key the
@@ -5842,7 +6867,14 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
       const void *instance = d->v.typed_ref.ptr;
       double circular = scr_insp_circ_check(instance);
       if (circular > 0) return scr_insp_circular(circular);
-      ScrDyn *materialized = scr_dyn_typed_ref_materialize(d);
+      ScrDyn *materialized = insp_materialize(d);
+      if (!materialized) return NULL; /* the view's build threw; exception pending */
+      if (scr_exc_pending()) {
+        /* The build answered (a retained undefined) and threw anyway: its
+         * exception stands and the answer is dropped. */
+        scr_dyn_release(materialized);
+        return NULL;
+      }
       /* A class instance prints with its class's name, which the checked
        * view of its fields does not carry. */
       const ScrStr *name = scr_dyn_typed_ref_class_name(d);
@@ -5896,11 +6928,9 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         free(cls);
       } else if (name && materialized->kind == SCR_DYN_OBJ &&
           scr_dyn_obj_get(materialized, "%error", 6) == NULL) {
+        /* A tag getter that throws shows no tag (insp_inherited_tag takes
+         * its exception), as in Node. */
         ScrStr *tag = insp_inherited_tag(d, name);
-        if (scr_exc_pending()) {
-          scr_dyn_release(materialized);
-          return scr_str_new("", 0);
-        }
         size_t tag_len = tag ? tag->len + 3 : 0;
         char *cls = malloc(name->len + tag_len + 1);
         if (!cls) scr_trap("scriptc: out of memory\n");
@@ -5927,7 +6957,9 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
          * capsule's class names the constructor the snapshot lost. */
         ScrError *owner = scr_errdyn_err_of(d);
         bool pending = scr_exc_pending();
+        double user_scope = insp_user_scope_begin();
         ScrStr *stack = owner ? scr_error_stack(owner) : NULL;
+        insp_user_scope_end(user_scope);
         insp_swallow_new_exc(pending);
         const char *display_name = scr_dyn_class_name(d);
         if (display_name == NULL) display_name = insp_tag_class_name(d);
@@ -5972,7 +7004,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ScrStr *text = ib_take(&refused);
         scr_throw_error_msg_code(SCR_ERR_ERROR, text->data, text->len, "SC2020");
         scr_str_release(text);
-        return scr_str_new("", 0);
+        return NULL; /* the refusal above is the render's failure */
       }
       if (pending) return insp_promise_pending_body(recurse);
       size_t seen_before = g_nseen;
@@ -5983,12 +7015,26 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
       {
         ScrStr *text = insp_dyn_walk(value, recurse + 1, depth);
         scr_dyn_release(value);
-        if (!text) {
+        /* A failed render can answer generated text with the exception still
+         * pending (a compiled helper's empty answer): the frame is dropped
+         * and the failure ends the inspection, never composed further. */
+        if (!text || scr_exc_pending()) {
+          scr_str_release(text);
           insp_frame_pop();
           if (g_nseen > seen_before) g_nseen = seen_before;
           return NULL;
         }
-        entry = rejected ? insp_promise_rejected_entry(text) : text;
+        if (rejected) {
+          /* The tag's entry owns `text` now: it releases it on failure. */
+          entry = insp_promise_rejected_entry(text);
+        } else {
+          entry = text;
+        }
+        if (!entry) {
+          insp_frame_pop();
+          if (g_nseen > seen_before) g_nseen = seen_before;
+          return NULL;
+        }
       }
       ScrStr *out = insp_promise_braced(entry, recurse);
       scr_str_release(entry);
@@ -6004,6 +7050,8 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
       }
       return insp_typed_array_body(b, recurse, depth, d);
     }
+    case SCR_DYN_PROXY:
+      break; /* unwrapped to its target above */
   }
   return scr_str_new("undefined", 9); /* unreachable */
 }
@@ -6012,8 +7060,16 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
  * `typeof arg === 'string' ? arg : inspect(arg)` — the %s depth is 0,
  * the rest-args depth 2); everything else inspects at the given depth. */
 ScrStr *scr_insp_dyn_s(ScrDyn *d, double depth) {
-  if (d->kind == SCR_DYN_STR) return scr_str_retain(d->v.str);
-  return insp_dyn_walk(d, 0, depth);
+  /* The same entry guard and boundary rule as scr_insp_dyn, for the string
+   * fast path included. */
+  if (scr_exc_pending()) return NULL;
+  size_t outer_floor = g_fail_floor;
+  size_t outer_indent = g_indent; /* a fresh ctx, as insp_fmt_inspect's */
+  g_fail_floor = g_nframes;
+  ScrStr *out = d->kind == SCR_DYN_STR ? scr_str_retain(d->v.str) : insp_dyn_walk(d, 0, depth);
+  g_fail_floor = outer_floor;
+  g_indent = outer_indent;
+  return insp_boundary(out);
 }
 
 /* ── util.format over checked-dynamic values ─────────────────────────────
@@ -6118,6 +7174,7 @@ void scr_insp_format_defaults(ScrInspFormatOptions *o, const char *surface) {
   o->sorted_comparator = NULL;
   o->stylize = NULL;
   o->user_options = NULL;
+  o->user_options_owned = NULL;
   /* Only a program that touched util.inspect.defaultOptions created the
    * object; until then the built-in defaults above are Node's own. */
   if (scr_insp_apply_defaults_hook) scr_insp_apply_defaults_hook(o);
@@ -6145,7 +7202,8 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
   scr_insp_layout(o->break_length, compact, o->sorted, o->max_array_length);
   g_sort_comparator = o->sorted_comparator;
   g_stylize = colors ? NULL : o->stylize;
-  if (g_stylize) g_style_marks_len = 0;
+  /* The render's spans stack above any its caller has open. */
+  size_t saved_style_marks = g_style_marks_len;
   g_colors = colors;
   g_custom_inspect = o->custom_inspect;
   g_show_hidden = o->show_hidden;
@@ -6157,7 +7215,13 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
   g_user_options = o->user_options;
   g_max_string_length = o->max_string_length;
   g_numeric_separator = o->numeric_separator;
+  size_t outer_floor = g_fail_floor;
+  /* A fresh ctx: an indentation a contained failure leaked ends with it. */
+  size_t outer_indent = g_indent;
+  g_fail_floor = g_nframes;
   ScrStr *text = insp_dyn_walk(value, 0, depth);
+  g_fail_floor = outer_floor;
+  g_indent = outer_indent;
   g_max_string_length = saved_max_string_length;
   g_numeric_separator = saved_separator;
   g_getters = saved_getters;
@@ -6171,7 +7235,7 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
   g_user_options = saved_user;
   g_sort_comparator = saved_sort_comparator;
   g_stylize = saved_stylize;
-  g_style_marks_len = 0;
+  g_style_marks_len = saved_style_marks;
   scr_insp_layout(break_length, saved_compact, sorted, saved_max_array_length);
   if (scr_exc_pending()) {
     scr_str_release(text);
@@ -6192,6 +7256,118 @@ static ScrStr *insp_str_with_defaults(ScrStr *s) {
   return text;
 }
 
+/* Node's hasBuiltInToString over a plain object, step for step: the
+ * values it reads are real gets (a getter runs, on the value, and its throw
+ * propagates), and the answers those reads gave decide, not a later look at
+ * the property tables. 1 or -1 when a program object owns the conversion
+ * (toString, or Symbol.toPrimitive: String(value) runs it either way), 0
+ * when a built-in does; 0 with the exception pending when a read threw. */
+static bool insp_fmt_owns_to_primitive(const ScrDyn *object, const ScrDyn *key) {
+  return key != NULL && object->kind == SCR_DYN_OBJ && object->symbol_properties &&
+         scr_dyn_own_symbol_entry(object, key) != NULL;
+}
+
+static bool insp_fmt_owns_to_string(const ScrDyn *object) {
+  return object->kind == SCR_DYN_OBJ && scr_dyn_obj_index_of(object, "toString", 8) != SIZE_MAX;
+}
+
+/* Node's builtInObjects: the capitalized own names of globalThis when
+ * util.inspect loads (Node v24), sorted for bsearch. */
+static const char *const insp_builtin_globals[] = {
+    "AbortController", "AbortSignal", "AggregateError", "Array",
+    "ArrayBuffer", "AsyncDisposableStack", "Atomics", "BigInt",
+    "BigInt64Array", "BigUint64Array", "Blob", "Boolean", "BroadcastChannel",
+    "Buffer", "ByteLengthQueuingStrategy", "CloseEvent", "CompressionStream",
+    "CountQueuingStrategy", "Crypto", "CryptoKey", "CustomEvent",
+    "DOMException", "DataView", "Date", "DecompressionStream",
+    "DisposableStack", "Error", "EvalError", "Event", "EventTarget", "File",
+    "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array",
+    "FormData", "Function", "Headers", "Infinity", "Int16Array", "Int32Array",
+    "Int8Array", "Intl", "Iterator", "JSON", "Map", "Math", "MessageChannel",
+    "MessageEvent", "MessagePort", "NaN", "Navigator", "Number", "Object",
+    "Performance", "PerformanceEntry", "PerformanceMark",
+    "PerformanceMeasure", "PerformanceObserver",
+    "PerformanceObserverEntryList", "PerformanceResourceTiming", "Promise",
+    "Proxy", "RangeError", "ReadableByteStreamController", "ReadableStream",
+    "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+    "ReadableStreamDefaultController", "ReadableStreamDefaultReader",
+    "ReferenceError", "Reflect", "RegExp", "Request", "Response", "Set",
+    "SharedArrayBuffer", "String", "SubtleCrypto", "SuppressedError",
+    "Symbol", "SyntaxError", "TextDecoder", "TextDecoderStream",
+    "TextEncoder", "TextEncoderStream", "TransformStream",
+    "TransformStreamDefaultController", "TypeError", "URIError", "URL",
+    "URLPattern", "URLSearchParams", "Uint16Array", "Uint32Array",
+    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet",
+    "WebAssembly", "WebSocket", "WritableStream",
+    "WritableStreamDefaultController", "WritableStreamDefaultWriter",
+};
+
+static int insp_builtin_global_cmp(const void *key, const void *entry) {
+  return strcmp((const char *)key, *(const char *const *)entry);
+}
+
+/* hasBuiltInToString's last step: the conversion's owner is built-in when
+ * its own data `constructor` is a function whose name is one of Node's
+ * builtInObjects (Error.prototype's Error, say). No getter runs. */
+static bool insp_fmt_builtin_owner(const ScrDyn *owner) {
+  if (owner->kind != SCR_DYN_OBJ) return false;
+  size_t at = scr_dyn_obj_index_of(owner, "constructor", 11);
+  if (at == SIZE_MAX) return false;
+  ScrDynProp ent = scr_dyn_obj_prop_at(owner, at);
+  if (ent.accessor || ent.value == NULL || ent.value->kind != SCR_DYN_FUNC) return false;
+  const char *name = ent.value->v.fn.name;
+  return name != NULL &&
+         bsearch(name, insp_builtin_globals, sizeof insp_builtin_globals / sizeof *insp_builtin_globals,
+                 sizeof *insp_builtin_globals, insp_builtin_global_cmp) != NULL;
+}
+
+/* typeof value[Symbol.toPrimitive] === 'function', by a real get. */
+static bool insp_fmt_to_primitive_callable(const ScrDyn *value, const ScrDyn *key) {
+  if (key == NULL) return false; /* no program made the symbol: nothing owns it */
+  ScrDyn *member = scr_dyn_symbol_key_get(value, key, true);
+  bool callable = member != NULL && scr_dyn_is_callable(member);
+  scr_dyn_release(member);
+  return callable;
+}
+
+static int insp_fmt_has_program_to_string(const ScrDyn *value) {
+  if (value->kind != SCR_DYN_OBJ) return 0;
+  bool walk_to_string = true, walk_to_primitive = true;
+  /* typeof value.toString !== 'function' */
+  ScrDyn *to_string = scr_dyn_obj_read(value, "toString", 8);
+  bool to_string_callable = to_string != NULL && scr_dyn_is_callable(to_string);
+  scr_dyn_release(to_string);
+  if (scr_exc_pending()) return 0;
+  /* Read only now: the toString getter above is program code that can make
+   * the symbol (Symbol.toPrimitive's first evaluation) and install it. */
+  const ScrDyn *to_primitive = scr_dyn_to_primitive_symbol();
+  if (!to_string_callable) {
+    bool callable = insp_fmt_to_primitive_callable(value, to_primitive);
+    if (scr_exc_pending()) return 0;
+    if (!callable) return 0;
+    if (insp_fmt_owns_to_primitive(value, to_primitive)) return -1;
+    walk_to_string = false;
+  } else if (insp_fmt_owns_to_string(value)) {
+    return 1;
+  } else {
+    bool callable = insp_fmt_to_primitive_callable(value, to_primitive);
+    if (scr_exc_pending()) return 0;
+    if (!callable) walk_to_primitive = false;
+    else if (insp_fmt_owns_to_primitive(value, to_primitive)) return -1;
+  }
+  /* The prototype that owns the member: a program object answers custom;
+   * the chain's end is Object.prototype, a built-in. */
+  const ScrDyn *pointer = value;
+  do {
+    pointer = pointer->kind == SCR_DYN_OBJ ? pointer->prototype : NULL;
+  } while (pointer != NULL && pointer->kind == SCR_DYN_OBJ &&
+           !(walk_to_string && insp_fmt_owns_to_string(pointer)) &&
+           !(walk_to_primitive && insp_fmt_owns_to_primitive(pointer, to_primitive)));
+  if (pointer == NULL || pointer->kind != SCR_DYN_OBJ) return 0;
+  if (insp_fmt_builtin_owner(pointer)) return 0;
+  return walk_to_string && insp_fmt_owns_to_string(pointer) ? 1 : -1;
+}
+
 /* hasBuiltInToString's negative answer: a toString the program defined on
  * the object or its prototype chain (1). Symbol-keyed members (where
  * Symbol.toPrimitive would also count) are reported as unknown (-1), and a
@@ -6201,6 +7377,12 @@ static ScrStr *insp_str_with_defaults(ScrStr *s) {
  * scr_dyn_register_class_to_string fills) is -2 as well. */
 static int insp_fmt_custom_to_string(const ScrDyn *value) {
   ScrDyn *view = NULL;
+  /* hasBuiltInToString unwraps a Proxy (getProxyDetails) and asks its
+   * target, so no trap runs; a revoked one counts as built-in. */
+  if (value->kind == SCR_DYN_PROXY) {
+    value = value->v.proxy.target;
+    if (value == NULL) return 0;
+  }
   if (value->kind == SCR_DYN_TYPED_REF) {
     bool has = scr_dyn_class_to_string_registered(value);
     if (!has) {
@@ -6215,38 +7397,49 @@ static int insp_fmt_custom_to_string(const ScrDyn *value) {
      * building it can throw (fields with no checked form) where the
      * instance's own inspector would have answered. */
     if (!value->v.typed_ref.record) return 0;
-    view = scr_dyn_typed_ref_materialize(value);
+    view = insp_materialize(value);
     if (scr_exc_pending()) {
       scr_dyn_release(view);
       return 0;
     }
     value = view;
   }
-  int custom = 0;
-  for (const ScrDyn *current = value; current && current->kind == SCR_DYN_OBJ; current = current->prototype) {
-    /* An own callable Symbol.toPrimitive decides ToPrimitive before
-     * toString does, and its hint-sensitive answer has no %s lowering
-     * here; any other symbol-keyed member (an inspect.custom hook, say)
-     * leaves the toString walk in charge, as Node's hasBuiltInToString
-     * does. */
-    if (current->symbol_properties && scr_dyn_has_own_to_primitive(current)) {
-      custom = -1;
-      break;
-    }
-    const ScrDyn *member = scr_dyn_obj_get(current, "toString", 8);
-    if (member) {
-      custom = member->kind == SCR_DYN_FUNC;
-      break;
-    }
-  }
+  int custom = insp_fmt_has_program_to_string(value);
   scr_dyn_release(view);
   return custom;
 }
 
+/* A %s conversion's answer: no text while the conversion left an exception
+ * pending (a custom toString or a stylize callback that threw), so the
+ * caller composes nothing for it. */
+static ScrStr *insp_fmt_result(ScrStr *out) { return insp_boundary(out); }
+
+/* util.format's conversions run program code (a toString, valueOf,
+ * Symbol.toPrimitive or toJSON, and the getters that reach them): each runs
+ * in the user scope, so a console.log inside it renders with Node's
+ * defaults rather than the format's options. The format's own number and
+ * inspect rendering stays outside, under its options. */
+static ScrStr *insp_fmt_user_string(ScrDyn *value) {
+  double scope = insp_user_scope_begin();
+  ScrStr *out = scr_dyn_string_coerce_js(value);
+  insp_user_scope_end(scope);
+  return out;
+}
+
+static bool insp_fmt_user_number(ScrDyn *value, double *number) {
+  double scope = insp_user_scope_begin();
+  bool ok = scr_dyn_number_coerce_js(value, number);
+  insp_user_scope_end(scope);
+  return ok;
+}
+
 static ScrStr *insp_fmt_s(ScrDyn *value, const ScrInspFormatOptions *o) {
-  if (value->kind == SCR_DYN_STR) return scr_str_retain(value->v.str);
-  if (value->kind == SCR_DYN_NUM) return scr_insp_f64(value->v.num);
-  if (value->kind == SCR_DYN_BIGINT) return scr_insp_bigint(value->v.bigint);
+  /* A conversion runs program code (a custom toString, the style tables):
+   * none of it runs once an exception is pending. */
+  if (scr_exc_pending()) return NULL;
+  if (value->kind == SCR_DYN_STR) return insp_fmt_result(scr_str_retain(value->v.str));
+  if (value->kind == SCR_DYN_NUM) return insp_fmt_result(scr_insp_f64(value->v.num));
+  if (value->kind == SCR_DYN_BIGINT) return insp_fmt_result(scr_insp_bigint(value->v.bigint));
   /* URL, URLSearchParams and the MIME handles own a toString on their
    * prototypes, and they are not among the ECMAScript globals Node's
    * hasBuiltInToString knows, so %s takes String(value) here: the href, the
@@ -6255,31 +7448,43 @@ static ScrStr *insp_fmt_s(ScrDyn *value, const ScrInspFormatOptions *o) {
   if (value->kind == SCR_DYN_HANDLE &&
       (value->v.handle.tag == SCR_DYNH_MIME_TYPE || value->v.handle.tag == SCR_DYNH_MIME_PARAMS ||
        value->v.handle.tag == SCR_DYNH_URL || value->v.handle.tag == SCR_DYNH_SEARCH_PARAMS))
-    return scr_dyn_string_coerce_js(value);
+    return insp_fmt_result(insp_fmt_user_string(value));
   /* A typed array or Buffer is the one object family whose toString owner
    * is not a global constructor (%TypedArray% and Buffer's own method), so
    * hasBuiltInToString answers false and Node prints String(value): the
    * elements joined, or a Buffer's decoded bytes. A DataView's toString
    * comes from Object.prototype and inspects. */
   if (value->kind == SCR_DYN_BYTES && !value->v.bytes->is_data_view)
-    return scr_dyn_string_coerce_js(value);
+    return insp_fmt_result(insp_fmt_user_string(value));
   if (value->kind == SCR_DYN_FUNC) {
     insp_fmt_fence(o, "%s of a function prints its source text, which a compiled binary does not keep");
-    return NULL;
+    return insp_fmt_result(NULL);
   }
-  if ((value->kind == SCR_DYN_OBJ && scr_dyn_obj_get(value, "%error", 6) == NULL) ||
-      value->kind == SCR_DYN_TYPED_REF) {
+  /* An Error held as a dynamic value is asked too: its own conversion (a
+   * toString or Symbol.toPrimitive the program gave it, a getter included)
+   * is String(value) in Node; one with none inspects. A Proxy is asked
+   * through its target. */
+  if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_TYPED_REF ||
+      value->kind == SCR_DYN_PROXY) {
+    /* Finding the toString reads properties (getters), and calling it is
+     * the program's own conversion: both in the user scope. */
+    double scope = insp_user_scope_begin();
     int custom = insp_fmt_custom_to_string(value);
+    insp_user_scope_end(scope);
     if (scr_exc_pending()) return NULL;
     /* A program-owned conversion is String(value): the own toString, or —
      * for an own Symbol.toPrimitive (custom -1) and a class instance whose
      * class defines toString (-2) — the full ToPrimitive protocol the
      * runtime's ToString runs. */
-    if (custom) return scr_util_to_string(value);
+    if (custom) {
+      scope = insp_user_scope_begin();
+      ScrStr *text = scr_util_to_string(value);
+      insp_user_scope_end(scope);
+      return insp_fmt_result(text);
+    }
   }
-  if (!insp_fmt_object(value)) return insp_dyn_walk(value, 0, 0);
-  /* inspect(arg, { ...inspectOptions, depth: 0, colors: false, compact: 3 }) */
-  return insp_fmt_inspect(value, o, 0, 3, false);
+  return insp_fmt_result(insp_fmt_object(value) ? insp_fmt_inspect(value, o, 0, 3, false)
+                                                : insp_dyn_walk(value, 0, 0));
 }
 
 /* The options of the format whose layout is installed: the lowered format
@@ -6322,9 +7527,9 @@ static ScrStr *insp_fmt_number(ScrDyn *value, int spec) {
   if (value->kind == SCR_DYN_SYMBOL) return scr_str_new("NaN", 3);
   double number;
   if (spec == 'd') {
-    if (!scr_dyn_number_coerce_js(value, &number)) return NULL;
+    if (!insp_fmt_user_number(value, &number)) return NULL;
   } else {
-    ScrStr *text = scr_dyn_string_coerce_js(value);
+    ScrStr *text = insp_fmt_user_string(value);
     if (!text) return NULL;
     number = spec == 'i' ? scr_parse_int(text, 0) : scr_parse_float(text);
     scr_str_release(text);
@@ -6360,7 +7565,13 @@ static ScrStr *insp_format_loop(ScrDyn *const *args, size_t argc, const ScrInspF
         ScrStr *piece = NULL;
         switch (next) {
         case 's': piece = ops->s(args[++a], o); break;
-        case 'j': piece = ops->j(args[++a]); break;
+        case 'j': {
+          /* JSON.stringify runs toJSON methods and getters. */
+          double scope = insp_user_scope_begin();
+          piece = ops->j(args[++a]);
+          insp_user_scope_end(scope);
+          break;
+        }
         case 'd':
         case 'i':
         case 'f': piece = ops->number(args[++a], next); break;
@@ -6418,7 +7629,7 @@ static ScrStr *insp_format_loop(ScrDyn *const *args, size_t argc, const ScrInspF
     }
     join = " ";
   }
-  return ib_take(&out);
+  return insp_buf_take(&out);
 }
 
 
@@ -6663,12 +7874,49 @@ static bool insp_depth_option(const ScrDyn *value, ScrInspFormatOptions *o) {
  * breakLength (a number), sorted (a boolean), maxArrayLength and
  * maxStringLength (a non-negative integer or null) lower; other values of
  * the known options throw the SC2020 refusal. */
+/* `{ ...into, ...layer }`: the layer's own keys, snapshotted before any read
+ * (Node's spread copies [[OwnPropertyKeys]] first), each read with a get (a
+ * getter is program code, run in the user scope) and set on `into`. A typed
+ * record spreads the view it shows untyped code. False with the exception
+ * pending when a read or the view's build threw. */
+static bool insp_options_spread(ScrDyn *into, const ScrDyn *layer_in) {
+  ScrDyn *layer = NULL;
+  if (layer_in->kind == SCR_DYN_TYPED_REF) {
+    layer = insp_materialize(layer_in);
+    if (!layer) return false;
+  } else {
+    layer = scr_dyn_retain((ScrDyn *)layer_in);
+  }
+  size_t count = 0;
+  ScrStr **keys = insp_options_keys(layer, &count);
+  bool ok = true;
+  for (size_t i = 0; i < count && ok; i++) {
+    /* Looked up again: a getter an earlier read ran may have deleted this
+     * key, which then contributes nothing, as in Node's spread. */
+    if (!scr_dyn_obj_enumerable(layer, keys[i]->data, keys[i]->len)) continue;
+    double scope = insp_user_scope_begin();
+    ScrDyn *value = scr_dyn_obj_read(layer, keys[i]->data, keys[i]->len);
+    insp_user_scope_end(scope);
+    if (!value || scr_exc_pending()) {
+      scr_dyn_release(value);
+      ok = false;
+      break;
+    }
+    scr_dyn_obj_set(into, keys[i]->data, keys[i]->len, value);
+  }
+  insp_options_keys_release(keys, count);
+  scr_dyn_release(layer);
+  return ok;
+}
+
 bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o) {
   ScrDyn *view = NULL;
   if (options->kind == SCR_DYN_TYPED_REF) {
-    view = scr_dyn_typed_ref_materialize(options);
-    if (scr_exc_pending()) {
-      scr_dyn_release(view);
+    view = insp_materialize(options);
+    if (!view) {
+      /* The view's build threw: answer as the read's failures do (done:
+       * below), releasing whatever the options already hold. */
+      scr_insp_format_options_release(o);
       return false;
     }
     options = view;
@@ -6772,20 +8020,30 @@ bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o
     o->stylize = scr_dyn_retain(value);
   }
 #undef INSP_OPT
-  /* Keys inspect does not read: the custom functions receive them. */
-  if (!view && options->kind == SCR_DYN_OBJ) {
+  /* Keys inspect does not read: the custom functions receive the whole
+   * options object (Node's ctx.userOptions), a typed record's view
+   * included, which the options then own. */
+  if (options->kind == SCR_DYN_OBJ) {
     static const char *const known[] = {
         "showHidden", "depth",    "colors",  "customInspect", "showProxy",
         "maxArrayLength", "maxStringLength", "breakLength", "compact", "sorted",
         "getters",    "numericSeparator", "stylize",
     };
-    for (size_t i = 0; i < scr_dyn_obj_count(options) && !o->user_options; i++) {
+    bool unknown = false;
+    for (size_t i = 0; i < scr_dyn_obj_count(options) && !unknown; i++) {
       ScrDynProp ent = scr_dyn_obj_prop_at(options, i);
       if (!ent.enumerable) continue;
       bool read = false;
       for (size_t k = 0; k < sizeof known / sizeof *known && !read; k++)
         read = ent.key_len == strlen(known[k]) && memcmp(ent.key, known[k], ent.key_len) == 0;
-      if (!read) o->user_options = options;
+      unknown = !read;
+    }
+    if (unknown) {
+      if (view) {
+        scr_dyn_release(o->user_options_owned);
+        o->user_options_owned = scr_dyn_retain(view);
+      }
+      o->user_options = options;
     }
   }
   ok = true;
@@ -6801,8 +8059,11 @@ done:
 void scr_insp_format_options_release(ScrInspFormatOptions *o) {
   scr_dyn_release(o->sorted_comparator);
   scr_dyn_release(o->stylize);
+  scr_dyn_release(o->user_options_owned);
   o->sorted_comparator = NULL;
   o->stylize = NULL;
+  if (o->user_options == o->user_options_owned) o->user_options = NULL;
+  o->user_options_owned = NULL;
 }
 
 /* util.inspect(value[, options]) and inspect(value, showHidden, depth,
@@ -6882,23 +8143,29 @@ static bool insp_console_options_has_colors(const ScrDyn *options) {
   bool has = false;
   ScrDyn *view = NULL;
   if (options->kind == SCR_DYN_TYPED_REF) {
-    view = scr_dyn_typed_ref_materialize(options);
+    view = insp_materialize(options);
     if (view == NULL) return false;
     options = view;
   }
   if (options->kind == SCR_DYN_OBJ) {
-    ScrDyn *colors = scr_dyn_obj_get(options, "colors", 6);
+    /* Node reads `inspectOptions.colors` with a get: an own accessor's
+     * getter runs (program code, in the user scope) and its answer decides;
+     * its throw leaves false with the exception pending. */
+    double scope = insp_user_scope_begin();
+    ScrDyn *colors = scr_dyn_option_read(options, "colors", 6);
+    insp_user_scope_end(scope);
     has = colors != NULL && colors->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(colors);
   }
   scr_dyn_release(view);
-  return has;
+  return has && !scr_exc_pending();
 }
 
 /* The colorMode answer over the instance's options: 1 forces colors, 2
  * forces none, 0 leaves the options' own answer. */
 static void insp_console_colors(ScrInspFormatOptions *o, int colors_mode) {
   if (colors_mode == 1) o->colors = true;
-  else if (colors_mode == 2) o->colors = false;
+  else if (colors_mode == 2 || colors_mode == 3) o->colors = false;
 }
 
 static bool insp_console_read_options(ScrInspFormatOptions *o, ScrDyn *options) {
@@ -6943,25 +8210,45 @@ ScrStr *scr_insp_console_format_argv(ScrDyn *const *args, size_t argc, ScrDyn *i
 
 ScrStr *scr_insp_console_inspect(ScrDyn *value, ScrDyn *inspect_options, ScrDyn *call_options,
                                  double argc, int colors_mode) {
+  /* Node's console.dir inspects one object: `{ customInspect: false,
+   * ...this[kGetInspectOptions](stream), ...options }`. kGetInspectOptions
+   * reads the instance options' `colors` and, when it is undefined, sets it
+   * from the color mode before the spread copies the instance's keys (Node
+   * writes it onto the program's object; here it lands on the copy, in the
+   * same place); with no instance options it answers `{ colors: true }` or
+   * `{}`. The spread object is what inspect parses, and what a custom
+   * inspect function receives as the options' pass-through. */
+  ScrDyn *merged = scr_dyn_new_obj();
+  scr_dyn_obj_set(merged, "customInspect", 13, scr_dyn_new_bool(false));
+  bool ok = true;
+  bool instance = inspect_options != NULL &&
+                  (inspect_options->kind == SCR_DYN_OBJ || inspect_options->kind == SCR_DYN_TYPED_REF);
+  if (instance) {
+    bool has_colors = insp_console_options_has_colors(inspect_options);
+    ok = !scr_exc_pending() && insp_options_spread(merged, inspect_options);
+    /* 3: 'auto' over a stream that is not a terminal, whose answer is
+     * undefined; the render's colors are off either way. */
+    if (ok && !has_colors)
+      scr_dyn_obj_set(merged, "colors", 6,
+                      colors_mode == 3 ? scr_dyn_retain(scr_dyn_undefined())
+                                       : scr_dyn_new_bool(colors_mode == 1));
+  } else if (colors_mode == 1) {
+    scr_dyn_obj_set(merged, "colors", 6, scr_dyn_new_bool(true));
+  }
+  if (ok && argc > 1 && call_options != NULL &&
+      (call_options->kind == SCR_DYN_OBJ || call_options->kind == SCR_DYN_TYPED_REF))
+    ok = insp_options_spread(merged, call_options);
   ScrInspFormatOptions o;
   scr_insp_format_defaults(&o, "console.dir");
-  o.custom_inspect = false;
-  if (!insp_console_read_options(&o, inspect_options)) return NULL;
-  if (!insp_console_options_has_colors(inspect_options)) {
-    if (scr_exc_pending()) {
-      scr_insp_format_options_release(&o);
-      return NULL;
-    }
-    insp_console_colors(&o, colors_mode);
+  ScrStr *text = NULL;
+  if (ok && scr_insp_format_read_options(merged, &o)) {
+    /* The options name the spread object when it holds keys inspect does
+     * not read: they own it from here. */
+    if (o.user_options == merged && o.user_options_owned == NULL) o.user_options_owned = scr_dyn_retain(merged);
+    text = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+    scr_insp_format_options_release(&o);
   }
-  /* The call's own options spread over the instance's (Node's
-   * `{ ...kGetInspectOptions(stream), ...options, customInspect: false }`). */
-  if (argc > 1 && call_options != NULL &&
-      (call_options->kind == SCR_DYN_OBJ || call_options->kind == SCR_DYN_TYPED_REF)) {
-    if (!scr_insp_format_read_options(call_options, &o)) return NULL;
-  }
-  ScrStr *text = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
-  scr_insp_format_options_release(&o);
+  scr_dyn_release(merged);
   return text;
 }
 
@@ -7008,12 +8295,17 @@ ScrStr *scr_insp_dyn_hidden_as(ScrDyn *d, double depth, const char *surface, boo
   g_hidden_surface = surface;
   g_hidden_spec = spec;
   bool previous_custom = custom < 0 ? true : scr_insp_custom_inspect(custom != 0);
+  size_t outer_floor = g_fail_floor;
+  size_t outer_indent = g_indent; /* a fresh ctx, as insp_fmt_inspect's */
+  g_fail_floor = g_nframes;
   ScrStr *out = insp_dyn_walk(d, 0, depth);
+  g_fail_floor = outer_floor;
+  g_indent = outer_indent;
   if (custom >= 0) scr_insp_custom_inspect(previous_custom);
   g_show_hidden = outer;
   g_hidden_surface = outer_surface;
   g_hidden_spec = outer_spec;
-  return out;
+  return insp_boundary(out);
 }
 
 /* util.format's %o over a dyn value: util.inspect with showHidden at the
@@ -7054,7 +8346,7 @@ ScrStr *scr_insp_table_cell(ScrDyn *value, ScrDyn *inspect_options, int colors_m
       continue;
     }
     if (view->kind == SCR_DYN_TYPED_REF) {
-      ScrDyn *materialized = scr_dyn_typed_ref_materialize(view);
+      ScrDyn *materialized = insp_materialize(view);
       if (materialized == NULL) {
         scr_dyn_release(view_hold);
         return NULL;

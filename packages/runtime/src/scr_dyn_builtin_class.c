@@ -849,6 +849,10 @@ static ScrDyn *bc_emit(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
       scr_dyn_throw(scr_dyn_retain(payload));
     } else {
       ScrStr *shown = scr_insp_dyn(payload, 0, 2);
+      /* The payload's own render failed (a reentrant inspection during a
+       * sorted comparator threw): its exception is the program's, and must
+       * not be replaced by ERR_UNHANDLED_ERROR. */
+      if (!shown) goto fail_events;
       ScrJsonBuf text;
       scr_jb_init(&text);
       scr_jb_puts(&text, "Unhandled error. (");

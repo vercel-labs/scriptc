@@ -10,6 +10,7 @@ import {
   type SrcLoc,
   VOID,
   canBoxFuncIntoDyn,
+  typeEquals,
 } from "../../ir/ir.js";
 import {
   boolLit,
@@ -308,6 +309,33 @@ export function lowerConsoleNew(lowerer: Lowerer, expr: ts.NewExpression): IrExp
   const stderrTarget: Target = err ?? stdoutTarget;
   const handle = lowerer.declareHiddenLocal("%console", DYN);
   const fdOf = (t: Target): IrExpr => numLit("fd" in t ? t.fd : 0, loc);
+  // Node keys its inspectOptions map by stream, so one stream given for
+  // both is one entry: stderr defaulting to stdout, the same fd, or two
+  // stream values that are the same object (an identity test at run time:
+  // `stdout: w, stderr: w` hoists each into its own local).
+  const oneTarget = ((): IrExpr => {
+    if (stderrTarget === stdoutTarget) return boolLit(true, loc);
+    if ("fd" in stdoutTarget || "fd" in stderrTarget) {
+      return boolLit(
+        "fd" in stdoutTarget && "fd" in stderrTarget && stdoutTarget.fd === stderrTarget.fd,
+        loc,
+      );
+    }
+    let left: IrExpr = varRef(stdoutTarget.local, stdoutTarget.type, loc);
+    let right: IrExpr = varRef(stderrTarget.local, stderrTarget.type, loc);
+    if (left.type.kind !== "object" || right.type.kind !== "object") return boolLit(false, loc);
+    if (!typeEquals(left.type, right.type)) {
+      if (lowerer.isSubclassOf(left.type.className, right.type.className)) {
+        left = lowerer.upcastTo(left, right.type.className);
+      } else if (lowerer.isSubclassOf(right.type.className, left.type.className)) {
+        right = lowerer.upcastTo(right, left.type.className);
+      } else {
+        // Unrelated stream classes: never one object.
+        return boolLit(false, loc);
+      }
+    }
+    return { kind: "bin", op: "===", left, right, type: BOOL, loc };
+  })();
   stmts.push({
     kind: "varDecl",
     localId: handle.id,
@@ -321,6 +349,7 @@ export function lowerConsoleNew(lowerer: Lowerer, expr: ts.NewExpression): IrExp
         groupIndent ?? dynUndefinedExpr(loc),
         inspectOptions ?? dynUndefinedExpr(loc),
         colorMode ?? dynUndefinedExpr(loc),
+        oneTarget,
       ],
       type: DYN,
       loc,

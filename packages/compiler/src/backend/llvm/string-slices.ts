@@ -237,11 +237,13 @@ const LENDING_METHODS: ReadonlySet<IrStrIntrinsicMethod> = new Set([
   "endsWith",
 ]);
 
-/** Numeric parsers read their text during the call. */
+/** Numeric parsers and string searches read their text only during the call. */
 const LENDING_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "num.fromString",
   "num.parseInt",
   "num.parseFloat",
+  "string.lastIndexOf",
+  "string.lastIndexOfFrom",
 ]);
 
 /** Searches of string arrays compare the needle with the elements during
@@ -273,6 +275,8 @@ function lentOperands(value: IrExpr, parameters: LentStringParameters): readonly
     case "strIntrinsic":
       return LENDING_METHODS.has(value.method) ? [value.receiver, ...value.args] : [];
     case "libCall":
+      if (value.fn === "string.lastIndexOf" || value.fn === "string.lastIndexOfFrom")
+        return value.args.slice(0, 2);
       return LENDING_LIB_FNS.has(value.fn) ? value.args.slice(0, 1) : [];
     case "mapIntrinsic":
     case "setIntrinsic":
@@ -333,6 +337,9 @@ interface LendingScan {
   keptFields: Map<string, Set<string>>;
   /** Direct callees, for the parameter fixpoints. */
   callees: Set<string>;
+  /** When candidate `B` is initialized by slicing candidate `A`, invalidating
+   * `B` (so `B` falls back to heap `scr_str_slice`) must also invalidate `A`. */
+  sliceDependents: Map<string, Set<string>>;
 }
 
 /** One pass over `fn`: which candidate bindings only lending consumers read
@@ -357,8 +364,14 @@ function scanLending(
     invalidRecords: new Set(),
     keptFields: new Map(),
     callees: new Set(),
+    sliceDependents: new Map(),
   };
   const owned = new Set<IrExpr>();
+  const addDependent = (child: string, receiver: string): void => {
+    let set = scan.sliceDependents.get(child);
+    if (!set) scan.sliceDependents.set(child, (set = new Set()));
+    set.add(receiver);
+  };
   const keep = (record: string, field: string): void => {
     let fields = scan.keptFields.get(record);
     if (!fields) scan.keptFields.set(record, (fields = new Set()));
@@ -371,7 +384,12 @@ function scanLending(
     if (projected(value)) return true;
     if (!isSlice(value)) return expr(value);
     scan.scratch.add(value);
-    return everyExprChild(value, expr, stmt);
+    // A scratch slice copies ASCII bytes (<= capacity) into its own stack
+    // buffer or returns a static 0/1-char string, so it never returns a
+    // scratch receiver. Its bounds still evaluate normally.
+    lent(value.receiver);
+    for (const arg of value.args) expr(arg);
+    return true;
   }
   /** A call's arguments: lent string parameters lend, lent record
    * parameters project their record, and `stored` arguments (a producer's
@@ -419,9 +437,22 @@ function scanLending(
     );
   }
   function stmt(value: IrStmt): boolean {
-    // A candidate's single declaration initializes it with its slice.
-    if (value.kind === "varDecl" && value.init !== null && initializers.has(value.localId))
-      return everyExprChild(value.init, expr, stmt);
+    // A candidate's single declaration initializes it with its slice. If its
+    // receiver is another candidate local, record a dependency so the receiver
+    // stays scratch only when this binding stays scratch.
+    if (value.kind === "varDecl" && value.init !== null && initializers.has(value.localId)) {
+      const init = value.init;
+      if (isSlice(init)) {
+        if (init.receiver.kind === "varRef" && candidates.has(init.receiver.localId)) {
+          addDependent(value.localId, init.receiver.localId);
+        } else {
+          expr(init.receiver);
+        }
+        for (const arg of init.args) expr(arg);
+        return true;
+      }
+      return everyExprChild(init, expr, stmt);
+    }
     const container = value.kind === "varDecl" ? containers.get(value.localId) : undefined;
     if (container && value.kind === "varDecl" && value.init !== null) {
       const init = value.init;
@@ -447,7 +478,15 @@ function scanLending(
     return everyStmtChild(value, expr, stmt);
   }
   fn.body.forEach(stmt);
-  for (const node of owned) scan.scratch.delete(node);
+  for (const node of owned) {
+    scan.scratch.delete(node);
+    if (isSlice(node)) {
+      if (node.receiver.kind === "varRef" && candidates.has(node.receiver.localId))
+        scan.invalid.add(node.receiver.localId);
+      if (projected(node.receiver) && node.receiver.type.kind === "string")
+        keep((node.receiver.obj as { localId: string }).localId, node.receiver.field);
+    }
+  }
   return scan;
 }
 
@@ -697,6 +736,18 @@ export function findScratchStringSlices(
     for (const { field, slice } of container.stored.values())
       if (scan.invalidRecords.has(record) || scan.keptFields.get(record)?.has(field))
         scan.invalid.add(slice);
+  // Propagate invalidation backward through chained scratch slice locals.
+  const queue = [...scan.invalid];
+  for (let i = 0; i < queue.length; i++) {
+    const deps = scan.sliceDependents.get(queue[i]!);
+    if (!deps) continue;
+    for (const receiver of deps) {
+      if (!scan.invalid.has(receiver)) {
+        scan.invalid.add(receiver);
+        queue.push(receiver);
+      }
+    }
+  }
   for (const [id, init] of locals) if (!scan.invalid.has(id)) scan.scratch.add(init);
   return scan.scratch;
 }

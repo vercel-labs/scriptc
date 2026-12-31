@@ -150,6 +150,25 @@ test.concurrent.each(["build", "run", "coverage"])(
   600_000,
 );
 
+test("the launcher answers --optimization=size only from a size entry", async () => {
+  const at = await scratch("size");
+  const entry = join(at.dir, "main.ts");
+  const preload = join(at.dir, "reject-full-compiler.mjs");
+  const args = ["build", "--optimization=size", entry];
+  try {
+    await writeFile(entry, 'console.log("one");\n');
+    await writeFile(preload, REJECT_FULL_COMPILER);
+    const release = await invoke(bootstrap, ["build", entry], at);
+    expect(release.status, release.stderr).toBe(0);
+    expect((await invoke(bootstrap, args, at, preload)).stderr).toContain("compiler graph loaded");
+    const size = await invoke(bootstrap, args, at);
+    expect(size.status, size.stderr).toBe(0);
+    expect(await invoke(bootstrap, args, at, preload)).toEqual(size);
+  } finally {
+    await rm(at.dir, { recursive: true, force: true });
+  }
+}, 120_000);
+
 /** `--tier=static-only` refuses what the default tier compiles with a dynamic slot
  * (tests/diagnostics/union-spread-merge.ts), so the verdict of the default analysis must not
  * answer for it: with `--fail-on=blockers` the cached program passed where the full CLI fails.

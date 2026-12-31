@@ -184,7 +184,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
   optimization: {
     entries: [
       {
-        term: "--optimization <release|dev|speed>",
+        term: "--optimization <release|dev|speed|size>",
         help: [
           "native optimization posture (default: release/-O2). dev",
           "uses -O0, source breakpoints, and cached LLVM object shards;",
@@ -192,7 +192,8 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "speed uses -O3 and trades larger executables and longer",
           "builds for faster programs (runtime inlining, inline",
           "reference counting, cache-line-aligned runtime code on",
-          "x86-64)",
+          "x86-64). size uses -Oz to favor smaller program code",
+          "and compiles the program in one partition.",
         ],
       },
     ],
@@ -372,7 +373,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "optimized as without one, unless a .blocks file beside",
           "the profile describes it. build prints how the profile",
           "matched on stderr, and warns when more than 10% of the",
-          "functions it describes changed (release or speed;",
+          "functions it describes changed (release, speed, or size;",
           "--emit=exe only)",
         ],
       },

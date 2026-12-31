@@ -16,7 +16,7 @@
  *     "name": "<embedder identity string>",
  *     "entry": "src/lib.ts",                  // ONE module, profile-relative
  *     "emission": "llvm",                // pins the emission; no fallback
- *     "optimization": "release" | "dev" | "speed", // optional; default release
+ *     "optimization": "release" | "dev" | "speed" | "size", // optional; default release
  *     "abi": {
  *       "prefix": "<prefix>_",
  *       "init_symbol": "<prefix>_init",
@@ -682,7 +682,7 @@ export function loadLibraryProfile(
         : req<string>(p["optimization"], "optimization", "string");
     if (!isNativeOptimization(optimization)) {
       throw new ProfileError(
-        `'optimization' must be "release", "dev", or "speed", got '${optimization}'`,
+        `'optimization' must be "release", "dev", "speed", or "size", got '${optimization}'`,
       );
     }
     const abi = p["abi"];

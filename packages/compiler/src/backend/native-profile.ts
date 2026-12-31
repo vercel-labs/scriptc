@@ -88,7 +88,7 @@ export function nativeProfileRefusal(options: {
   if (options.outputKind !== "exe") return `${flag} is only supported for executable output`;
   if (options.sanitize) return `${flag} cannot be combined with --sanitize`;
   if (options.optimization === "dev")
-    return `${flag} needs an optimized build (--optimization=release or speed)`;
+    return `${flag} needs an optimized build (--optimization=release, speed, or size)`;
   if (generate && options.platform !== "linux" && options.platform !== "darwin")
     return "--profile-generate is supported for Linux and macOS executables";
   return null;

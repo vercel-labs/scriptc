@@ -440,7 +440,7 @@ function openBundledExecutableCache(
         llvm: llvmDigest(),
         partitions,
         options,
-        ...(options.optimization === "speed"
+        ...(options.optimization === "speed" || options.optimization === "size"
           ? { optimizationLevel: nativeProgramOptimizationLevel(options.optimization) }
           : {}),
         toolchain,
@@ -562,7 +562,7 @@ export function openNativeExecutableCache(
         llvm: llvmDigest(),
         partitions,
         options,
-        ...(options.optimization === "speed"
+        ...(options.optimization === "speed" || options.optimization === "size"
           ? { optimizationLevel: nativeProgramOptimizationLevel(options.optimization) }
           : {}),
         toolchain,

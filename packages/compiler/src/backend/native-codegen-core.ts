@@ -225,13 +225,13 @@ export interface NativeBuildPartitionsOptions {
   singleObject?: boolean;
   /** The build copies program functions for CPU dispatch. */
   cpuDispatch?: boolean;
-  /** The executable is unoptimized (dev). */
-  unoptimized?: boolean;
+  optimization?: NativeOptimization | undefined;
 }
 
 /**
  * The partitions a build compiles its module into: one when the link takes a
- * single object, and one for a build that copies program functions for CPU
+ * single object, when optimizing for size (the helper requires a single
+ * output for -Oz), or when a build copies program functions for CPU
  * dispatch. Cloning leaves a callee the copies share referenced by more than
  * one definition, and the helper places a definition with several referrers by
  * the hash of its name rather than with a caller (partition.cpp), so the
@@ -243,9 +243,11 @@ export function nativeBuildPartitions(
   llvmBytes: number,
   options: NativeBuildPartitionsOptions = {},
 ): number {
-  return options.singleObject === true || options.cpuDispatch === true
+  return options.singleObject === true ||
+    options.cpuDispatch === true ||
+    options.optimization === "size"
     ? 1
-    : nativeProgramPartitions(llvmBytes, options.unoptimized);
+    : nativeProgramPartitions(llvmBytes, options.optimization === "dev");
 }
 
 /** Output paths for each partition; the first is the requested path. */
@@ -419,9 +421,8 @@ export type NativeDispatchOpt = "off" | "light";
 export const GENERATED_DISPATCH_OPT: NativeDispatchOpt = "light";
 
 /** The dispatch-helper level a program object asks for, from the build's
- * posture: release only. Speed is an optimized posture that deliberately
- * trades build time for run time, so its program code keeps the fully
- * optimized pipeline, large helpers included; development builds compile
+ * posture: release only. Speed and size keep the full optimization pipeline
+ * for large helpers too; development builds compile
  * everything at opt-level 0. */
 export function generatedDispatchOptFor(
   optimization: NativeOptimization | undefined,

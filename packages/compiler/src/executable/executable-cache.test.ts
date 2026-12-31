@@ -319,6 +319,7 @@ test("early executable keys isolate compile modes, paths, implementation, checke
     { ...f.options, sanitize: true },
     { ...f.options, optimization: "dev" },
     { ...f.options, optimization: "speed" },
+    { ...f.options, optimization: "size" },
     { ...f.options, detachedExit: true },
     { ...f.options, largePages: true },
     { ...f.options, targetCpu: "x86-64-v3" },
@@ -397,25 +398,34 @@ test("an attribution build's inline cache way count is part of the build key", a
   expect(await readEarlyExecutableCache(f.root, { ...f.options, jsIcWays: 0 })).not.toBeNull();
 });
 
-test("speed entries round-trip their posture and stay isolated from release and dev", async () => {
-  const f = await fixture();
-  const speedOptions: EarlyExecutableCacheOptions = { ...f.options, optimization: "speed" };
-  const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadFile(f.source));
-  await publishEarlyExecutableCache(f.root, speedOptions, {
-    llvmPath: f.llvmPath,
-    irPath: f.irPath,
-    native: { ...native, optimization: "speed" },
-    executableRestored: false,
-    frontend: tracker.snapshot(),
-  });
-  expect((await readEarlyExecutableCache(f.root, speedOptions))?.native).toEqual({
-    ...native,
-    optimization: "speed",
-  });
-  expect(await readEarlyExecutableCache(f.root, f.options)).toBeNull();
-  expect(await readEarlyExecutableCache(f.root, { ...f.options, optimization: "dev" })).toBeNull();
-});
+test.each(["speed", "size"] as const)(
+  "%s entries round-trip and stay isolated from other postures",
+  async (optimization) => {
+    const f = await fixture();
+    const options: EarlyExecutableCacheOptions = { ...f.options, optimization };
+    const tracker = new FrontendInputTracker();
+    tracker.run(() => trackedReadFile(f.source));
+    await publishEarlyExecutableCache(f.root, options, {
+      llvmPath: f.llvmPath,
+      irPath: f.irPath,
+      native: { ...native, optimization },
+      executableRestored: false,
+      frontend: tracker.snapshot(),
+    });
+    expect((await readEarlyExecutableCache(f.root, options))?.native).toEqual({
+      ...native,
+      optimization,
+    });
+    expect(await readEarlyExecutableCache(f.root, f.options)).toBeNull();
+    expect(
+      await readEarlyExecutableCache(f.root, { ...f.options, optimization: "dev" }),
+    ).toBeNull();
+    const other = optimization === "size" ? "speed" : "size";
+    expect(
+      await readEarlyExecutableCache(f.root, { ...f.options, optimization: other }),
+    ).toBeNull();
+  },
+);
 
 test("early executable cache rejects corruption and refreshes payload LRU times", async () => {
   const f = await fixture();

@@ -33,8 +33,8 @@ export interface CompileBaseOptions {
   /** Native optimization posture. Release is the shipped -O2 default; dev
    * uses -O0, source line tables, and stable multi-TU object caching for
    * large LLVM programs. Darwin executables include an adjacent .dSYM. Speed
-   * is -O2 plus size-for-speed optimizations (larger executables, longer
-   * builds); release output never depends on them. */
+   * uses -O3 and trades larger executables for run-time speed. Size uses
+   * -Oz and compiles the program in one partition. */
   optimization?: NativeOptimization;
   /** Remove symbol/debug payload from an executable at link time. */
   strip?: boolean;

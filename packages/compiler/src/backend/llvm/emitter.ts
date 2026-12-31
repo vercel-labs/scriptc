@@ -2350,6 +2350,9 @@ export class LlEmitter {
   /** Locals initialized from `a[i]` in one of those loops: they take the
    * iteration's piece (or keep it as a byte span when deferred). */
   indexedSplitPieces = new Set<string>();
+  /** Cached `const n = a.length` declarations whose only uses are accepted
+   * indexed split loop bounds (skipped to avoid an extra scan). */
+  unusedSplitLengthDecls = new Set<IrStmt>();
   /** The piece the enclosing indexed split loop is serving, owned by the
    * iteration's local scope. */
   currentSplitPiece: string | null = null;

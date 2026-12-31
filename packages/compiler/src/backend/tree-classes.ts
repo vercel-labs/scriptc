@@ -578,13 +578,14 @@ class LinearUse {
         if (this.treeLocals.has(stmt.localId) || this.tree(stmt.value.type)) {
           if (!this.explicit) return this.fail("a tree local is assigned a second value") !== null;
           const cur = state.get(stmt.localId);
-          if (cur === "borrowed") {
+          if (cur === "borrowed" || cur === "invalidated") {
             const prov = this.expr(stmt.value, "borrow", state);
             if (prov === null) return false;
             if (prov !== "borrowed" && prov !== "none")
               return (
                 this.fail(`borrowed local ${stmt.localId} is assigned an owned value`) !== null
               );
+            state.set(stmt.localId, "borrowed");
             return true;
           }
           const prov = this.expr(stmt.value, "move", state);

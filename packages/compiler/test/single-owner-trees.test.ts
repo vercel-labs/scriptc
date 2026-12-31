@@ -1071,3 +1071,202 @@ test("non-take record field read of a single-owner class cannot bind an unretain
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("invalidated borrowed tree local rejects owned reassignment while owned take local allows reassignment under ASan", async () => {
+  const makeMod = (useTake: boolean): IrModule => ({
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    classes: [
+      {
+        name: "Node",
+        singleOwner: true,
+        fields: [
+          { name: "key", type: I64 },
+          { name: "left", type: treeT },
+        ],
+        loc,
+      },
+    ],
+    unions: [{ id: "Tree", arms: [nodeT, NULL_T] }],
+    functions: [
+      {
+        name: "%Node.constructor",
+        params: [
+          { localId: "this", name: "this", type: nodeT },
+          { localId: "k", name: "k", type: I64 },
+          { localId: "l", name: "l", type: treeT },
+        ],
+        returnType: VOID,
+        locals: [
+          { id: "this", name: "this", type: nodeT, mutable: false },
+          { id: "k", name: "k", type: I64, mutable: false },
+          { id: "l", name: "l", type: treeT, mutable: false },
+        ],
+        body: [
+          {
+            kind: "fieldSet",
+            obj: ref("this", nodeT),
+            className: "Node",
+            field: "key",
+            value: ref("k", I64),
+            loc,
+          },
+          {
+            kind: "fieldSet",
+            obj: ref("this", nodeT),
+            className: "Node",
+            field: "left",
+            value: ref("l", treeT),
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "reassignAfterInvalidate",
+        params: [{ localId: "p", name: "p", type: nodeT }],
+        returnType: I64,
+        locals: [
+          { id: "p", name: "p", type: nodeT, mutable: false },
+          { id: "b", name: "b", type: treeT, mutable: true },
+        ],
+        body: [
+          {
+            kind: "varDecl",
+            localId: "b",
+            init: {
+              kind: "fieldGet",
+              obj: ref("p", nodeT),
+              className: "Node",
+              field: "left",
+              type: treeT,
+              ...(useTake ? { take: true as const } : {}),
+              loc,
+            },
+            loc,
+          },
+          ...(useTake
+            ? []
+            : [
+                {
+                  kind: "fieldSet" as const,
+                  obj: ref("p", nodeT),
+                  className: "Node",
+                  field: "left",
+                  value: nullTree(),
+                  loc,
+                },
+              ]),
+          {
+            kind: "assign",
+            localId: "b",
+            value: wrapNode({
+              kind: "new",
+              className: "Node",
+              args: [i64(77), nullTree()],
+              type: nodeT,
+              loc,
+            }),
+            loc,
+          },
+          {
+            kind: "return",
+            value: {
+              kind: "fieldGet",
+              obj: narrowNode(ref("b", treeT)),
+              className: "Node",
+              field: "key",
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "main",
+        params: [],
+        returnType: VOID,
+        locals: [{ id: "root", name: "root", type: nodeT, mutable: false }],
+        body: [
+          {
+            kind: "varDecl",
+            localId: "root",
+            init: {
+              kind: "new",
+              className: "Node",
+              args: [
+                i64(1),
+                wrapNode({
+                  kind: "new",
+                  className: "Node",
+                  args: [i64(2), nullTree()],
+                  type: nodeT,
+                  loc,
+                }),
+              ],
+              type: nodeT,
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              type: BOOL,
+              loc,
+              args: [
+                {
+                  kind: "libCall",
+                  fn: "int.i64ToString",
+                  args: [
+                    {
+                      kind: "call",
+                      callee: "reassignAfterInvalidate",
+                      args: [ref("root", nodeT)],
+                      type: I64,
+                      loc,
+                    },
+                    i64(10),
+                  ],
+                  type: STRING,
+                  loc,
+                },
+              ],
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-inv-reassign-asan-"));
+  try {
+    // Reassigning an owned `new Node(...)` into an invalidated borrowed local must be rejected.
+    const bad = await buildFromIr(
+      envelopeOf(makeMod(false), ["core-static", "classes", "unions", "ints", "single-owner"]),
+      { outPath: join(dir, "bad"), outDir: dir, sanitize: true },
+    );
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) {
+      expect(bad.diagnostics.some((d) => d.message.includes("SingleOwner"))).toBe(true);
+    }
+
+    // Initializing `b` via `take: true` makes it owned so reassignment frees the old node and keeps the new one under ASan.
+    const goodPath = join(dir, "good-san");
+    const good = await buildFromIr(
+      envelopeOf(makeMod(true), ["core-static", "classes", "unions", "ints", "single-owner"]),
+      { outPath: goodPath, outDir: dir, sanitize: true },
+    );
+    if (!good.ok) throw new Error(JSON.stringify(good.diagnostics, null, 2));
+    expect(execFileSync(goodPath, { encoding: "utf8" })).toBe("77");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -19,6 +19,7 @@ import { InternalCompilerError } from "../../errors.js";
 import type { IrExpr } from "../../ir/ir.js";
 import { SCR_ARR_FIELD } from "./common.js";
 import type { ExprOf, LibCallExpr, LlValue, LlvmEmitterContext } from "./expr-context.js";
+import { inlineFieldTail } from "./inline-arrays.js";
 import {
   STRING_CHAR_CODE_AT_DECL,
   STRING_CHAR_CODE_AT_I64_MARKER,
@@ -230,6 +231,19 @@ function emitDirectF64ToInt(
     inner.args.length === 0 &&
     inner.receiver.type.kind === "array"
   ) {
+    // Streamed split arrays and inline array fields have no %ScrArr header;
+    // delegate them to emitArrIntrinsic's virtual-container paths.
+    if (
+      inner.receiver.kind === "varRef" &&
+      host.privateSplitLocals.has(inner.receiver.localId) &&
+      host.storedSplits.has(inner.receiver.localId)
+    )
+      return null;
+    if (
+      inner.receiver.kind === "fieldGet" &&
+      inlineFieldTail(host, inner.receiver.className, inner.receiver.field) !== undefined
+    )
+      return null;
     const r = host.emitReadReceiver(inner.receiver);
     const lenPtr = B.tmp(),
       len32 = B.tmp(),
@@ -243,6 +257,16 @@ function emitDirectF64ToInt(
     return { name: len64, type: outType };
   }
   if (inner.kind === "strIntrinsic" && inner.method === "length" && inner.args.length === 0) {
+    // Suffix string cursors and scalar string slices track their virtual view
+    // separately from the base %ScrStr header; delegate them to emitStrIntrinsic.
+    if (
+      inner.receiver.kind === "varRef" &&
+      (host.stringCursors.has(inner.receiver.localId) ||
+        host.stringSlices.has(inner.receiver.localId))
+    )
+      return null;
+    const cachedLen = host.stringLengthReads.get(inner);
+    if (cachedLen !== undefined) return { name: cachedLen, type: outType };
     const r = host.emitReadReceiver(inner.receiver);
     host.declare(STRING_UTF16_LEN_DECL);
     host.declare(STRING_UTF16_LEN_I64_MARKER);
@@ -252,6 +276,12 @@ function emitDirectF64ToInt(
     return { name: t, type: outType };
   }
   if (inner.kind === "strIntrinsic" && inner.method === "charCodeAt" && inner.args.length === 1) {
+    if (
+      inner.receiver.kind === "varRef" &&
+      (host.stringCursors.has(inner.receiver.localId) ||
+        host.stringSlices.has(inner.receiver.localId))
+    )
+      return null;
     const idxExpr = unwrapSignedIntAsF64(inner.args[0]!);
     if (idxExpr !== null && idxExpr.type.kind === "i64") {
       const r = host.emitStableReceiver(inner.receiver, [idxExpr]);

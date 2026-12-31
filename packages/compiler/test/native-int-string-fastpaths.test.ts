@@ -360,3 +360,226 @@ test("plain TypeScript String.fromCharCode uses the immortal ASCII table and mat
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("i64 container conversions delegate virtual containers (streamed split, scalar slice, suffix cursor) cleanly under ASan", async () => {
+  const arrStr: IrType = { kind: "array", elem: STRING };
+  const toI64 = (e: IrExpr): IrExpr => ({
+    kind: "libCall",
+    fn: "int.f64ToI64",
+    args: [e],
+    type: I64,
+    loc,
+  });
+
+  const mod: IrModule = {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [
+      {
+        name: "main",
+        params: [],
+        returnType: VOID,
+        locals: [
+          { id: "csv", name: "csv", type: STRING, mutable: false },
+          { id: "parts", name: "parts", type: arrStr, mutable: false },
+          { id: "splitLen", name: "splitLen", type: I64, mutable: false },
+          { id: "raw", name: "raw", type: STRING, mutable: false },
+          { id: "sub", name: "sub", type: STRING, mutable: false },
+          { id: "sliceVal", name: "sliceVal", type: I64, mutable: false },
+          { id: "cur", name: "cur", type: STRING, mutable: true },
+          { id: "cursorSum", name: "cursorSum", type: I64, mutable: true },
+        ],
+        body: [
+          // 1. Streamed split array: parts.length -> 4
+          { kind: "varDecl", localId: "csv", init: str("a,bb,ccc,dddd"), loc },
+          {
+            kind: "varDecl",
+            localId: "parts",
+            init: {
+              kind: "strIntrinsic",
+              method: "split",
+              receiver: ref("csv", STRING),
+              args: [str(","), f64(-1)],
+              type: arrStr,
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "varDecl",
+            localId: "splitLen",
+            init: toI64({
+              kind: "arrIntrinsic",
+              method: "length",
+              receiver: ref("parts", arrStr),
+              args: [],
+              type: F64,
+              loc,
+            }),
+            loc,
+          },
+          // 2. Scalar string slice: "ABCD" -> length 4 + charCodeAt(1) ('B' = 66) = 70
+          { kind: "varDecl", localId: "raw", init: str("01ABCDEF89"), loc },
+          {
+            kind: "varDecl",
+            localId: "sub",
+            init: {
+              kind: "strIntrinsic",
+              method: "slice",
+              receiver: ref("raw", STRING),
+              args: [f64(2), f64(6)],
+              type: STRING,
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "varDecl",
+            localId: "sliceVal",
+            init: {
+              kind: "bin",
+              op: "+",
+              type: I64,
+              loc,
+              left: toI64({
+                kind: "strIntrinsic",
+                method: "length",
+                receiver: ref("sub", STRING),
+                args: [],
+                type: F64,
+                loc,
+              }),
+              right: toI64({
+                kind: "strIntrinsic",
+                method: "charCodeAt",
+                receiver: ref("sub", STRING),
+                args: [
+                  {
+                    kind: "libCall",
+                    fn: "int.i64ToF64",
+                    args: [i64(1)],
+                    type: F64,
+                    loc,
+                  },
+                ],
+                type: F64,
+                loc,
+              }),
+            },
+            loc,
+          },
+          // 3. Suffix string cursor: while (cur.length > 0) { sum += cur.charCodeAt(0); cur = cur.slice(1); } -> 65+66+67+68 = 266
+          { kind: "varDecl", localId: "cur", init: str("ABCD"), loc },
+          { kind: "varDecl", localId: "cursorSum", init: i64(0), loc },
+          {
+            kind: "while",
+            cond: {
+              kind: "bin",
+              op: ">",
+              type: BOOL,
+              loc,
+              left: toI64({
+                kind: "strIntrinsic",
+                method: "length",
+                receiver: ref("cur", STRING),
+                args: [],
+                type: F64,
+                loc,
+              }),
+              right: i64(0),
+            },
+            body: [
+              {
+                kind: "assign",
+                localId: "cursorSum",
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  type: I64,
+                  loc,
+                  left: ref("cursorSum", I64),
+                  right: toI64({
+                    kind: "strIntrinsic",
+                    method: "charCodeAt",
+                    receiver: ref("cur", STRING),
+                    args: [
+                      {
+                        kind: "libCall",
+                        fn: "int.i64ToF64",
+                        args: [i64(0)],
+                        type: F64,
+                        loc,
+                      },
+                    ],
+                    type: F64,
+                    loc,
+                  }),
+                },
+                loc,
+              },
+              {
+                kind: "assign",
+                localId: "cur",
+                value: {
+                  kind: "strIntrinsic",
+                  method: "slice",
+                  receiver: ref("cur", STRING),
+                  args: [f64(1)],
+                  type: STRING,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              args: [
+                concat(
+                  i64ToStr(ref("splitLen", I64)),
+                  str(","),
+                  i64ToStr(ref("sliceVal", I64)),
+                  str(","),
+                  i64ToStr(ref("cursorSum", I64)),
+                  str("\n"),
+                ),
+              ],
+              type: BOOL,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-virtual-containers-asan-"));
+  try {
+    const relPath = join(dir, "rel");
+    const rel = await buildFromIr(envelopeOf(mod), {
+      outPath: relPath,
+      outDir: dir,
+      optimization: "speed",
+    });
+    if (!rel.ok) throw new Error(JSON.stringify(rel.diagnostics, null, 2));
+    expect(execFileSync(relPath, { encoding: "utf8" })).toBe("4,70,266\n");
+
+    const sanPath = join(dir, "san");
+    const san = await buildFromIr(envelopeOf(mod), {
+      outPath: sanPath,
+      outDir: dir,
+      sanitize: true,
+    });
+    if (!san.ok) throw new Error(JSON.stringify(san.diagnostics, null, 2));
+    expect(execFileSync(sanPath, { encoding: "utf8" })).toBe("4,70,266\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

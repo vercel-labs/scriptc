@@ -20,6 +20,13 @@ import { classPropertiesHelper } from "./class-dynamic-dispatch.js";
 import { observedPrototypeMethod } from "./class-prototypes.js";
 import { checkedIterableSpread } from "./checked-iterable-spread.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
+import {
+  holdsNativeOnlySlot,
+  nativeOnlySlots,
+  replacementResult,
+  stagedArguments,
+  type NativeOnlySlot,
+} from "./native-only-slots.js";
 
 /** Unmodified typed methods retain direct or virtual native dispatch.
  * JavaScript notification methods keep their checked property fallback,
@@ -210,7 +217,25 @@ export function classCallbackValue(
   name: string,
   fallback: IrExpr,
   loc: SrcLoc,
-): IrExpr {
+): IrExpr;
+/** With `slotOnly`, null when the lookup does not answer every read. */
+export function classCallbackValue(
+  lowerer: Lowerer,
+  receiver: IrExpr,
+  name: string,
+  fallback: IrExpr,
+  loc: SrcLoc,
+  slotOnly: true,
+): IrExpr | null;
+export function classCallbackValue(
+  lowerer: Lowerer,
+  receiver: IrExpr,
+  name: string,
+  fallback: IrExpr,
+  loc: SrcLoc,
+  slotOnly = false,
+): IrExpr | null {
+  if (slotOnly && !observedSlot(lowerer, receiver, name, loc)) return null;
   const bag = lowerer.declareHiddenLocal("%callbackBag", DYN);
   const value = varRef(bag.id, DYN, loc);
   const key: IrExpr = { kind: "strLit", value: name, type: STRING, loc };
@@ -259,6 +284,13 @@ export function classCallbackCall(
   /** The receiver's class, when `fallback` is what the call does while the
    * method is the declared one (methodsUnreplaced). */
   declared?: ClassInfo,
+  /** The typed arguments, the declared dispatch with given arguments, and
+   * the direct call of one class's method (native-only-slots.ts). */
+  native?: {
+    args: readonly IrExpr[];
+    dispatch: (args: IrExpr[]) => IrExpr;
+    direct: (slot: NativeOnlySlot, args: IrExpr[]) => IrExpr | null;
+  },
 ): IrExpr {
   const bag = lowerer.declareHiddenLocal("%callbackBag", DYN);
   const present = lowerer.declareHiddenLocal("%callbackPresent", BOOL);
@@ -283,6 +315,14 @@ export function classCallbackCall(
     loc,
   };
   const observed = observedSlot(lowerer, receiver, name, loc);
+  const receiverInfo =
+    receiver.type.kind === "object" ? lowerer.classes.get(receiver.type.className) : undefined;
+  const slots =
+    observed && native && receiverInfo
+      ? nativeOnlySlots(lowerer, receiverInfo, name, true, loc)
+      : [];
+  // Read after observedSlot built the prototype data and its originals.
+  const originalId = observed ? original?.originalId() : undefined;
   const boxed =
     observed || fallback.type.kind === "void" ? null : lowerer.coerceToExpected(fallback, DYN);
   let answer: IrExpr;
@@ -330,10 +370,14 @@ export function classCallbackCall(
     answer =
       fallback.type.kind === "void"
         ? result
-        : methodResult(lowerer, lowerer.coerceToExpected(result, fallback.type), name);
+        : slots.length > 0 || originalId !== undefined
+          ? methodResult(
+              lowerer,
+              replacementResult(lowerer, result, fallback.type, calleeName, loc),
+              name,
+            )
+          : methodResult(lowerer, lowerer.coerceToExpected(result, fallback.type), name);
   }
-  // Read after observedSlot built the prototype data and its originals.
-  const originalId = observed ? original?.originalId() : undefined;
   // While nothing has replaced a method of the receiver, the call is the
   // declared one. The test runs where the property read would, before the
   // arguments.
@@ -356,7 +400,60 @@ export function classCallbackCall(
   const unreplaced = unreplacedTest
     ? lowerer.declareHiddenLocal("%callbackUnreplaced", BOOL)
     : null;
-  if (original && originalId !== undefined) {
+  if (native && slots.length > 0) {
+    // The lookup found a function that stands for a method, or nothing has
+    // been replaced: the call is that method's, with typed arguments.
+    const staged = stagedArguments(lowerer, native.args, loc);
+    const arms: { cond: IrExpr; call: IrExpr }[] = [];
+    if (unreplaced)
+      arms.push({
+        cond: varRef(unreplaced.id, BOOL, loc),
+        call: native.dispatch(staged.refs()),
+      });
+    for (const slot of slots) {
+      const direct = native.direct(slot, staged.refs());
+      if (direct)
+        arms.push({
+          cond: holdsNativeOnlySlot(lowerer, varRef(callback.id, DYN, loc), slot, receiver, loc),
+          call: direct,
+        });
+    }
+    const arm = (value: IrExpr): IrExpr =>
+      value.type.kind === "void"
+        ? {
+            kind: "seqExpr",
+            stmts: [{ kind: "exprStmt", expr: value, loc }],
+            result: dynUndefinedExpr(loc),
+            type: DYN,
+            loc,
+          }
+        : value;
+    const last = arms.at(-1);
+    if (last) {
+      const any = arms
+        .map((entry) => entry.cond)
+        .reduce((left, right) => ({ kind: "logical", op: "||", left, right, type: BOOL, loc }));
+      const typed = arms.slice(0, -1).reduceRight<IrExpr>(
+        (else_, entry) => ({
+          kind: "ternary",
+          cond: entry.cond,
+          then: arm(entry.call),
+          else_,
+          type: answer.type,
+          loc,
+        }),
+        arm(last.call),
+      );
+      answer = {
+        kind: "ternary",
+        cond: any,
+        then: { kind: "seqExpr", stmts: staged.stmts, result: typed, type: answer.type, loc },
+        else_: answer,
+        type: answer.type,
+        loc,
+      };
+    }
+  } else if (original && originalId !== undefined) {
     // The slot still holds the method's original value: calling it is
     // calling the method, so the call stays native (no boxed arguments,
     // dynamic call or checked result). A replacement takes the dynamic call.

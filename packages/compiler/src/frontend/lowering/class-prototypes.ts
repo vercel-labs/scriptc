@@ -30,6 +30,7 @@ import { PoisonError, newFnCtx } from "./lowerer.js";
 import { classMethodValue, runsOverDynamicReceiver } from "./class-method-values.js";
 import { iteratorPrototypeExpr } from "./iterator-prototype.js";
 import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
+import { nativeOnlySlotValue } from "./native-only-slots.js";
 
 /** Data added to a top-level class prototype has shared identity and remains
  * separate from instance fields. Allocate lazily so inheritance and module
@@ -280,10 +281,14 @@ export function classPrototypeData(
         continue;
       const compiled = classMethodValue(lowerer, access, info, method, locOf(access));
       if (!compiled) continue;
-      // A method value without a checked-dynamic form (an async method's
-      // promise-returning signature) gets no data slot.
-      const boxedValue = lowerer.coerceToExpected(compiled, DYN);
-      if (boxedValue.type.kind !== "dyn") continue;
+      // A method value without a checked-dynamic form cannot be the slot's
+      // function: one that stands for the method is.
+      const boxed = lowerer.coerceToExpected(compiled, DYN);
+      const nativeOnly = boxed.type.kind !== "dyn";
+      const boxedValue = nativeOnly
+        ? nativeOnlySlotValue(lowerer, info, method, compiled, locOf(access))
+        : boxed;
+      if (!boxedValue) continue;
       const originalId = `%g.${info.def.prototypeDataHelper}.original.${method}`;
       lowerer.globalsList.push({
         id: originalId,
@@ -291,8 +296,8 @@ export function classPrototypeData(
         type: DYN,
         mutable: true,
       });
-      info.prototypeOriginals ??= new Map();
-      info.prototypeOriginals.set(method, originalId);
+      if (nativeOnly) (info.nativeOnlySlots ??= new Map()).set(method, originalId);
+      else (info.prototypeOriginals ??= new Map()).set(method, originalId);
       const definesSlot = !fullView || installed;
       const descriptor: IrExpr | null = definesSlot
         ? {
@@ -491,6 +496,10 @@ export function classPrototypeData(
             lowerer.diags.splice(before);
             half = null;
           }
+          const nativeOnlySlot = ts.isMethodDeclaration(member)
+            ? info.nativeOnlySlots?.get(method)
+            : undefined;
+          if (nativeOnlySlot !== undefined) half = varRef(nativeOnlySlot, DYN, loc);
           if (!half || !lowerer.dynConvertible(half.type)) continue;
           if (!methodValues.has(memberName) && !accessorHalves.has(memberName))
             order.push(memberName);

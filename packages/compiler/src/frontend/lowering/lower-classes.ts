@@ -304,6 +304,14 @@ import {
   prototypeViewable,
   reflectClassPrototype,
 } from "./class-prototypes.js";
+import {
+  holdsNativeOnlySlot,
+  nativeOnlyCall,
+  nativeOnlySlots,
+  replacementResult,
+  stagedArguments,
+  type NativeOnlySlot,
+} from "./native-only-slots.js";
 import { constructionEscape } from "./construction-escapes.js";
 import { type ConstructionReads, constructionReads } from "./construction-reads.js";
 import {
@@ -997,6 +1005,10 @@ export interface ClassInfo {
    * (set when the prototype data is built), by method name. A typed call
    * whose slot still holds that value calls the method natively. */
   prototypeOriginals?: Map<string, string>;
+  /** The globals holding the function that stands in the prototype slot of
+   * each observed method whose signature has no checked-dynamic form, by
+   * method name (native-only-slots.ts). */
+  nativeOnlySlots?: Map<string, string>;
   prototypeReflectionRefusal?: string;
   localClass?: {
     context: FnCtx | null;
@@ -13956,16 +13968,31 @@ export function lowerSuperMethodCall(
         spreads.push({ arg: index, what: spelling });
         return checkedIterableSpread(lowerer, lowerer.lowerExpr(arg.expression), spelling, loc);
       });
-      const value: IrExpr = {
+      const dynamicCall = (method: IrExpr): IrExpr => ({
         kind: "dynCall",
-        callee,
+        callee: method,
         receiver: lowerer.coerceToExpected(thisRef, DYN),
         calleeName: ts.getTextOfNode(access),
         args,
         ...(spreads.length > 0 ? { spreads } : {}),
         type: DYN,
         loc,
-      };
+      });
+      const slots =
+        declared || dynamicThis ? [] : nativeOnlySlots(lowerer, cls.base, memberName, false, loc);
+      if (slots.length > 0)
+        return nativeOnlySuperCall(
+          lowerer,
+          call,
+          access,
+          memberName,
+          found,
+          thisRef,
+          slots,
+          callee,
+          dynamicCall,
+        );
+      const value = dynamicCall(callee);
       return found.sig.ret.kind === "void" ? value : lowerer.coerceToExpected(value, found.sig.ret);
     }
   }
@@ -14008,6 +14035,85 @@ export function lowerSuperMethodCall(
     loc,
   };
   return returnsThis ? { kind: "downcast", value: result, type: thisRef.type, loc } : result;
+}
+
+/** `super.m(...)` where the lookup can find a function that stands for a
+ * native-only method (native-only-slots.ts): the method it stands for runs
+ * with this method's own `this`, and anything else found is a replacement. */
+function nativeOnlySuperCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  memberName: string,
+  found: NonNullable<ReturnType<typeof findMethodOn>>,
+  thisRef: IrExpr,
+  slots: readonly NativeOnlySlot[],
+  lookup: IrExpr,
+  dynamicCall: (method: IrExpr) => IrExpr,
+): IrExpr {
+  const loc = locOf(call);
+  const ret = found.sig.ret;
+  const method = lowerer.declareHiddenLocal("%superMethod", DYN);
+  const methodRef = (): IrExpr => varRef(method.id, DYN, loc);
+  // An override that declares parameters past the inherited slot runs its
+  // own body, as an ordinary `super` call of it does.
+  const adapted = found.declarer.returnAdapters?.get(memberName);
+  const own = adapted && adapted.params.length !== found.sig.params.length ? adapted : null;
+  const staged = stagedArguments(
+    lowerer,
+    lowerer.completeArgs(call.arguments.nodes, own?.params ?? found.sig.params, loc, call),
+    loc,
+  );
+  let answer = replacementResult(
+    lowerer,
+    dynamicCall(methodRef()),
+    ret,
+    ts.getTextOfNode(access),
+    loc,
+  );
+  for (const slot of [...slots].reverse()) {
+    let direct: IrExpr | null;
+    if (!own)
+      direct = nativeOnlyCall(lowerer, slot, memberName, thisRef, staged.refs(), found.sig, loc);
+    else if (slot.owner !== found.declarer) direct = null;
+    else
+      direct = {
+        kind: "call",
+        callee: `%${slot.owner.def.name}.${memberName}$own`,
+        args: [lowerer.upcastTo(thisRef, slot.owner.def.name), ...staged.refs()],
+        type: own.ret,
+        loc,
+      };
+    if (!direct) continue;
+    answer = {
+      kind: "ternary",
+      cond: holdsNativeOnlySlot(lowerer, methodRef(), slot, thisRef, loc),
+      then: {
+        kind: "seqExpr",
+        stmts:
+          ret.kind === "void"
+            ? [...staged.stmts, { kind: "exprStmt", expr: direct, loc }]
+            : staged.stmts,
+        result: ret.kind === "void" ? dynUndefinedExpr(loc) : direct,
+        type: answer.type,
+        loc,
+      },
+      else_: answer,
+      type: answer.type,
+      loc,
+    };
+  }
+  const result: IrExpr = {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: method.id, init: lookup, loc }],
+    result: answer,
+    type: answer.type,
+    loc,
+  };
+  // A method declared to return `this` answers the receiver.
+  return thisRef.type.kind === "object" && methodDeclaresThisReturn(found.declarer, memberName)
+    ? { kind: "downcast", value: result, type: thisRef.type, loc }
+    : result;
 }
 
 /** A static element key — a string literal, a numeric literal or a

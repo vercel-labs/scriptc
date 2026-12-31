@@ -741,7 +741,8 @@ jobs:
     needs: [check-release, publish]
     if: >-
       !cancelled() && needs.check-release.outputs.should_release == 'true' &&
-      needs.publish.result == 'success' && github.ref == 'refs/heads/main' &&
+      needs.publish.result == 'success' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) &&
       needs.check-release.outputs.go_frontend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -770,7 +771,8 @@ jobs:
     needs: [check-release, publish]
     if: >-
       !cancelled() && needs.check-release.outputs.should_release == 'true' &&
-      needs.publish.result == 'success' && github.ref == 'refs/heads/main' &&
+      needs.publish.result == 'success' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) &&
       needs.check-release.outputs.python_frontend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15

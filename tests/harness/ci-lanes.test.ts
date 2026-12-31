@@ -747,6 +747,59 @@ test("a pull request's fast tier turns every heavy lane off and keeps only path-
   });
   for (const lane of ["ir_contract", "frontend_go"])
     expect(["true", "false"], lane).toContain(outputs[lane]);
+  // If the pull-request files API fails, the light gate fails closed on the zero-LLVM contract and Go checks
+  // rather than silently disabling them.
+  const runFastWithStubGh = (ghBody: string) => {
+    const directory = mkdtempSync(join(tmpdir(), "ci-lanes-gh-"));
+    try {
+      const bin = join(directory, "bin");
+      const output = join(directory, "output");
+      spawnSync("mkdir", ["-p", bin]);
+      writeFileSync(join(bin, "gh"), `#!/bin/sh\n${ghBody}\n`, { mode: 0o755 });
+      writeFileSync(output, "");
+      const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", lanesScript], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          EVENT: "pull_request",
+          TIER: "fast",
+          ONLY_LANE: "",
+          PR: "5843",
+          GITHUB_REPOSITORY: "vercel-labs/scriptc",
+          GITHUB_OUTPUT: output,
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      return Object.fromEntries(
+        readFileSync(output, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("=") as [string, string]),
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  };
+  expect(runFastWithStubGh("exit 1")).toMatchObject({
+    ir_contract: "true",
+    frontend_go: "true",
+    linux: "false",
+    self_build: "false",
+    fast: "false",
+  });
+  expect(runFastWithStubGh("printf 'README.md\\n'")).toMatchObject({
+    ir_contract: "false",
+    frontend_go: "false",
+  });
+  expect(runFastWithStubGh("printf 'frontends/go/main.go\\n'")).toMatchObject({
+    ir_contract: "false",
+    frontend_go: "true",
+  });
+  expect(runFastWithStubGh("printf 'packages/compiler/src/ir/ir.ts\\n'")).toMatchObject({
+    ir_contract: "true",
+    frontend_go: "true",
+  });
   // Its expensive tier is a dispatch on the pull request's branch, which selects lanes as the pull request would.
   const step = workflow.jobs["lanes"]!.steps.find((candidate) => candidate.id === "lanes")!;
   expect(step.env!["EVENT"]).toBe("${{ inputs.pr != '' && 'pull_request' || github.event_name }}");

@@ -77,8 +77,10 @@ test("the publishing jobs the supersede guard protects exist in release.yml", ()
     jobs: Record<string, { if?: string }>;
   };
   expect(Object.keys(gated.on)).toEqual(["workflow_dispatch"]);
-  expect(gated.jobs["check-release"]!.if).toContain("refs/heads/main");
-  expect(gated.jobs["check-release"]!.if).toContain("refs/heads/release/");
+  for (const job of ["check-release", "frontend-go-tag", "frontend-pypi"]) {
+    expect(gated.jobs[job]!.if, job).toContain("refs/heads/main");
+    expect(gated.jobs[job]!.if, job).toContain("refs/heads/release/");
+  }
 });
 
 test("preflight passes on the tree and names each problem it finds", () => {

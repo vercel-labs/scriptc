@@ -258,11 +258,16 @@ jobs:
             ir_contract=false
             frontend_go=false
             if [ -n "$PR" ] && [ -n "$GITHUB_REPOSITORY" ]; then
-              changed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[].filename' 2> /dev/null || true)
-              if printf '%s\n' "$changed" | grep -qE '^(packages/compiler/src/ir/|packages/experimental/|docs/content/docs/ir-format\.mdx$|conformance/ir/)'; then
+              if changed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[].filename' 2> /dev/null); then
+                if printf '%s\n' "$changed" | grep -qE '^(packages/compiler/src/ir/|packages/experimental/|docs/content/docs/ir-format\.mdx$|conformance/ir/)'; then
+                  ir_contract=true
+                  frontend_go=true
+                elif printf '%s\n' "$changed" | grep -qE '^(frontends/go/|conformance/go/)'; then
+                  frontend_go=true
+                fi
+              else
+                echo "::warning::Could not list changed files for PR #$PR; running ir_contract and frontend_go checks"
                 ir_contract=true
-                frontend_go=true
-              elif printf '%s\n' "$changed" | grep -qE '^(frontends/go/|conformance/go/)'; then
                 frontend_go=true
               fi
             fi

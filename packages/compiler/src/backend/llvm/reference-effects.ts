@@ -280,6 +280,26 @@ export class VirtualTargets {
       if (declares(cls) === "concrete") targets.add(`%${cls.name}.${method}`);
       pending.push(...(this.children.get(cls.name) ?? []));
     }
+    // A non-exact class holds any class of its hierarchy (a constructor
+    // there answers an object it did not allocate), so a sibling's override
+    // is reachable from this call too. A sibling that clears an owning field
+    // makes the call a reference write: the summaries must see it.
+    let root = this.classes.get(className);
+    let nonExact = false;
+    while (root !== undefined) {
+      if (root.nonExact === true) nonExact = true;
+      if (root.base === undefined) break;
+      root = this.classes.get(root.base);
+    }
+    if (nonExact && root !== undefined) {
+      const hierarchy = [root];
+      while (hierarchy.length > 0) {
+        const cls = hierarchy.pop()!;
+        if (cls.runtime) return null;
+        if (declares(cls) === "concrete") targets.add(`%${cls.name}.${method}`);
+        hierarchy.push(...(this.children.get(cls.name) ?? []));
+      }
+    }
     return [...targets];
   }
 }

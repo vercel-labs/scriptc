@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/constructor-returns-intermediate-fields.ts"
+ ],
+ "diags": []
+}

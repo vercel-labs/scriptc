@@ -53,7 +53,7 @@ import { isJsSourceFile, locOf } from "../program.js";
 import type { ClassInfo } from "./lower-classes.js";
 import type { Lowerer } from "./lowerer.js";
 
-type ReturnKind = "instance" | "object" | "mixed" | "primitive";
+type ReturnKind = "instance" | "downcast" | "object" | "mixed" | "primitive";
 
 /** Node's TypeError for a derived constructor that returns a primitive. */
 const DERIVED_PRIMITIVE_RETURN = "Derived constructors may only return object or undefined";
@@ -249,6 +249,142 @@ function ownReturns(body: ts.Node): ts.ReturnStatement[] {
   return out;
 }
 
+/** Whether `info` adds nothing to its base's runtime representation: no
+ * fields, methods, accessors, generic methods or refused member slots, and
+ * no array representation. A value of a class sharing the base then has
+ * `info`'s full layout as a prefix, so the construction can answer it
+ * through `info`'s static type. */
+function addsNoRepresentation(info: ClassInfo): boolean {
+  return (
+    info.fieldOrder.length === 0 &&
+    info.methods.size === 0 &&
+    (info.genericMethods?.size ?? 0) === 0 &&
+    (info.refusedMembers?.size ?? 0) === 0 &&
+    info.def.arrayElem === undefined
+  );
+}
+
+/** Whether a value of `mapped` can be read through `info`'s static type: it
+ * shares `info`'s base (an ancestor, a sibling, or a descendant through
+ * `info`) and `info` adds no layout of its own. */
+function layoutCompatibleReturn(lowerer: Lowerer, info: ClassInfo, mapped: IrType | null): boolean {
+  if (mapped?.kind !== "object" || mapped.className === info.def.name) return false;
+  if (info.base === null || !addsNoRepresentation(info)) return false;
+  const mappedInfo = lowerer.classes.get(mapped.className) ?? null;
+  if (mappedInfo === null) return false;
+  // An ancestor's instance reads through the wrapper's type exactly when no
+  // class BETWEEN them adds a runtime representation: an intermediate class
+  // with optional fields owns native slots the ancestor's allocation does not
+  // have, so a typed read or write through the wrapper would run past the
+  // object. Every class on the way up must add no representation; the
+  // returned ancestor itself may (its members are what the wrapper inherits).
+  let ancestor = false;
+  for (let c: ClassInfo | null = info.base; c !== null; c = c.base) {
+    if (c.def.name === mappedInfo.def.name) {
+      ancestor = true;
+      break;
+    }
+    if (!addsNoRepresentation(c)) return false;
+  }
+  if (ancestor) return true;
+  // A sibling or a descendant that declares ANY representation of its own --
+  // fields, methods, accessors (which land in `methods`), generic methods or
+  // a refused member -- can shadow what the wrapper's static type resolves, so
+  // dispatch would skip it (an authorization check, say). Refuse the return
+  // instead of answering it through the wrapper's type.
+  if (!addsNoRepresentation(mappedInfo)) return false;
+  for (let c: ClassInfo | null = mappedInfo; c !== null; c = c.base) {
+    if (c.def.name === info.base.def.name) return true;
+  }
+  return false;
+}
+
+/** Marks every class of `info`'s hierarchy non-exact: a value typed as any
+ * of them may hold another class's instance, so teardown must dispatch
+ * through the object's own class instead of calling the static type's
+ * direct destructor. */
+function markHierarchyNonExact(info: ClassInfo): void {
+  let root = info;
+  while (root.base !== null) root = root.base;
+  const visit = (c: ClassInfo): void => {
+    c.def.nonExact = true;
+    for (const sub of c.subclasses) visit(sub);
+  };
+  visit(root);
+}
+
+/** The class symbol a checker type names: the target of a type reference, or
+ * the type's own symbol. Null for a type no class declares. */
+function classSymbolOf(lowerer: Lowerer, type: ts.Type): ts.Symbol | null {
+  const target = type.isTypeReference() ? type.getTarget() : type;
+  const symbol = target?.getSymbol() ?? null;
+  return symbol?.declarations?.some((d) => ts.isClassDeclaration(d) || ts.isClassExpression(d))
+    ? symbol
+    : null;
+}
+
+/** Whether `type` is the class of `decl` or one of its descendants: a value
+ * its constructor may answer as its own instance (`return this.set(...)`,
+ * `return new Sub()`). */
+function instanceOfClassOrDescendant(
+  lowerer: Lowerer,
+  type: ts.Type,
+  decl: ts.ClassLikeDeclaration,
+): boolean {
+  const self = decl.name === undefined ? undefined : lowerer.checker.getSymbolAtLocation(decl.name);
+  if (self === undefined) return false;
+  const seen = new Set<ts.Symbol>();
+  let symbol = classSymbolOf(lowerer, type);
+  while (symbol !== null) {
+    if (symbol === self) return true;
+    if (seen.has(symbol)) return false;
+    seen.add(symbol);
+    const declared = lowerer.checker.getDeclaredTypeOfSymbol(symbol);
+    if (!declared.isClassOrInterface()) return false;
+    const bases = lowerer.checker.getBaseTypes(declared);
+    symbol = bases && bases.length > 0 ? classSymbolOf(lowerer, bases[0]!) : null;
+  }
+  return false;
+}
+
+/** True when the class's constructor source can answer an object of ANOTHER
+ * class in its hierarchy: a value `return` (not `this`, not inside a `try`
+ * with a `finally`) whose checker type is a class that is neither the class
+ * itself nor one of its descendants. The plan (constructorReturnPlan) marks
+ * the hierarchy when such a return lowers; a call through the hierarchy may
+ * lower first, so the marking is settled from the sources at collection
+ * instead (markForeignConstructorHierarchy). */
+export function constructorAnswersForeignObject(lowerer: Lowerer, info: ClassInfo): boolean {
+  const ctor = info.ctor;
+  if (ctor?.body === undefined || info.decl === null) return false;
+  // A JavaScript foreign return keeps its own lowering (the construction's
+  // foreign result), and a local class constructs through its environment:
+  // neither marks the hierarchy.
+  if (isJsSourceFile(ts.getSourceFileOfNode(ctor)) || info.localClass !== undefined) return false;
+  for (const stmt of ownValueReturns(ctor)) {
+    const value = withoutParentheses(stmt.expression!);
+    if (value.kind === ts.SyntaxKind.ThisKeyword || insideFinallyTry(stmt, ctor)) continue;
+    const type = lowerer.typeOf(value);
+    const parts = type.isUnionType() ? ts.constituentTypes(type) : [type];
+    const foreign = parts.some(
+      (part) =>
+        objectness(part) !== "never" &&
+        classSymbolOf(lowerer, part) !== null &&
+        !instanceOfClassOrDescendant(lowerer, part, info.decl!),
+    );
+    if (foreign) return true;
+  }
+  return false;
+}
+
+/** Settles the non-exact marking a class's constructor source implies, at
+ * collection, before any call through the hierarchy lowers. The hierarchy
+ * stays non-exact once marked. */
+export function markForeignConstructorHierarchy(lowerer: Lowerer, info: ClassInfo): void {
+  if (info.def.nonExact === true || info.base === null || info.generic) return;
+  if (constructorAnswersForeignObject(lowerer, info)) markHierarchyNonExact(info);
+}
+
 export function constructorReturnPlan(
   lowerer: Lowerer,
   info: ClassInfo,
@@ -274,11 +410,28 @@ export function constructorReturnPlan(
       }
       // Local classes construct through their own environment, which has
       // no result slot.
+      const mapped = lowerer.mapTypeOf(type);
       const instance =
         info.localClass === undefined &&
         !insideFinallyTry(stmt, ctor) &&
-        isInstanceOf(lowerer, info, lowerer.mapTypeOf(type));
-      returns.set(stmt, instance ? "instance" : shape === "always" ? "object" : "mixed");
+        isInstanceOf(lowerer, info, mapped);
+      // A returned instance of an ancestor class whose representation the
+      // class chain does not extend (the structural `class ErrorView extends
+      // Error {}` returning an Error): the object the construction answers
+      // keeps its own class, and the descendant's static type reads the same
+      // layout. Node's identity, prototype and `instanceof` answer for the
+      // returned object, which is the ancestor's.
+      const downcast =
+        !instance &&
+        info.localClass === undefined &&
+        !isJsSourceFile(ts.getSourceFileOfNode(ctor)) &&
+        !insideFinallyTry(stmt, ctor) &&
+        layoutCompatibleReturn(lowerer, info, mapped);
+      if (downcast) markHierarchyNonExact(info);
+      returns.set(
+        stmt,
+        instance ? "instance" : downcast ? "downcast" : shape === "always" ? "object" : "mixed",
+      );
     }
     if (returns.size > 0) {
       let slot: IrGlobal | null = null;
@@ -288,7 +441,10 @@ export function constructorReturnPlan(
         info.localClass === undefined &&
         isJsSourceFile(ts.getSourceFileOfNode(ctor)) &&
         [...returns].some(([stmt, kind]) => kind === "mixed" && !insideFinallyTry(stmt, ctor));
-      if ([...returns.values()].includes("instance") || runtimeInstance) {
+      if (
+        [...returns.values()].some((kind) => kind === "instance" || kind === "downcast") ||
+        runtimeInstance
+      ) {
         slot = {
           id: `%g.${info.def.name}.%constructorResult`,
           name: `${info.def.name}.%constructorResult`,
@@ -435,12 +591,22 @@ export function lowerConstructorReturn(lowerer: Lowerer, stmt: ts.ReturnStatemen
   const kind = plan?.returns.get(stmt);
   if (plan === null || kind === undefined) return null;
   const loc = locOf(stmt);
-  if (kind === "instance") {
-    const value = lowerer.coerceInto(
-      stmt.expression,
-      lowerer.lowerExpr(stmt.expression),
-      plan.slot!.type,
-    );
+  if (kind === "instance" || kind === "downcast") {
+    // The layout-compatible reinterpret: the class chain adds nothing to the
+    // returned instance's ancestor representation, so the object's own class
+    // (the ancestor) is the right answer and the class-membership guard a
+    // downcast would apply does not hold for it.
+    const lowered: IrExpr =
+      kind === "downcast"
+        ? {
+            kind: "downcast",
+            value: lowerer.lowerExpr(stmt.expression),
+            type: { kind: "object", className: info.def.name },
+            noGuard: true,
+            loc: locOf(stmt.expression),
+          }
+        : lowerer.lowerExpr(stmt.expression);
+    const value = lowerer.coerceInto(stmt.expression, lowered, plan.slot!.type);
     return {
       kind: "block",
       body: [

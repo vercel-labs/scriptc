@@ -1211,6 +1211,18 @@ function validateFunction(
     }
     return false;
   };
+  /** The top class of a class's hierarchy: two classes share a vtable when
+   * their roots agree. */
+  const hierarchyRoot = (name: string): string => {
+    const seen = new Set<string>();
+    let root = name;
+    for (let c = classes.get(name)?.base; c !== undefined; c = classes.get(c)?.base) {
+      if (seen.has(c)) break;
+      seen.add(c);
+      root = c;
+    }
+    return root;
+  };
   // Object casts may also recover an erased family. The module-level
   // prefix check validates the fields exposed by that view.
   const isStrictSubclass = (sub: string, sup: string): boolean => {
@@ -1261,6 +1273,18 @@ function validateFunction(
         hasOverride = true;
         implementation ??= functions.get(`%${c.name}.${method}`);
         if (implementation) break;
+      }
+      // A non-exact class (one whose constructor answers an object it did not
+      // allocate) holds any class in its hierarchy, so the implementation the
+      // call reaches may sit beside the static class instead of below it.
+      const hierarchy = classes.get(className)?.nonExact === true ? hierarchyRoot(className) : null;
+      if (!hasOverride && hierarchy !== null) {
+        for (const c of classValidation.implementations.get(method) ?? []) {
+          if (hierarchyRoot(c.name) !== hierarchy) continue;
+          hasOverride = true;
+          implementation ??= functions.get(`%${c.name}.${method}`);
+          if (implementation) break;
+        }
       }
     }
     const result = { declared, hasOverride, implementation };
@@ -3282,6 +3306,32 @@ function validateFunction(
         if (e.type.kind !== "object" || e.value.type.kind !== "object") {
           err(`${e.kind} between non-class types`, e.loc);
           break;
+        }
+        // A noGuard downcast is a layout reinterpret: the target class adds
+        // nothing to its base, so its fields (the hidden property bag aside,
+        // which the target's own layout may append) are a prefix of the
+        // value's. A returned instance of a sibling or of the base then
+        // reads through the target's static type.
+        if (e.kind === "downcast" && e.noGuard === true) {
+          const target = classes.get(e.type.className);
+          const source = classes.get(e.value.type.className);
+          if (target !== undefined && source !== undefined) {
+            let end = target.fields.length;
+            while (end > 0 && target.fields[end - 1]!.name === DYN_CLASS_PROPERTIES) end--;
+            const prefix = target.fields
+              .slice(0, end)
+              .every(
+                (field, i) =>
+                  source.fields[i]?.name === field.name &&
+                  typeEquals(source.fields[i]!.type, field.type),
+              );
+            if (prefix) break;
+            err(
+              `downcast: "${e.type.className}" is not a layout prefix of "${e.value.type.className}"`,
+              e.loc,
+            );
+            break;
+          }
         }
         const [sub, sup] =
           e.kind === "upcast"

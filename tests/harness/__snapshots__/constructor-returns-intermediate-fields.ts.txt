@@ -1,0 +1,6 @@
+constructor-returns-intermediate-fields.ts:17:5 - error SC1090: returning an object other than an instance of the class from a constructor (Node's 'new Wrapper()' answers the returned object, which has no representation as a 'Wrapper' instance) is not supported yet
+
+  16 |     super();
+  17 |     return root;
+     |     ^~~~~~~~~~~~
+  18 |   }

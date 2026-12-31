@@ -125,6 +125,7 @@ const DISPATCH_LIB_CALLS = new Set<IrLibFn>([
   "dyn.keySetComputed",
   "dyn.iterator",
   "dyn.arrayFromIterator",
+  "dyn.tryIterator",
   "dyn.asyncIteratorOpen",
   "dyn.toString",
   "dyn.stringConstructor",

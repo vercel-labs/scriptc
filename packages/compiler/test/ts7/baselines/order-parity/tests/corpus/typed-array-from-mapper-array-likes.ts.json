@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/typed-array-from-mapper-array-likes.ts"
+ ],
+ "diags": []
+}

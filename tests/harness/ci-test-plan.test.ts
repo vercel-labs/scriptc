@@ -577,7 +577,7 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
   // The sanitized shards are the lane's long pole, so they run thirty slices
   // while the plain lane keeps twenty; the exclusions leave exactly that.
   expect(linux.strategy.matrix.exclude).toEqual(
-    Array.from({ length: 10 }, (_, index) => ({ flavor: "plain", shard: 21 + index })),
+    Array.from({ length: 40 }, (_, index) => ({ flavor: "plain", shard: 21 + index })),
   );
   // The matrix follows the run's tier: the queue runs the plain shards its plan reports, a push to main the
   // sanitized shards, and a full run both flavors. Evaluate each expression for a tier.
@@ -602,8 +602,8 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
   };
   const all = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
   expect(linuxMatrix("queue")).toEqual({ flavor: ["plain"], shard: all(20) });
-  expect(linuxMatrix("post")).toEqual({ flavor: ["san"], shard: all(30) });
-  expect(linuxMatrix("full")).toEqual({ flavor: ["plain", "san"], shard: all(30) });
+  expect(linuxMatrix("post")).toEqual({ flavor: ["san"], shard: all(60) });
+  expect(linuxMatrix("full")).toEqual({ flavor: ["plain", "san"], shard: all(60) });
   const shardsOf = (flavor: string): number[] =>
     linuxMatrix("full").shard.filter(
       (shard) =>
@@ -612,9 +612,9 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
         ),
     );
   expect(shardsOf("plain")).toEqual(all(20));
-  expect(shardsOf("san")).toEqual(all(30));
+  expect(shardsOf("san")).toEqual(all(60));
   expect(linux.env["SCRIPTC_TEST_SHARD"]).toBe(
-    "${{ matrix.shard }}/${{ matrix.flavor == 'san' && '30' || '20' }}",
+    "${{ matrix.shard }}/${{ matrix.flavor == 'san' && '60' || '20' }}",
   );
   expect(linux.env["SCRIPTC_CI_SUITE"]).toBeUndefined();
   expect(linux.steps.some((step) => step.uses === "./.github/actions/llvm-linux")).toBe(true);

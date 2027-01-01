@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-global-assignment-expression-bag.ts"
+ ],
+ "diags": []
+}

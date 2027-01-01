@@ -225,6 +225,22 @@ export type JsxContextTypes = (
   helpers: JsxTypeHelpers,
 ) => string | undefined;
 
+/** The type an element's props object is built at, or undefined when the
+ * rewrite leaves it to the runtime call's own parameter type. A component
+ * whose props type is a union (`{ active: true; ... } | { active?: false;
+ * ... }`) is the case: the runtime call's `props` parameter is one wide
+ * object type, so the object is built at that type and the arm the element's
+ * attributes select is lost. A checked conversion back to the union then
+ * picks the first arm whose structure fits, which need not be the arm the
+ * checker proved (`{ active: false }` fits `{ active: true }`'s storage
+ * too), and the code compiled for the narrowed arm reads a tag the value
+ * does not carry. Naming the arm here builds the object at its own layout,
+ * so the value carries the arm through the dynamic boundary. */
+export type JsxPropsTypes = (
+  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+  helpers: JsxTypeHelpers,
+) => string | undefined;
+
 /** Names for type helpers the rewrite declares in the file. The rewriter
  * picks names no identifier in the file uses, so a local `Parameters`,
  * `Partial`, `NonNullable` or `InstanceType` cannot capture them. */
@@ -256,8 +272,9 @@ export function lowerJsx(
   sf: ts.SourceFile,
   plan: JsxEmitPlan,
   contextTypes?: JsxContextTypes,
+  propsTypes?: JsxPropsTypes,
 ): LoweredJsx {
-  return new JsxRewriter(sf, plan, contextTypes).file();
+  return new JsxRewriter(sf, plan, contextTypes, propsTypes).file();
 }
 
 /** True when a JSX attribute value or child expression holds a function
@@ -391,6 +408,7 @@ class JsxRewriter {
     private readonly sf: ts.SourceFile,
     private readonly plan: JsxEmitPlan,
     private readonly contextTypes: JsxContextTypes | undefined,
+    private readonly propsTypes: JsxPropsTypes | undefined,
   ) {
     this.text = sf.text;
   }
@@ -761,7 +779,9 @@ class JsxRewriter {
       this.emit(`${factory}(`);
       this.tagName(opening.tagName);
       this.emit(", ");
-      this.attributes(opening.attributes.properties.nodes, null);
+      const properties = opening.attributes.properties.nodes;
+      if (properties.length === 0) this.emit("null");
+      else this.props(opening, () => this.attributes(properties, null));
     }
     for (const child of children) {
       if (ts.isJsxText(child)) {
@@ -842,8 +862,10 @@ class JsxRewriter {
           property.name.text === "key",
       );
       const attributes = properties.filter((property) => property !== key);
-      if (attributes.length === 0 && childrenProp === null) this.emit("{}");
-      else this.attributes(attributes, childrenProp);
+      this.props(opening, () => {
+        if (attributes.length === 0 && childrenProp === null) this.emit("{}");
+        else this.attributes(attributes, childrenProp);
+      });
     }
     if (key !== undefined) {
       this.emit(", ");
@@ -886,6 +908,22 @@ class JsxRewriter {
       this.emit(this.text.slice(tag.getStart(this.sf), tag.end));
     }
     this.cursor = tag.end;
+  }
+
+  /** Emits an element's props object through `emit` (the call's own `null`
+   * or `{}` stays as it is), at the type propsTypes names for the element
+   * when it names one: the object is then built at that type, so a union
+   * props type's selected arm is the arm the value carries across the
+   * runtime call's wide `props` parameter (JsxPropsTypes). */
+  private props(opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement, emit: () => void): void {
+    const type = this.propsTypes?.(opening, this.helpers);
+    if (type === undefined) {
+      emit();
+      return;
+    }
+    this.emit("(");
+    emit();
+    this.emit(`) as ${type}`);
   }
 
   /** The props object of `properties`, then `children` (the automatic

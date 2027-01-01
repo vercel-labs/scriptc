@@ -7,6 +7,10 @@ import { beforeAll, expect, test } from "vitest";
 const execFileAsync = promisify(execFile);
 const testDir = import.meta.dirname;
 const bin = join(testDir, "build", "test_inspect");
+/* The same sources in the callbacks build: the only one that runs a
+ * sorted comparator or a stylize callback, which is what the case it runs
+ * alone needs (a native-handle view whose comparator throws). */
+const callbacksBin = join(testDir, "build", "test_inspect_callbacks");
 
 // Compiles the C-side oracle test once. Built with ASan + the RC audit so
 // the run also proves the inspect engine neither leaks nor double-frees
@@ -68,6 +72,50 @@ beforeAll(async () => {
     "-DSCR_FS_FLAGS",
     ...(process.platform === "linux" ? ["-D_GNU_SOURCE", "-lm"] : []),
   ]);
+  await execFileAsync("clang", [
+    "-std=c11",
+    "-O1",
+    "-Wall",
+    "-Wextra",
+    "-fsanitize=address",
+    "-DSCR_RC_AUDIT",
+    "-DSCR_INSPECT_CALLBACKS",
+    "-o",
+    callbacksBin,
+    join(testDir, "test_inspect.c"),
+    join(testDir, "../src/scr_inspect.c"),
+    join(testDir, "../src/scr_util_style.c"),
+    join(testDir, "../src/scr_json.c"),
+    join(testDir, "../src/scr_bigint.c"),
+    join(testDir, "../src/scr_map.c"),
+    join(testDir, "../src/scr_union.c"),
+    join(testDir, "../src/scr_closure.c"),
+    join(testDir, "../src/scr_string.c"),
+    join(testDir, "../src/scr_number.c"),
+    join(testDir, "../src/scr_array.c"),
+    join(testDir, "../src/scr_arena.c"),
+    join(testDir, "../src/scr_bytes.c"),
+    join(testDir, "../src/scr_shared.c"),
+    join(testDir, "../src/scr_lib.c"),
+    join(testDir, "../src/scr_hash.c"),
+    join(testDir, "../src/scr_console.c"),
+    join(testDir, "../src/scr_path.c"),
+    join(testDir, "../src/scr_url.c"),
+    join(testDir, "../src/scr_url_params.c"),
+    join(testDir, "../src/scr_error.c"),
+    join(testDir, "../src/scr_exception.c"),
+    join(testDir, "../src/scr_object.c"),
+    join(testDir, "../src/scr_cycle.c"),
+    join(testDir, "../src/scr_alloc.c"),
+    join(testDir, "../src/scr_async.c"),
+    join(testDir, "../src/scr_context.c"),
+    join(testDir, "../src/scr_bytes_io.c"),
+    join(testDir, "../src/scr_fs_bytes_write.c"),
+    join(testDir, "../src/scr_fs_flags.c"),
+    join(testDir, "../src/scr_fs_cp.c"),
+    "-DSCR_FS_FLAGS",
+    ...(process.platform === "linux" ? ["-D_GNU_SOURCE", "-lm"] : []),
+  ]);
 });
 
 // Runs against the committed case file (generated once from Node v24's
@@ -80,5 +128,14 @@ beforeAll(async () => {
 // byte-exact answers.
 test("util.inspect engine matches Node on committed oracle cases", async () => {
   const { stderr } = await execFileAsync(bin, [join(testDir, "inspect-cases.txt")]);
+  expect(stderr.trim()).toMatch(/^(\d+)\/\1 cases passed$/);
+});
+
+// The callbacks build's own case: a URL, whose render goes through the
+// native-handle view, with a sorted comparator that throws. The failed render
+// must answer NULL with the exception pending (the console boundary throws
+// it), not crash in the nested or the prefixed path that re-indents it.
+test("a throwing sorted comparator over a native-handle view answers NULL", async () => {
+  const { stderr } = await execFileAsync(callbacksBin, []);
   expect(stderr.trim()).toMatch(/^(\d+)\/\1 cases passed$/);
 });

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scriptc-py"
-version = "0.5.2"
+version = "0.6.1"
 description = "Typed Python frontend for scriptc: compile a typed subset to scriptc IR."
 readme = "README.md"
 requires-python = ">=3.13"

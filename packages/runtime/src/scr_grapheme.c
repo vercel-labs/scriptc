@@ -217,7 +217,7 @@ static char *scr_grapheme_default_locale(void) {
   static const char *const NAMES[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
   const char *name = NULL;
   for (size_t i = 0; i < sizeof NAMES / sizeof *NAMES && name == NULL; i++) {
-    const char *raw = getenv(NAMES[i]);
+    const char *raw = scr_getenv(NAMES[i]);
     if (raw != NULL && raw[0] != '\0' && strcmp(raw, "C") != 0 && strcmp(raw, "POSIX") != 0 &&
         strcmp(raw, "C.UTF-8") != 0 && strcmp(raw, "C.utf8") != 0)
       name = raw;

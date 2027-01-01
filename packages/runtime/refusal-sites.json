@@ -872,6 +872,12 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
+  "message": "with a sorted comparison function has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_inspect.c",
+  "function": "scr_insp_format_read_options",
   "message": "with a sorted option that is not a boolean or a comparison function has no lowering",
   "code": "SC2020"
  },
@@ -891,6 +897,12 @@
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
   "message": "with the showProxy option has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_inspect.c",
+  "function": "scr_insp_format_read_options",
+  "message": "with the stylize option has no lowering",
   "code": "SC2020"
  },
  {

@@ -447,6 +447,8 @@ void scr_dyn_perf_entry_meta(ScrDyn *object, const ScrStr *name, const ScrStr *e
 bool scr_dyn_perf_entry_is_instance(const ScrDyn *value);
 uint64_t scr_hrtime_ns(void);
 ScrDyn *scr_process_hrtime_value(void);
+/* process.hrtime.bigint(): the same clock as a bigint (scr_lib.c). */
+ScrBigInt *scr_process_hrtime_bigint(void);
 double scr_cpu_user(void);
 double scr_cpu_system(void);
 double scr_cpu_user_diff(double prev);

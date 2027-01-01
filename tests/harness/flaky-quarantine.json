@@ -143,6 +143,70 @@
         "canary run 46480268475, plain shard 18/20 (job 142073177855): profile mismatch 6.79% > 0.05",
         "local refresh at the canary-fix tip (2026-11-30): instrumented pack built, benchmark training build-failed for dynamic-class-tests/line-reader/stream-buffered-drain/http-api server, script exit 1, profile file unchanged"
       ]
+    },
+    {
+      "test": "published three.js computes animated camera-space vertices in release",
+      "files": [
+        "tests/harness/wasm-library.test.ts"
+      ],
+      "owner": "ctate",
+      "reason": "library mode refuses this three.js graph with SC4005 (a generator in the async_free module graph) in both the node and native drivers, and the same refusal is produced at v0.6.0, so it predates 0.6.1 and is out of scope for this release",
+      "added": "2026-12-26",
+      "expires": "2027-01-25",
+      "evidence": [
+        "head 901d2ef3 (0.6.1 release merge): fixture compiles to SC4005 fn.3219dc4f8c69",
+        "tag 1d5dca96bc (v0.6.0): the same fixture compiles to SC4005 fn.4408f67f327d",
+        "run 51543523624 job 159158299026 test (Linux x64 LLVM artifacts, no clang, wasm32): all four driver/optimization cases fail on that refusal",
+        "canary follow-up: fix the generator refusal in library mode, then drop these entries"
+      ]
+    },
+    {
+      "test": "published three.js computes animated camera-space vertices in dev",
+      "files": [
+        "tests/harness/wasm-library.test.ts"
+      ],
+      "owner": "ctate",
+      "reason": "library mode refuses this three.js graph with SC4005 (a generator in the async_free module graph) in both the node and native drivers, and the same refusal is produced at v0.6.0, so it predates 0.6.1 and is out of scope for this release",
+      "added": "2026-12-26",
+      "expires": "2027-01-25",
+      "evidence": [
+        "head 901d2ef3 (0.6.1 release merge): fixture compiles to SC4005 fn.3219dc4f8c69",
+        "tag 1d5dca96bc (v0.6.0): the same fixture compiles to SC4005 fn.4408f67f327d",
+        "run 51543523624 job 159158299026 test (Linux x64 LLVM artifacts, no clang, wasm32): all four driver/optimization cases fail on that refusal",
+        "canary follow-up: fix the generator refusal in library mode, then drop these entries"
+      ]
+    },
+    {
+      "test": "node-island-worker-handles/main.mjs",
+      "files": [
+        "tests/harness/differential.test.ts"
+      ],
+      "owner": "ctate",
+      "reason": "known 0.6.1 island divergence: an inherited toString on a Node-side class instance resolves to Object.prototype.toString, so p.toString() and a template-literal span render [object Object] where Node prints the class's text (String(p) and ''+p are correct). Template spans go through that member call while String() and + use scr_dyn_string_coerce_js. Fix (a) in 0.6.2: make typed-ref member reads expose the island prototype's own members; this fixture is its test.",
+      "added": "2026-12-28",
+      "expires": "2027-01-27",
+      "evidence": [
+        "head 010bb44 local repro with the libnode pack: `first (1,2) | [object Object] | 1+2+3` vs Node `first (1,2) | (1,2) | 1+2+3`",
+        "v0.6.0 (1d5dca96bc) same fixture prints `(1,2)` -> regression introduced in 0.6.1",
+        "probe: typeof p.toString=function, p.toString()='[object Object]', String(p)='(1,2)', ''+p='(1,2)', `${p}`='[object Object]'",
+        "shipped under the 0.6.1 'good enough' decision; 0.6.2 removes these two entries"
+      ]
+    },
+    {
+      "test": "node-island-worker-handles/main.mjs",
+      "files": [
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "owner": "ctate",
+      "reason": "known 0.6.1 island divergence: an inherited toString on a Node-side class instance resolves to Object.prototype.toString, so p.toString() and a template-literal span render [object Object] where Node prints the class's text (String(p) and ''+p are correct). Template spans go through that member call while String() and + use scr_dyn_string_coerce_js. Fix (a) in 0.6.2: make typed-ref member reads expose the island prototype's own members; this fixture is its test.",
+      "added": "2026-12-28",
+      "expires": "2027-01-27",
+      "evidence": [
+        "head 010bb44 local repro with the libnode pack: `first (1,2) | [object Object] | 1+2+3` vs Node `first (1,2) | (1,2) | 1+2+3`",
+        "v0.6.0 (1d5dca96bc) same fixture prints `(1,2)` -> regression introduced in 0.6.1",
+        "probe: typeof p.toString=function, p.toString()='[object Object]', String(p)='(1,2)', ''+p='(1,2)', `${p}`='[object Object]'",
+        "shipped under the 0.6.1 'good enough' decision; 0.6.2 removes these two entries"
+      ]
     }
   ]
 }

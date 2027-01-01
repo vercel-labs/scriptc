@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/buffer-typed-array-at-mutable.ts"
+ ],
+ "diags": []
+}

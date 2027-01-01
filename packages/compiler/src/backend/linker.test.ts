@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import type { NativeLinkPlan } from "./link-plan.js";
+import { driverArgsWithoutTarget } from "./link-plan-core.js";
 import {
-  driverArgsWithoutTarget,
   hostNativeLinkerTriple,
   linkNativeExecutable,
   platformLinkerCandidates,
@@ -505,6 +505,74 @@ test.skipIf(process.platform !== "linux" || LINUX_HOST_TARGET === null)(
     expect(argv).toEqual(
       expect.arrayContaining(["-pthread", "-Wl,--gc-sections", "-Wl,-z,relro,-z,now", "-lm"]),
     );
+  },
+);
+
+/** `zig cc` as a link driver: it answers `--version` as clang, records every
+ * invocation, and fails on a target query with an `unknown` vendor. */
+const ZIG_DRIVER = `#!/bin/sh
+${CLANG_VERSION_BANNER}printf 'run\\n' >> "$SCRIPTC_TEST_LINK_RUNS"
+previous=
+for arg in "$@"; do
+  case "$previous $arg" in
+    "-target "*-unknown-*)
+      printf "error: unable to parse target query '%s': UnknownOperatingSystem\\n" "$arg" >&2
+      exit 1
+      ;;
+  esac
+  previous=$arg
+done
+${RECORDING_DRIVER_BODY}`;
+
+test.skipIf(process.platform !== "linux" || LINUX_HOST_TARGET === null)(
+  "an explicit Zig driver that rejects the host triple links without -target for the baseline CPU",
+  async () => {
+    const target = LINUX_HOST_TARGET;
+    if (target === null) return;
+    const root = fixture();
+    const argvFile = join(root, "link-argv");
+    const runsFile = join(root, "link-runs");
+    const zigcc = tool(join(root, "bin", "zigcc"), ZIG_DRIVER);
+    const plan = fakePlan(root, target);
+    await withEnv(
+      {
+        SCRIPTC_LINKER: zigcc,
+        SCRIPTC_TEST_LINK_ARGV: argvFile,
+        SCRIPTC_TEST_LINK_RUNS: runsFile,
+      },
+      () => linkNativeExecutable(plan),
+    );
+    expect(readFileSync(plan.outputPath, "utf8")).toBe("executable");
+    expect(readFileSync(runsFile, "utf8")).toBe("run\nrun\n");
+    const argv = readFileSync(argvFile, "utf8").trim().split("\n");
+    expect(argv).not.toContain("-target");
+    expect(argv).not.toContain(target.linkerTargetTriple);
+    expect(argv).toContain("-mcpu=baseline");
+    expect(argv).toContain("-pie");
+    expect(argv).toEqual(
+      expect.arrayContaining(["-pthread", "-Wl,--gc-sections", "-Wl,-z,relro,-z,now", "-lm"]),
+    );
+  },
+);
+
+test.skipIf(process.platform !== "linux" || LINUX_HOST_TARGET === null)(
+  "an explicit driver that fails for another reason is not run again",
+  async () => {
+    const target = LINUX_HOST_TARGET;
+    if (target === null) return;
+    const root = fixture();
+    const runsFile = join(root, "link-runs");
+    const linker = tool(
+      join(root, "bin", "linker"),
+      `#!/bin/sh\nprintf 'run\\n' >> "$SCRIPTC_TEST_LINK_RUNS"\necho 'undefined symbol' >&2\nexit 1\n`,
+    );
+    const plan = fakePlan(root, target);
+    await expect(
+      withEnv({ SCRIPTC_LINKER: linker, SCRIPTC_TEST_LINK_RUNS: runsFile }, () =>
+        linkNativeExecutable(plan),
+      ),
+    ).rejects.toThrow("undefined symbol");
+    expect(readFileSync(runsFile, "utf8")).toBe("run\n");
   },
 );
 

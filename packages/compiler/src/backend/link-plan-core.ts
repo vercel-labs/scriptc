@@ -86,6 +86,48 @@ export function executableLinkInputs(options: {
   };
 }
 
+/** A link line without the clang-only `-target <triple>` pairs, for a driver
+ * that links its own target without them: a host C compiler, which has no
+ * such option, or Zig (see zigHostDriverArgs). */
+export function driverArgsWithoutTarget(args: readonly string[]): string[] {
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === undefined) return kept;
+    if (arg === "-target" || arg === "--target") {
+      // The triple that follows is the option's value.
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-target=") || arg.startsWith("--target=")) continue;
+    kept.push(arg);
+  }
+  return kept;
+}
+
+/** The link line for `zig cc` on the host's own target. Without `-target`,
+ * Zig builds its compiler runtime for the build machine's CPU, so the line
+ * names the baseline CPU that the host triple selects in clang. Zig also
+ * links a position-dependent executable unless the line asks for `-pie`,
+ * which a static link must not have. */
+export function zigHostDriverArgs(args: readonly string[]): string[] {
+  const kept = driverArgsWithoutTarget(args);
+  const isStatic = kept.includes("-static") || kept.includes("-static-pie");
+  return ["-mcpu=baseline", ...(isStatic ? [] : ["-pie"]), ...kept];
+}
+
+/** Whether a link failed because Zig cannot parse the host's LLVM triple.
+ * `zig cc` reports itself as clang, and only its own diagnostic tells it
+ * apart. A link line carries the `unknown` vendor only for the host's own
+ * GNU target (other Linux targets use Zig's spelling), so the link can run
+ * again with zigHostDriverArgs. */
+export function hostTripleRejectedByZig(failure: string, triple: string): boolean {
+  return (
+    (triple === "x86_64-unknown-linux-gnu" || triple === "aarch64-unknown-linux-gnu") &&
+    failure.includes(`unable to parse target query '${triple}'`)
+  );
+}
+
 /** The linker arguments for an executable's system libraries. On Linux, libm
  * links as needed: the runtime defines the libm functions most programs
  * reach (scr_glibc_math.c) and Math's transcendentals (scr_ieee754.c), so a

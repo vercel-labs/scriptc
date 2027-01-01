@@ -24,7 +24,12 @@ import type {
   CompileRequestResult,
 } from "../compile-types.js";
 import { LlvmUnsupportedError } from "../backend/llvm/emitter.js";
-import { executableLinkInputs, systemLibraryLinkerArgs } from "../backend/link-plan-core.js";
+import {
+  executableLinkInputs,
+  hostTripleRejectedByZig,
+  systemLibraryLinkerArgs,
+  zigHostDriverArgs,
+} from "../backend/link-plan-core.js";
 import {
   bundledLinkPlan,
   bundledLinkRefusal,
@@ -1156,15 +1161,18 @@ export class NativeCompiler {
                 try {
                   runNativeTool(driver, linkArgs);
                 } catch (error) {
-                  // A failed link with lld runs again with the driver's default
-                  // linker, whose error (if any) is the one reported.
-                  if (lld.length === 0) throw error;
-                  process.stderr.write(
-                    lldFallbackWarning(
-                      `ld.lld failed (${lldFailureLine(error instanceof Error ? error.message : String(error))})`,
-                    ),
-                  );
-                  runNativeTool(driver, linkArgsWith(false));
+                  const detail = error instanceof Error ? error.message : String(error);
+                  if (hostTripleRejectedByZig(detail, target.linkerTargetTriple)) {
+                    runNativeTool(driver, zigHostDriverArgs(linkArgs));
+                  } else {
+                    // A failed link with lld runs again with the driver's default
+                    // linker, whose error (if any) is the one reported.
+                    if (lld.length === 0) throw error;
+                    process.stderr.write(
+                      lldFallbackWarning(`ld.lld failed (${lldFailureLine(detail)})`),
+                    );
+                    runNativeTool(driver, linkArgsWith(false));
+                  }
                 }
               }
             } catch (error) {

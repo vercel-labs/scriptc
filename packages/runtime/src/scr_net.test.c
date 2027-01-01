@@ -204,8 +204,145 @@ static void scr_net_test_listen(ScrNetServer *s, const char *path, bool readable
   scr_dyn_release(opts);
 }
 
+/* A `port` accessor the bag's owner installed: the setter records the write
+ * it is handed and the getter keeps answering its own value. */
+static int port_writes;
+static double port_written = -1;
+static ScrDyn *port_setter(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  port_writes++;
+  if (argc >= 1 && args[0] != NULL && args[0]->kind == SCR_DYN_NUM) port_written = args[0]->v.num;
+  return NULL;
+}
+static ScrDyn *port_getter(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  /* A null port is what makes the runtime pick one, exactly as it does for a
+   * data member holding null. */
+  return scr_dyn_new_null();
+}
+static ScrDyn *native_thunk(ScrDynThunk thunk, const char *name) {
+  ScrClosure *closure = scr_closure_new(NULL, 0);
+  return scr_dyn_new_func(closure, thunk, 1, "native:test", name);
+}
+
+/* server.listen({ port: null }): Node writes the port it picked back into the
+ * caller's options before it binds, so a data member reads 0 afterwards. */
+static void scr_net_test_listen_null_port(void) {
+  ScrNetServer *s = scr_net_create_server(NULL, NULL);
+  assert(s != NULL);
+  ScrDyn *opts = scr_dyn_new_obj();
+  scr_dyn_obj_set(opts, "port", 4, scr_dyn_new_null());
+  scr_net_listen_dyn(s, opts, NULL, NULL, 1, NULL, NULL, NULL);
+  ScrDyn *after = scr_dyn_obj_get(opts, "port", 4);
+  bool wrote_zero = after != NULL && after->kind == SCR_DYN_NUM && after->v.num == 0;
+  printf("listen null port writes 0 into the caller's options: %s\n",
+         wrote_zero ? "ok" : "FAILED");
+  fflush(stdout);
+  scr_dyn_release(after);
+  scr_dyn_release(opts);
+  scr_net_server_close_direct(s, NULL);
+  scr_net_server_release(s);
+  assert(wrote_zero);
+}
+
+/* The setter updates what the getter answers: the readback has to run the
+ * getter, or listen reads the accessor's stored entry (empty) and rejects
+ * options Node accepts. */
+static ScrDyn *port_getter_after_write(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  return port_writes > 0 ? scr_dyn_new_num(0) : scr_dyn_new_null();
+}
+
+static void scr_net_test_listen_null_port_setter_updates_getter(void) {
+  ScrNetServer *s = scr_net_create_server(NULL, NULL);
+  assert(s != NULL);
+  ScrDyn *opts = scr_dyn_new_obj();
+  scr_dyn_obj_set_accessor(opts, "port", 4, native_thunk(port_getter_after_write, "port"),
+                           native_thunk(port_setter, "port"));
+  port_writes = 0;
+  port_written = -1;
+  scr_net_listen_dyn(s, opts, NULL, NULL, 1, NULL, NULL, NULL);
+  bool accepted = !scr_exc_pending();
+  printf("listen null port reads the port back through its getter: %s\n",
+         accepted ? "ok" : "FAILED");
+  fflush(stdout);
+  if (scr_exc_pending()) scr_exc_clear();
+  scr_dyn_release(opts);
+  scr_net_server_close_direct(s, NULL);
+  scr_net_server_release(s);
+  assert(accepted);
+}
+
+/* A read-only port member: Node's assignment fails, and listen reports that
+ * failure rather than binding the pipe path the same options also carry. */
+static void scr_net_test_listen_null_port_readonly(void) {
+  ScrNetServer *s = scr_net_create_server(NULL, NULL);
+  assert(s != NULL);
+  ScrDyn *opts = scr_dyn_new_obj();
+  ScrStr *path = scr_str_new("/tmp/scriptc-net-ro", 19);
+  scr_dyn_obj_set(opts, "path", 4, scr_dyn_new_str(path));
+  scr_str_release(path);
+  ScrStr *port_key = scr_str_new("port", 4);
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_null());
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(false));
+  ScrDyn *defined = scr_dyn_define_property(opts, scr_dyn_new_str(port_key), descriptor);
+  assert(defined != NULL && !scr_exc_pending());
+  scr_dyn_release(defined);
+  scr_dyn_release(descriptor);
+  scr_str_release(port_key);
+  scr_net_listen_dyn(s, opts, NULL, NULL, 1, NULL, NULL, NULL);
+  bool refused = scr_exc_pending();
+  printf("listen null port refuses a read-only port: %s\n", refused ? "ok" : "FAILED");
+  fflush(stdout);
+  if (refused) scr_exc_clear();
+  scr_dyn_release(opts);
+  scr_net_server_close_direct(s, NULL);
+  scr_net_server_release(s);
+  assert(refused);
+}
+
+/* The same write on a bag whose `port` is an accessor runs the setter the
+ * owner installed — the property is assigned to, not replaced — so the getter
+ * still answers what it did, and the runtime then rejects the options the way
+ * Node's validation does once it reads the getter's answer back. */
+static void scr_net_test_listen_null_port_accessor(void) {
+  ScrNetServer *s = scr_net_create_server(NULL, NULL);
+  assert(s != NULL);
+  ScrDyn *opts = scr_dyn_new_obj();
+  scr_dyn_obj_set_accessor(opts, "port", 4, native_thunk(port_getter, "port"),
+                           native_thunk(port_setter, "port"));
+  port_writes = 0;
+  port_written = -1;
+  scr_net_listen_dyn(s, opts, NULL, NULL, 1, NULL, NULL, NULL);
+  /* Reading through the accessor: a store into the entry would have replaced
+   * it with a data member answering 0. */
+  ScrDyn *after = scr_dyn_option_read(opts, "port", 4);
+  bool ran_setter = port_writes == 1 && port_written == 0;
+  bool kept_accessor = after != NULL && after->kind == SCR_DYN_NULL;
+  printf("listen null port runs the setter and keeps the accessor: %s (writes %d, value %g)\n",
+         ran_setter && kept_accessor ? "ok" : "FAILED", port_writes, port_written);
+  fflush(stdout);
+  if (scr_exc_pending()) scr_exc_clear();
+  scr_dyn_release(after);
+  scr_dyn_release(opts);
+  scr_net_server_close_direct(s, NULL);
+  scr_net_server_release(s);
+  assert(ran_setter);
+  assert(kept_accessor);
+}
+
 int main(void) {
   scr_net_install();
+  scr_net_test_listen_null_port();
+  scr_net_test_listen_null_port_accessor();
+  scr_net_test_listen_null_port_setter_updates_getter();
+  scr_net_test_listen_null_port_readonly();
   char dir[] = "/tmp/scriptc-net-chmod-XXXXXX";
   assert(mkdtemp(dir) != NULL);
   char path[sizeof dir + 8];

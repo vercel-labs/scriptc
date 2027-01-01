@@ -6,7 +6,6 @@ import { emitStringInputs } from "./string-lifetimes.js";
 const MAX_PARTS = 16;
 const MAX_SMALL_INT_PREFIX_LEN = 16;
 const MAX_SMALL_INT_TABLE_LEN = 64;
-const MAX_SMALL_INT_TABLES = 16;
 /** Exact integer magnitude representable in IEEE-754 f64 (`2^53`). */
 const F64_EXACT_INT_MAX = "9007199254740992";
 /** Width of the signed exact range `[-2^53, 2^53]` (`2^54`). */
@@ -137,11 +136,6 @@ export function emitSmallIntStringTable(
   if (!isShortAsciiPrefix(prefix)) return null;
   const bound = matchBoundedSmallInt(numberExpr);
   if (bound === null) return null;
-  const key = `${bound.count}\0${prefix}`;
-  if (!host.smallIntStringTables.has(key)) {
-    if (host.smallIntStringTables.size >= MAX_SMALL_INT_TABLES) return null;
-    host.smallIntStringTables.add(key);
-  }
   const syms: string[] = [];
   for (let i = 0; i < bound.count; i++) {
     syms.push(`ptr ${host.internLiteral(`${prefix}${i}`)}`);

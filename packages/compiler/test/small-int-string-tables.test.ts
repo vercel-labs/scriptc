@@ -28,6 +28,16 @@ test("small masked and modulo integer string formatting uses immortal constant t
         "  }",
         "  return acc;",
         "}",
+        "function manyPrefixes(x: number): string {",
+        "  const parts = [",
+        "    'p0_' + String(x & 3), 'p1_' + String(x & 3), 'p2_' + String(x & 3), 'p3_' + String(x & 3),",
+        "    'p4_' + String(x & 3), 'p5_' + String(x & 3), 'p6_' + String(x & 3), 'p7_' + String(x & 3),",
+        "    'p8_' + String(x & 3), 'p9_' + String(x & 3), 'p10_' + String(x & 3), 'p11_' + String(x & 3),",
+        "    'p12_' + String(x & 3), 'p13_' + String(x & 3), 'p14_' + String(x & 3), 'p15_' + String(x & 3),",
+        "    'p16_' + String(x & 3), 'p17_' + String(x & 3), 'p18_' + String(x & 3), 'p19_' + String(x & 3),",
+        "  ];",
+        "  return parts.join(',');",
+        "}",
         "let calls = 0;",
         "function bump(v: number): number {",
         "  calls += 1;",
@@ -55,6 +65,7 @@ test("small masked and modulo integer string formatting uses immortal constant t
         "  probeEdge(NaN),",
         "  probeEdge(Infinity),",
         "  probeEdge(-Infinity),",
+        "  manyPrefixes(2),",
         "].join(' | '));",
       ].join("\n"),
     );
@@ -72,7 +83,7 @@ test("small masked and modulo integer string formatting uses immortal constant t
     expect(execFileSync(outPath, { encoding: "utf8" })).toBe(nodeOut);
 
     const llvm = readFileSync(rel.llvmPath!, "utf8");
-    const hotIr = /^define .*@sc_b?f_hotMask(?:\.i32)?\([^]*?^}/gm;
+    const hotIr = /^define .*@sc_b?f_(?:hotMask|manyPrefixes)(?:\.i32)?\([^]*?^}/gm;
     const bodies = [...llvm.matchAll(hotIr)].map((m) => m[0]).join("\n");
     expect(bodies).not.toContain("@scr_str_concat_f64(");
     expect(bodies).not.toContain("@scr_f64_to_scrstr(");

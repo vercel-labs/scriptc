@@ -978,3 +978,318 @@ test("inline recordGet(unionNarrow(param, tag)) fuses cleanly, escaping unionNar
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("consumers returning seqExpr with local declarations stay unfused and labeled breaks inside fused consumers rename cleanly under ASan", async () => {
+  const loc = { file: "union-record-fusion-seq-label.ir.json", start: 0, end: 1 };
+  const addT: IrType = { kind: "record", shapeId: "r_Add" };
+  const tagT: IrType = { kind: "record", shapeId: "r_Tag" };
+  const opT: IrType = { kind: "union", unionId: "u_Op" };
+  const i64 = (v: number): IrExpr => ({
+    kind: "numLit",
+    value: v,
+    spelling: String(v),
+    type: I64,
+    loc,
+  });
+  const ref = (localId: string, type: IrType): IrExpr => ({ kind: "varRef", localId, type, loc });
+
+  const makeWrapAdd = (a: IrExpr, b: IrExpr): IrExpr => ({
+    kind: "unionWrap",
+    unionId: "u_Op",
+    tag: 0,
+    value: {
+      kind: "recordLit",
+      fields: [
+        { name: "a", value: a },
+        { name: "b", value: b },
+      ],
+      type: addT,
+      loc,
+    },
+    type: opT,
+    loc,
+  });
+
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "%entry",
+    records: [
+      {
+        id: "r_Add",
+        fields: [
+          { name: "a", type: I64 },
+          { name: "b", type: I64 },
+        ],
+      },
+      { id: "r_Tag", fields: [{ name: "v", type: I64 }] },
+    ],
+    unions: [{ id: "u_Op", arms: [addT, tagT] }],
+    functions: [
+      {
+        name: "evalSeqExpr",
+        params: [{ name: "op", localId: "op", type: opT }],
+        returnType: I64,
+        locals: [
+          { id: "op", name: "op", type: opT, mutable: false },
+          { id: "tmp", name: "tmp", type: I64, mutable: false },
+        ],
+        body: [
+          {
+            kind: "if",
+            cond: {
+              kind: "unionIsTag",
+              value: ref("op", opT),
+              unionId: "u_Op",
+              tag: 0,
+              negated: false,
+              type: BOOL,
+              loc,
+            },
+            then: [
+              {
+                kind: "return",
+                value: {
+                  kind: "seqExpr",
+                  stmts: [
+                    {
+                      kind: "varDecl",
+                      localId: "tmp",
+                      init: {
+                        kind: "recordGet",
+                        obj: {
+                          kind: "unionNarrow",
+                          value: ref("op", opT),
+                          unionId: "u_Op",
+                          tag: 0,
+                          type: addT,
+                          loc,
+                        },
+                        shapeId: "r_Add",
+                        field: "a",
+                        type: I64,
+                        loc,
+                      },
+                      loc,
+                    },
+                  ],
+                  result: {
+                    kind: "bin",
+                    op: "+",
+                    left: ref("tmp", I64),
+                    right: {
+                      kind: "recordGet",
+                      obj: {
+                        kind: "unionNarrow",
+                        value: ref("op", opT),
+                        unionId: "u_Op",
+                        tag: 0,
+                        type: addT,
+                        loc,
+                      },
+                      shapeId: "r_Add",
+                      field: "b",
+                      type: I64,
+                      loc,
+                    },
+                    type: I64,
+                    loc,
+                  },
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            else_: null,
+            loc,
+          },
+          {
+            kind: "return",
+            value: {
+              kind: "recordGet",
+              obj: {
+                kind: "unionNarrow",
+                value: ref("op", opT),
+                unionId: "u_Op",
+                tag: 1,
+                type: tagT,
+                loc,
+              },
+              shapeId: "r_Tag",
+              field: "v",
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "evalLabeled",
+        params: [{ name: "op", localId: "op", type: opT }],
+        returnType: I64,
+        locals: [
+          { id: "op", name: "op", type: opT, mutable: false },
+          { id: "out", name: "out", type: I64, mutable: true },
+        ],
+        body: [
+          { kind: "varDecl", localId: "out", init: i64(0), loc },
+          {
+            kind: "block",
+            labels: ["done"],
+            body: [
+              {
+                kind: "if",
+                cond: {
+                  kind: "unionIsTag",
+                  value: ref("op", opT),
+                  unionId: "u_Op",
+                  tag: 0,
+                  negated: false,
+                  type: BOOL,
+                  loc,
+                },
+                then: [
+                  {
+                    kind: "assign",
+                    localId: "out",
+                    value: {
+                      kind: "bin",
+                      op: "+",
+                      left: {
+                        kind: "recordGet",
+                        obj: {
+                          kind: "unionNarrow",
+                          value: ref("op", opT),
+                          unionId: "u_Op",
+                          tag: 0,
+                          type: addT,
+                          loc,
+                        },
+                        shapeId: "r_Add",
+                        field: "a",
+                        type: I64,
+                        loc,
+                      },
+                      right: {
+                        kind: "recordGet",
+                        obj: {
+                          kind: "unionNarrow",
+                          value: ref("op", opT),
+                          unionId: "u_Op",
+                          tag: 0,
+                          type: addT,
+                          loc,
+                        },
+                        shapeId: "r_Add",
+                        field: "b",
+                        type: I64,
+                        loc,
+                      },
+                      type: I64,
+                      loc,
+                    },
+                    loc,
+                  },
+                  { kind: "break", label: "done", loc },
+                ],
+                else_: null,
+                loc,
+              },
+              { kind: "assign", localId: "out", value: i64(99), loc },
+            ],
+            loc,
+          },
+          { kind: "return", value: ref("out", I64), loc },
+        ],
+        loc,
+      },
+      {
+        name: "%entry",
+        params: [],
+        returnType: VOID,
+        locals: [
+          { id: "u1", name: "u1", type: opT, mutable: false },
+          { id: "r1", name: "r1", type: I64, mutable: false },
+          { id: "u2", name: "u2", type: opT, mutable: false },
+          { id: "r2", name: "r2", type: I64, mutable: false },
+        ],
+        body: [
+          { kind: "varDecl", localId: "u1", init: makeWrapAdd(i64(11), i64(22)), loc },
+          {
+            kind: "varDecl",
+            localId: "r1",
+            init: { kind: "call", callee: "evalSeqExpr", args: [ref("u1", opT)], type: I64, loc },
+            loc,
+          },
+          { kind: "varDecl", localId: "u2", init: makeWrapAdd(i64(5), i64(8)), loc },
+          {
+            kind: "varDecl",
+            localId: "r2",
+            init: { kind: "call", callee: "evalLabeled", args: [ref("u2", opT)], type: I64, loc },
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              args: [
+                {
+                  kind: "libCall",
+                  fn: "int.i64ToString",
+                  args: [
+                    {
+                      kind: "bin",
+                      op: "+",
+                      left: ref("r1", I64),
+                      right: ref("r2", I64),
+                      type: I64,
+                      loc,
+                    },
+                    i64(10),
+                  ],
+                  type: STRING,
+                  loc,
+                },
+              ],
+              type: BOOL,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  };
+
+  const env: IrInputEnvelope = {
+    format: IR_ENVELOPE_FORMAT,
+    formatVersion: IR_ENVELOPE_VERSION,
+    irVersion: mod.irVersion,
+    runtimeAbi: { min: 55, max: 55 },
+    capabilities: ["core-static", "ints", "records", "unions"],
+    sources: [{ file: loc.file }],
+    module: mod,
+  };
+  const head = JSON.stringify({ ...env, module: null });
+  const text = `${head.slice(0, head.lastIndexOf('"module":null'))}"module":${serializeModule(mod, true)}}`;
+
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-union-fusion-seq-"));
+  try {
+    const relPath = join(dir, "rel");
+    const rel = await buildFromIr(text, { outPath: relPath, outDir: dir, optimization: "speed" });
+    if (!rel.ok) throw new Error(JSON.stringify(rel.diagnostics, null, 2));
+    expect(execFileSync(relPath, { encoding: "utf8" })).toBe("46");
+
+    const sanPath = join(dir, "san");
+    const san = await buildFromIr(text, { outPath: sanPath, outDir: dir, sanitize: true });
+    if (!san.ok) throw new Error(JSON.stringify(san.diagnostics, null, 2));
+    expect(execFileSync(sanPath, { encoding: "utf8" })).toBe("46");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

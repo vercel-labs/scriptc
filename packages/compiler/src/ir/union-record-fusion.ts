@@ -116,19 +116,35 @@ function isDisallowedExprKind(kind: IrExpr["kind"]): boolean {
     kind === "selfRef" ||
     kind === "awaitExpr" ||
     kind === "awaitUnionExpr" ||
-    kind === "yieldExpr"
+    kind === "yieldExpr" ||
+    kind === "seqExpr"
   );
 }
 
 function isDisallowedStmtKind(kind: IrStmt["kind"]): boolean {
   return (
     kind === "tryCatch" ||
+    kind === "rethrow" ||
     kind === "while" ||
     kind === "doWhile" ||
     kind === "for" ||
     kind === "forOf" ||
     kind === "switch"
   );
+}
+
+/** Conservatively prove every control-flow path through `stmts` exits via
+ * `return` or `throw` (no fall-through past the end of a non-void consumer). */
+function alwaysTerminates(stmts: readonly IrStmt[]): boolean {
+  for (const s of stmts) {
+    if (s.kind === "return" || s.kind === "throw") return true;
+    if (s.kind === "if") {
+      if (s.else_ !== null && alwaysTerminates(s.then) && alwaysTerminates(s.else_)) return true;
+    } else if (s.kind === "block" && (s.labels?.length ?? 0) === 0) {
+      if (alwaysTerminates(s.body)) return true;
+    }
+  }
+  return false;
 }
 
 /** Match a small synchronous consumer `fn(u)` that only dispatches on `u`'s
@@ -255,7 +271,7 @@ function matchConsumer(
       return false;
     return everyStmtChild(s, checkExpr, checkStmt);
   };
-  if (!fn.body.every(checkStmt)) return null;
+  if (!fn.body.every(checkStmt) || !alwaysTerminates(fn.body)) return null;
   return { fn, unionId, paramId: param.localId, narrowed, size };
 }
 
@@ -267,6 +283,8 @@ function matchProducer(
   shapes: ReadonlyMap<string, IrRecordShape>,
 ): UnionProducer | null {
   if (!isEligibleBaseFn(fn) || fn.returnType.kind !== "union") return null;
+  const localIds = new Set(fn.locals.map((l) => l.id));
+  if (!fn.params.every((p) => localIds.has(p.localId))) return null;
   const unionId = fn.returnType.unionId;
   const unionDef = unions.get(unionId);
   if (!unionDef || unionDef.arms.length < 2) return null;
@@ -413,6 +431,40 @@ function specializeConsumerArm(
   };
   let failed = false;
 
+  const renameStmt = (node: IrStmt): IrStmt => {
+    if (
+      node.kind === "varDecl" ||
+      node.kind === "assign" ||
+      node.kind === "rethrow" ||
+      node.kind === "forOf"
+    ) {
+      if (node.localId === consumer.paramId || consumer.narrowed.has(node.localId)) {
+        failed = true;
+        return node;
+      }
+      const mapped = rename.get(node.localId);
+      const next = mapped !== undefined ? { ...node, localId: mapped } : node;
+      if (next.kind === "forOf" && next.labels) {
+        return { ...next, labels: next.labels.map(labelOf) };
+      }
+      return next;
+    }
+    if (node.kind === "break" || node.kind === "continue") {
+      return node.label ? { ...node, label: labelOf(node.label) } : node;
+    }
+    if (
+      (node.kind === "block" ||
+        node.kind === "while" ||
+        node.kind === "doWhile" ||
+        node.kind === "for" ||
+        node.kind === "switch") &&
+      node.labels
+    ) {
+      return { ...node, labels: node.labels.map(labelOf) };
+    }
+    return node;
+  };
+
   const specExpr = (e: IrExpr): IrExpr =>
     transformExpr(e, {
       expr: (node): IrExpr => {
@@ -474,7 +526,7 @@ function specializeConsumerArm(
         }
         return node;
       },
-      stmt: (st) => st,
+      stmt: renameStmt,
     });
 
   const specList = (stmts: IrStmt[]): IrStmt[] => {
@@ -520,13 +572,7 @@ function specializeConsumerArm(
       }
       const rewritten = transformStmtList([s], {
         expr: specExpr,
-        stmt: (node) => {
-          if (node.kind === "varDecl" || node.kind === "assign" || node.kind === "rethrow") {
-            const mapped = rename.get(node.localId);
-            return mapped !== undefined ? { ...node, localId: mapped } : node;
-          }
-          return node;
-        },
+        stmt: renameStmt,
       });
       out.push(...rewritten);
     }

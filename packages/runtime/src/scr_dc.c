@@ -616,6 +616,30 @@ static ScrDyn *dc_run_step(ScrDcRun *run, size_t index) {
   return dc_run_innermost(run);
 }
 
+/* The argument vector of a stored call. Typed code passes an `unknown[]` as a
+ * typed-ref capsule, which reads as a dyn array here: dropping it as "not an
+ * array" gave the subscriber no arguments at all. `materialized` holds the
+ * snapshot when one was needed (+1, released by the caller after it uses the
+ * vector, which points into the snapshot's storage). */
+static ScrDyn *const *dc_call_args(ScrDyn *args, ScrDyn **materialized, size_t *count) {
+  *materialized = NULL;
+  *count = 0;
+  if (args == NULL) return NULL;
+  if (args->kind == SCR_DYN_TYPED_REF) {
+    if (!scr_dyn_ref_is_array(args)) return NULL;
+    ScrDyn *view = scr_dyn_typed_ref_materialize(args);
+    if (view == NULL || view->kind != SCR_DYN_ARR) {
+      scr_dyn_release(view);
+      return NULL;
+    }
+    *materialized = view;
+    args = view;
+  }
+  if (args->kind != SCR_DYN_ARR) return NULL;
+  *count = (size_t)scr_dyn_arr_len(args);
+  return *count > 0 ? args->v.arr.items : NULL;
+}
+
 static ScrDyn *dc_stores_run(double handle, double trace_handle, ScrDyn *data, ScrDyn *fn,
                              ScrDyn *this_arg, ScrDyn *const *items, size_t argc,
                              ScrDyn *(*body)(ScrDcRun *)) {
@@ -650,7 +674,12 @@ static ScrDyn *dc_stores_run(double handle, double trace_handle, ScrDyn *data, S
       fputs("scriptc: out of memory\n", stderr);
       abort();
     }
-    for (size_t i = 0; i < argc; i++) run->items[i] = scr_dyn_retain(items[i]);
+    // A NULL element is an absent argument: the checked-dynamic ABI spells a
+    // missing value as NULL, which has no reference count to retain. The
+    // release and trace paths already tolerate it (scr_dyn_release is
+    // null-tolerant), so the run holds NULL there and nothing else changes.
+    for (size_t i = 0; i < argc; i++)
+      run->items[i] = items[i] != NULL ? scr_dyn_retain(items[i]) : NULL;
   }
   run->body = body;
   ScrDyn *r = dc_run_step(run, run->n);
@@ -660,9 +689,12 @@ static ScrDyn *dc_stores_run(double handle, double trace_handle, ScrDyn *data, S
 
 ScrDyn *scr_dc_chan_run_stores(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *this_arg,
                                ScrDyn *args) {
-  size_t argc = args != NULL && args->kind == SCR_DYN_ARR ? args->v.arr.len : 0;
-  ScrDyn *const *items = argc > 0 ? args->v.arr.items : NULL;
-  return dc_stores_run(handle, 0, data, fn, this_arg, items, argc, NULL);
+  ScrDyn *materialized = NULL;
+  size_t argc;
+  ScrDyn *const *items = dc_call_args(args, &materialized, &argc);
+  ScrDyn *r = dc_stores_run(handle, 0, data, fn, this_arg, items, argc, NULL);
+  scr_dyn_release(materialized);
+  return r;
 }
 
 /* ── TracingChannel ────────────────────────────────────────────────────
@@ -950,10 +982,9 @@ static ScrDyn *dc_trace_sync_step(ScrDcRun *run) {
                                run->items, run->argc);
 }
 
-ScrDyn *scr_dc_tc_trace_sync(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg, ScrDyn *args) {
+static ScrDyn *scr_dc_tc_trace_sync_impl(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg,
+                                       ScrDyn *const *items, size_t argc) {
   ScrDcTracing *tc = dc_tc_of(h);
-  size_t argc = args->kind == SCR_DYN_ARR ? args->v.arr.len : 0;
-  ScrDyn *const *items = args->kind == SCR_DYN_ARR ? args->v.arr.items : NULL;
   if (!scr_dc_tc_has_subscribers(h)) {
     return dc_tc_apply(fn, this_arg, items, argc, "traceSync");
   }
@@ -1064,11 +1095,9 @@ static ScrDyn *dc_trace_promise_step(ScrDcRun *run) {
   return box;
 }
 
-ScrDyn *scr_dc_tc_trace_promise(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg,
-                                ScrDyn *args) {
+static ScrDyn *scr_dc_tc_trace_promise_impl(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg,
+                                          ScrDyn *const *items, size_t argc) {
   ScrDcTracing *tc = dc_tc_of(h);
-  size_t argc = args->kind == SCR_DYN_ARR ? args->v.arr.len : 0;
-  ScrDyn *const *items = args->kind == SCR_DYN_ARR ? args->v.arr.items : NULL;
   if (!scr_dc_tc_has_subscribers(h)) {
     ScrDyn *r = dc_tc_apply(fn, this_arg, items, argc, "tracePromise");
     if (r == NULL) return NULL;
@@ -1174,11 +1203,9 @@ static ScrDyn *dc_trace_callback_step(ScrDcRun *run) {
   return r;
 }
 
-ScrDyn *scr_dc_tc_trace_callback(double h, ScrDyn *fn, double position, ScrDyn *ctx,
-                                  ScrDyn *this_arg, ScrDyn *args) {
+static ScrDyn *scr_dc_tc_trace_callback_impl(double h, ScrDyn *fn, double position, ScrDyn *ctx,
+                                           ScrDyn *this_arg, ScrDyn *const *items, size_t argc) {
   ScrDcTracing *tc = dc_tc_of(h);
-  size_t argc = args->kind == SCR_DYN_ARR ? args->v.arr.len : 0;
-  ScrDyn *const *items = args->kind == SCR_DYN_ARR ? args->v.arr.items : NULL;
   if (!scr_dc_tc_has_subscribers(h)) {
     return dc_tc_apply(fn, this_arg, items, argc, "traceCallback");
   }
@@ -1220,6 +1247,38 @@ ScrDyn *scr_dc_tc_trace_callback(double h, ScrDyn *fn, double position, ScrDyn *
                             argc, dc_trace_callback_step);
   free(call_items);
   scr_dyn_release(wrapped);
+  return r;
+}
+
+/* The three tracing entry points: the argument vector may arrive as a
+ * typed-ref capsule of an array, which dc_call_args resolves before the body
+ * runs. */
+ScrDyn *scr_dc_tc_trace_sync(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg, ScrDyn *args) {
+  ScrDyn *materialized = NULL;
+  size_t argc;
+  ScrDyn *const *items = dc_call_args(args, &materialized, &argc);
+  ScrDyn *r = scr_dc_tc_trace_sync_impl(h, fn, ctx, this_arg, items, argc);
+  scr_dyn_release(materialized);
+  return r;
+}
+
+ScrDyn *scr_dc_tc_trace_promise(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg,
+                                ScrDyn *args) {
+  ScrDyn *materialized = NULL;
+  size_t argc;
+  ScrDyn *const *items = dc_call_args(args, &materialized, &argc);
+  ScrDyn *r = scr_dc_tc_trace_promise_impl(h, fn, ctx, this_arg, items, argc);
+  scr_dyn_release(materialized);
+  return r;
+}
+
+ScrDyn *scr_dc_tc_trace_callback(double h, ScrDyn *fn, double position, ScrDyn *ctx,
+                                 ScrDyn *this_arg, ScrDyn *args) {
+  ScrDyn *materialized = NULL;
+  size_t argc;
+  ScrDyn *const *items = dc_call_args(args, &materialized, &argc);
+  ScrDyn *r = scr_dc_tc_trace_callback_impl(h, fn, position, ctx, this_arg, items, argc);
+  scr_dyn_release(materialized);
   return r;
 }
 

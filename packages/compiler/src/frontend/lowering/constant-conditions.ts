@@ -6,7 +6,6 @@ import { constantStringKey } from "./constant-keys.js";
 import { isWriteTarget } from "./binding-analysis.js";
 import { denotesEnvironment } from "./builtins/environment.js";
 import type { Lowerer } from "./lowerer.js";
-import { unitReuseEnabled } from "./unit-reuse.js";
 
 /* Conditions that have one value in every run of the program:
  *
@@ -129,23 +128,48 @@ function definedCondition(lowerer: Lowerer, e: ts.Expression): boolean | null {
 }
 
 /** Whether this build cannot read every writer of the environment, so that
- * no comparison `--define` decides is constant in it:
- *
- * - The program runs code in Node.js (Lowerer.mayRunInNode). A Node island
- *   is the same process with the same environment, and its JavaScript is
- *   not lowered: neither the build error for a change that names a defined
- *   variable nor the walk for computed names reads it.
+ * no comparison `--define` decides is constant in it: the program runs code
+ * in Node.js (Lowerer.mayRunInNode). A Node island is the same process with
+ * the same environment, and its JavaScript is not lowered: neither the build
+ * error for a change that names a defined variable nor the walk for computed
+ * names reads it.
  *
  *     import { configure } from "island-package"; // sets process.env.NODE_ENV
  *     configure();
  *     if (process.env.NODE_ENV !== "production") check();
  *
- * - The build reuses lowered units (unit-reuse.ts). A stored unit that
- *   holds a folded condition spells only the names of its own text, so it
- *   would apply unchanged after another declaration gains
- *   `process.env[name] = v`. */
+ * Reusing lowered units does not leave the conditions to the run. A stored
+ * unit that holds a folded condition is only applied to a build whose writer
+ * census answers as it did when the unit was lowered: the census is a
+ * program fact (computed-environment-write) that primeDefineFacts derives
+ * before the first unit lowers, so a record carries the answer it was
+ * decided with and a build that gains `process.env[name] = v` anywhere stops
+ * the records that folded against the old answer. */
 function definedConditionsFollowTheRun(lowerer: Lowerer): boolean {
-  return unitReuseEnabled() || lowerer.mayRunInNode();
+  return lowerer.mayRunInNode();
+}
+
+/** Derives the writer census `--define` folding reads, before the first unit
+ * lowers: a build that reuses stored units records the answer and compares
+ * it against the record, so it must be settled once for the whole program
+ * rather than at whichever condition lowering asks first. */
+export function primeDefineFacts(lowerer: Lowerer): void {
+  if (lowerer.define !== undefined) changesEnvironmentByComputedName(lowerer);
+}
+
+/** Whether a condition `--define` fixes may fold in this build: it has the
+ * map, the program does not run code in Node.js, and no writer of the
+ * environment hides behind a name the build cannot read. A unit record
+ * carries this answer, so the build that reuses it decides the fold as the
+ * build that lowered it did — a program that starts importing @scriptc/node
+ * (an island runs its own environment writes) or gains a computed
+ * `process.env[name] = v` stops the records that folded. */
+export function definedConditionsFold(lowerer: Lowerer): boolean {
+  return (
+    lowerer.define !== undefined &&
+    !definedConditionsFollowTheRun(lowerer) &&
+    !changesEnvironmentByComputedName(lowerer)
+  );
 }
 
 /** Whether the program writes or deletes an environment variable through a

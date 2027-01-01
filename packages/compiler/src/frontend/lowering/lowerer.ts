@@ -82,6 +82,7 @@ import {
 } from "./general-streams.js";
 import { extendAssertedRecordMembers } from "./assertion-members.js";
 import { LoweringFacts } from "./lowering-facts.js";
+import { definedConditionsFold, primeDefineFacts } from "./constant-conditions.js";
 import {
   type AdmittedOpinion,
   isJsSourceFileName,
@@ -18256,6 +18257,12 @@ export class Lowerer {
     const parts = this.splitFiles();
     this.narrowing.setFiles(parts.map((fp) => fp.sf));
     this.programSourceFiles = parts.map((fp) => fp.sf);
+    // The census of computed environment writes decides whether a condition
+    // `--define` fixes folds, and it is a program fact a reused unit is
+    // validated against: derive it before the first unit lowers, so a stored
+    // record carries the answer it was lowered with and a build that gains a
+    // `process.env[name] = v` anywhere stops the records that folded.
+    primeDefineFacts(this);
     this.classHierarchyCache = null;
     // A library's callers are outside the program, so only an executable
     // proves an interface's values are exactly its program classes.
@@ -18957,6 +18964,12 @@ export class Lowerer {
       if (this.recordSource !== null) {
         const record = this.recordSource.get(name);
         if (record === undefined) return null;
+        // A recorded unit that folded a condition `--define` fixed applies
+        // only to a program that may fold as it did when the unit lowered
+        // (unit-reuse.ts candidate, same rule for this path): a build that
+        // gains a computed environment write or an @scriptc/node import
+        // stops every record that folded against the old answer.
+        if (record.folds !== definedConditionsFold(this)) return null;
         return {
           record,
           fn: () => (record.fn === null ? null : decodeRecordFunction(record.fn)),
@@ -18966,7 +18979,13 @@ export class Lowerer {
       if (reuse === null) return null;
       const file = fileOfUnit(name);
       if (file === null) return null;
-      return reuse.candidate(name, file, unit.source ?? null, unit.owners ?? []);
+      return reuse.candidate(
+        name,
+        file,
+        unit.source ?? null,
+        unit.owners ?? [],
+        definedConditionsFold(this),
+      );
     };
     const captureRecord = (name: string, record: UnitRecord | null): void => {
       if (record === null || this.recordSink === null) return;
@@ -19641,6 +19660,7 @@ export class Lowerer {
     return {
       tables: this.journalTables(loweredUnits),
       scalars,
+      definedConditionsFold: () => definedConditionsFold(this),
       lowerRecorded: (name, events) => {
         this.unitEvents = events;
         const lifted = this.liftedFns.length;

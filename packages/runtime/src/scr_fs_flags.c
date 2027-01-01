@@ -67,7 +67,7 @@ static void scr_fs_write_file_open(ScrStr *path, ScrStr *data, mode_t mode, int 
   if (scr_exc_pending()) return;
   /* O_BINARY: zero on POSIX; on Windows it keeps the CRT from translating
    * \n in these byte-exact writes (fopen's "wb" path already does). */
-  int fd = open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY | extra, mode);
+  int fd = scr_sys_open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY | extra, mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return;
@@ -190,7 +190,7 @@ static void scr_fs_write_bytes_at(ScrStr *path, const uint8_t *bytes, size_t len
   /* The flags may truncate an existing file: no open while an exception from
    * an option or encoding read is waiting. */
   if (scr_exc_pending()) return;
-  int fd = open(path->data, flags | O_BINARY, mode);
+  int fd = scr_sys_open(path->data, flags | O_BINARY, mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return;

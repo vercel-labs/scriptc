@@ -300,6 +300,12 @@ export function collectClassMethodMutations(
   const unknownSlotWrites: SlotBinding[][] = [];
   /** A binding a write reads its value from: an alias of that binding. */
   const aliasedBindings = new Set<SlotBinding>();
+  /** Values the program hands to a call or `new`. The callee can keep one and
+   * install a member under a key the census cannot name, so a chain passed
+   * this way stops being fresh (freshSlotReceiver). Resolved on first use:
+   * most programs never need the freshness proof. */
+  const escapeArguments: ts.Expression[] = [];
+  let escapeArgumentsApplied = false;
   /** Whether the program hands an escape position a value the census cannot
    * type, which keeps every class a candidate (see the escape walk below). */
   let escapeUnjudged = false;
@@ -504,7 +510,22 @@ export function collectClassMethodMutations(
     }
     return verdict;
   };
+  /** Records every value a call received as a non-fresh write of the chain it
+   * names, once. A helper that receives a holder can replace one of its
+   * members with a class instance under a key the census cannot name, so the
+   * holder proves nothing about the objects it holds. */
+  const applyEscapeArguments = (): void => {
+    if (escapeArgumentsApplied) return;
+    escapeArgumentsApplied = true;
+    for (const value of escapeArguments) {
+      const chain = slotChainOf(value);
+      if (chain === null) continue;
+      slotWrites.push({ chain, value, plain: false, declaration: false });
+      slotRebindings.push(chain);
+    }
+  };
   const freshSlotReceiver = (value: ts.Expression): boolean => {
+    applyEscapeArguments();
     const chain = slotChainOf(value);
     if (chain === null) return false;
     if (chain.some((binding) => aliasedBindings.has(binding))) return false;
@@ -1345,6 +1366,13 @@ export function collectClassMethodMutations(
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         lowerer.checker.prefetchRoots(node.arguments?.nodes ?? []);
         noteEscapeArgument(node);
+        // The callee receives these values whatever their types say: a helper
+        // can install a member under a key the census cannot name, so the
+        // bindings that name them stop being fresh.
+        for (const arg of node.arguments?.nodes ?? []) {
+          if (ts.isOmittedExpression(arg)) continue;
+          escapeArguments.push(ts.isSpreadElement(arg) ? arg.expression : arg);
+        }
       } else if (ts.isReturnStatement(node) && node.expression !== undefined) {
         if (isAnyOrUnknown(enclosingReturnType(node))) {
           lowerer.checker.prefetchRoots([node.expression]);

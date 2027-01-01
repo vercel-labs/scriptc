@@ -529,31 +529,23 @@ export function guardClassAttributeWrites(
   for (const helper of helpers.values()) functions.push(helper);
 }
 
+/** A required field an object spread counts on class instances to copy. */
+export type SpreadFieldGuarantee = { classNames: string[]; field: string; loc: SrcLoc };
+
 /** Refuses a class spread whose required-field guarantee counted on a field
  * that Object.defineProperty can make non-enumerable: the copy would drop the
  * key, and the checked conversion would throw where Node's spread leaves the
- * property absent. One literal's guarantees for a field are judged together:
- * another spread of the literal that still copies the field keeps it
- * present. Runs after lowering, when every attribute slot is known. */
+ * property absent. A class spread of the same literal that still copies the
+ * field keeps it present. Runs after lowering, when every attribute slot is
+ * known. */
 export function checkSpreadFieldGuarantees(lowerer: Lowerer): void {
-  const byField = new Map<string, { className: string; field: string; loc: SrcLoc }[]>();
-  for (const guarantee of lowerer.spreadFieldGuarantees.values()) {
-    const key = `${guarantee.group}:${guarantee.field}`;
-    const entries = byField.get(key) ?? [];
-    entries.push(guarantee);
-    byField.set(key, entries);
-  }
-  for (const entries of byField.values()) {
-    const first = entries[0]!;
-    const stillCopied = entries.some(
-      (entry) =>
-        !lowerer.classes.get(entry.className)?.fields.has(classFieldAttributesName(entry.field)),
-    );
-    if (stillCopied) continue;
+  for (const { classNames, field, loc } of lowerer.spreadFieldGuarantees.values()) {
+    const attributes = classFieldAttributesName(field);
+    if (classNames.some((name) => !lowerer.classes.get(name)?.fields.has(attributes))) continue;
     lowerer.pushDiag({
       code: "SC1090",
-      message: `object spread of '${lowerer.fmt({ kind: "object", className: first.className })}' sources where '${first.field}' may not stay enumerable (Object.defineProperty changes the field's attributes, so the copy can lack a field the target requires)`,
-      loc: first.loc,
+      message: `object spread of '${lowerer.fmt({ kind: "object", className: classNames[0]! })}' sources where '${field}' may not stay enumerable (Object.defineProperty changes the field's attributes, so the copy can lack a field the target requires)`,
+      loc,
     });
   }
 }

@@ -36,6 +36,7 @@ import {
 } from "../../../diagnostics/diagnostic.js";
 import { PoisonError, jsFuncNameOf, neverTaintedJsType } from "../lowerer.js";
 import type { Lowerer } from "../lowerer.js";
+import type { SpreadFieldGuarantee } from "../class-attributes.js";
 import type { ClassInfo } from "../lower-classes.js";
 import { lowerDeclaredMemberLiteral, viewLiteralStorage, viewTargetOf } from "../view-literals.js";
 import { lowerIndexMergeHelper } from "../containers/indexed-objects.js";
@@ -4167,21 +4168,20 @@ function classOwnEnumerableFieldNames(
  * would throw where Node's spread leaves the property absent.
  *
  * A class field is returned only when no other contributor supplies that
- * field: `group` ties the entries of one literal together, so a check can
- * tell that a field another spread or an explicit property also writes
- * survives one class's non-enumerable field. */
+ * field, with every class whose spread copies it here: one class that keeps
+ * the field enumerable is enough to keep it present. Each monomorphized copy
+ * of a literal answers for its own classes. */
 function dynSpreadClassGuarantees(
   lowerer: Lowerer,
   expr: ts.ObjectLiteralExpression,
   type: IrType & { kind: "record" },
-): { className: string; field: string; loc: SrcLoc; group: string }[] | null {
+): SpreadFieldGuarantee[] | null {
   const shape = lowerer.shapes.get(type.shapeId);
   if (!shape) return null;
   const literalLoc = locOf(expr);
-  const group = `${literalLoc.file}:${literalLoc.start}`;
   const names = new Set<string>();
   const otherNames = new Set<string>();
-  const classFields: { className: string; field: string; loc: SrcLoc; group: string }[] = [];
+  const classFields = new Map<string, SpreadFieldGuarantee>();
   for (const prop of expr.properties.nodes) {
     if (ts.isSpreadAssignment(prop)) {
       const source = spreadSourceNode(lowerer, prop.expression);
@@ -4192,7 +4192,9 @@ function dynSpreadClassGuarantees(
         if (!classViewAvailable(lowerer, mapped)) return null;
         for (const field of classOwnEnumerableFieldNames(lowerer, mapped)) {
           names.add(field);
-          classFields.push({ className: mapped.className, field, loc: locOf(prop), group });
+          const known = classFields.get(field);
+          if (known) known.classNames.push(mapped.className);
+          else classFields.set(field, { classNames: [mapped.className], field, loc: locOf(prop) });
         }
       } else if (mapped?.kind === "record") {
         for (const field of lowerer.shapes.get(mapped.shapeId)?.fields ?? [])
@@ -4228,7 +4230,7 @@ function dynSpreadClassGuarantees(
     (field) => lowerer.absentFieldValue(field, literalLoc) === null && field.type.kind !== "dyn",
   );
   if (!required.every((field) => names.has(field.name))) return null;
-  return classFields.filter(
+  return [...classFields.values()].filter(
     (guarantee) =>
       required.some((f) => f.name === guarantee.field) && !otherNames.has(guarantee.field),
   );
@@ -4273,7 +4275,7 @@ function dynSpreadLiteral(
       lowerer.mapTypeOf(lowerer.typeOf(spreadSourceNode(lowerer, prop.expression)))?.kind ===
         "object",
   );
-  let guarantees: { className: string; field: string; loc: SrcLoc; group: string }[] = [];
+  let guarantees: SpreadFieldGuarantee[] = [];
   if (classSpread) {
     const covered = dynSpreadClassGuarantees(lowerer, expr, type);
     if (covered === null) return null;
@@ -4290,11 +4292,13 @@ function dynSpreadLiteral(
   // A field counted on here can still be made non-enumerable by an
   // Object.defineProperty lowered later; checkSpreadFieldGuarantees refuses
   // the build when the final class layout gives it an attribute slot.
-  for (const guarantee of guarantees)
+  for (const guarantee of guarantees) {
+    const { loc, field, classNames } = guarantee;
     lowerer.spreadFieldGuarantees.set(
-      `${guarantee.group}:${guarantee.field}:${guarantee.className}`,
+      `${loc.file}:${loc.start}:${field}:${classNames.join(",")}`,
       guarantee,
     );
+  }
   // The target is a declared record, so a conditional source's arm has the
   // record as its checker context: lower the arms as the dyn values whose
   // own keys the copy reads, not against the record one arm need not

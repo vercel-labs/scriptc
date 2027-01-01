@@ -100,6 +100,27 @@ console.log(b.x);
   expect(diagnostics(result)).toEqual([]);
 });
 
+test("each instantiation of a generic spread judges its own class", async () => {
+  const source = (enumerable: boolean) => `
+class A { x = 1; }
+class B { x = 2; }
+const a = new A();
+${enumerable ? "" : 'Object.defineProperty(a, "x", { enumerable: false });'}
+function copyOf<T extends { x: number }>(value: T): void {
+  const copy: { x: number; y: number } = { y: 0, ...value };
+  console.log(copy.x);
+}
+copyOf(new B());
+copyOf(a);
+`;
+  expect(diagnostics(await compileSource(source(true)))).toEqual([]);
+  expect(diagnostics(await compileSource(source(false)))).toEqual([
+    expect.stringMatching(
+      /^SC1090: object spread of 'A' sources where 'x' may not stay enumerable/,
+    ),
+  ]);
+});
+
 test("Object.keys of an error compiles", async () => {
   const result = await compileSource(`
 const err = new Error("boom");

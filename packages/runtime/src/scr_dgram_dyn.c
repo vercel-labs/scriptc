@@ -287,6 +287,30 @@ static void scr_dgram_dyn_observe(void *context, const ScrStr *name, bool presen
   else scr_dgram_dyn_detach(e, ev);
 }
 
+/* A prepended untyped listener runs before every listener the socket already
+ * holds, so the event's proxy moves to the front of the native list. Node's
+ * prependListener puts the new listener first among all of them, typed ones
+ * included; leaving the proxy where the first untyped listener put it would
+ * run it after the typed handlers that registered earlier — a packet guard a
+ * program prepends would then see the datagram after the handlers it was
+ * meant to screen. */
+static void scr_dgram_dyn_proxy_first(ScrDgramDyn *e, int ev) {
+  if (ev < 0 || ev >= SCR_DGRAM_EV_COUNT || !e->attached[ev]) return;
+  if (e->s->close_emitted) return;
+  ScrDgramLs *l = scr_dgram_native_list(e->s, ev);
+  size_t at = l->n;
+  for (size_t i = 0; i < l->n; i++) {
+    if (l->ls[i].cb->fn == scr_dgram_dyn_fires[ev]) {
+      at = i;
+      break;
+    }
+  }
+  if (at == 0 || at == l->n) return;
+  ScrDgramL moved = l->ls[at];
+  memmove(&l->ls[1], &l->ls[0], at * sizeof *l->ls);
+  l->ls[0] = moved;
+}
+
 /* Whether the named event also has a typed listener, whose closure has no
  * checked-dynamic function value. */
 static bool scr_dgram_dyn_event_has_typed(const ScrDgramDyn *e, int ev) {
@@ -732,6 +756,8 @@ static ScrDyn *scr_dgram_dyn_member(ScrDgramDyn *e, ScrDyn *self, const char *me
     scr_dyn_this_push(e, SCR_DYNH_DGRAM_SOCKET);
     scr_emitter_release(scr_emitter_on_any(e->em, key, fn, once, prepend));
     scr_dyn_this_pop();
+    if (prepend && !scr_exc_pending())
+      scr_dgram_dyn_proxy_first(e, scr_dgram_dyn_ev_of_key(key));
     scr_str_release(key);
     return scr_exc_pending() ? NULL : scr_dyn_retain(self);
   }

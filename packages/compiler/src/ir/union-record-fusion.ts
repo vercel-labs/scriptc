@@ -13,6 +13,7 @@
  * Every unhandled shape fails closed and keeps the original calls untouched. */
 
 import {
+  typeEquals,
   type IrExpr,
   type IrFunction,
   type IrLocal,
@@ -74,8 +75,9 @@ function isCompleteUnionRecordWrap(
   if (lit.fields.length !== shape.fields.length) return false;
   const seen = new Set<string>();
   for (const field of lit.fields) {
-    if (field.overflow || seen.has(field.name)) return false;
-    if (!shape.fields.some((sf) => sf.name === field.name)) return false;
+    if (field.overflow || field.value.kind === "fieldAbsent" || seen.has(field.name)) return false;
+    const shapeField = shape.fields.find((sf) => sf.name === field.name);
+    if (!shapeField || !typeEquals(field.value.type, shapeField.type)) return false;
     seen.add(field.name);
   }
   return seen.size === shape.fields.length;
@@ -117,7 +119,8 @@ function isDisallowedExprKind(kind: IrExpr["kind"]): boolean {
     kind === "awaitExpr" ||
     kind === "awaitUnionExpr" ||
     kind === "yieldExpr" ||
-    kind === "seqExpr"
+    kind === "seqExpr" ||
+    kind === "fieldAbsent"
   );
 }
 

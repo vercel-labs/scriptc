@@ -1,9 +1,10 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { buildFromIr } from "../../experimental/ir.js";
+import { compile } from "../src/index.js";
 import {
   IR_ENVELOPE_FORMAT,
   IR_ENVELOPE_VERSION,
@@ -1289,6 +1290,53 @@ test("consumers returning seqExpr with local declarations stay unfused and label
     const san = await buildFromIr(text, { outPath: sanPath, outDir: dir, sanitize: true });
     if (!san.ok) throw new Error(JSON.stringify(san.diagnostics, null, 2));
     expect(execFileSync(sanPath, { encoding: "utf8" })).toBe("46");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("record literals with omitted optional fields (fieldAbsent) stay unfused and preserve undefined normalization under ASan", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-union-fusion-absent-"));
+  try {
+    const src = join(dir, "main.ts");
+    writeFileSync(
+      src,
+      [
+        "type Op =",
+        "  | { kind: 'a'; x: number; y?: number }",
+        "  | { kind: 'b'; z: number };",
+        "function makeOp(i: number): Op {",
+        "  if ((i & 1) === 0) return { kind: 'a', x: i };",
+        "  return { kind: 'b', z: i + 10 };",
+        "}",
+        "function evalOp(op: Op): number {",
+        "  if (op.kind === 'a') {",
+        "    return op.x + (op.y === undefined ? 100 : op.y);",
+        "  }",
+        "  return op.z;",
+        "}",
+        "let total = 0;",
+        "for (let i = 0; i < 6; i++) {",
+        "  const op = makeOp(i);",
+        "  total += evalOp(op);",
+        "}",
+        "const direct: Op = { kind: 'a', x: 7 };",
+        "total += evalOp(direct);",
+        "console.log(total);",
+      ].join("\n"),
+    );
+
+    const nodeOut = execFileSync(process.execPath, [src], { encoding: "utf8" });
+
+    const relPath = join(dir, "rel");
+    const rel = await compile(src, { outPath: relPath, outDir: dir, optimization: "speed" });
+    if (!rel.ok) throw new Error(JSON.stringify(rel.diagnostics, null, 2));
+    expect(execFileSync(relPath, { encoding: "utf8" })).toBe(nodeOut);
+
+    const sanPath = join(dir, "san");
+    const san = await compile(src, { outPath: sanPath, outDir: dir, sanitize: true });
+    if (!san.ok) throw new Error(JSON.stringify(san.diagnostics, null, 2));
+    expect(execFileSync(sanPath, { encoding: "utf8" })).toBe(nodeOut);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

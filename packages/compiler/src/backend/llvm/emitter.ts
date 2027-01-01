@@ -1459,6 +1459,7 @@ export class LlEmitter {
   /** The cursor loops being emitted: their own emission is the ordinary
    * one, so it must not version them a second time. */
   readonly stringCursorEmitting = new Set<IrStmt>();
+  readonly smallIntStringTables = new Set<string>();
   readonly stringSlices = new Map<string, StringSliceSnapshot>();
   /** Slices written into stack buffers (findScratchStringSlices). */
   scratchStringSlices: ReadonlySet<IrExpr> = new Set();

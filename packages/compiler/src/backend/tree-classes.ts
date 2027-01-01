@@ -34,7 +34,7 @@ import {
   type IrType,
   type IrUnionDef,
 } from "../ir/ir.js";
-import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
+import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
 import { computeTraced, prototypeShapeIds } from "./cycle-analysis.js";
 import { expandedForcedArrayKinds } from "./llvm/shapes.js";
 import { constructorEscapePoint } from "./cycle-mutability.js";
@@ -80,6 +80,21 @@ export interface TreeClassFacts {
   published?: PublishedTypes | null;
 }
 
+/** The record shapes the program clones: the target of every `recordClone`
+ * (a same-shape spread). */
+function clonedRecordShapes(mod: IrModule): ReadonlySet<string> {
+  const shapes = new Set<string>();
+  for (const fn of mod.functions)
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (e.kind === "recordClone" && e.type.kind === "record") shapes.add(e.type.shapeId);
+        return true;
+      },
+      stmt: () => true,
+    });
+  return shapes;
+}
+
 /** Every class name that passes both analyses, plus one rejection reason
  * list per class name that was considered. Pure: reads `mod` only. */
 export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClassPlan {
@@ -111,6 +126,13 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
   const reach = new MentionedClasses(unions);
   let index: MentionIndex | null = null;
   const mentioned = (): MentionIndex => (index ??= indexMentions(mod, reach));
+  // The shapes the program clones (an object spread). A clone retains every
+  // reference field it copies, and a tree node's retain is a no-op, so the
+  // copy and the source would each destroy the same subtree: a node a cloned
+  // shape holds keeps the counted layout.
+  let cloned: ReadonlySet<string> | null = null;
+  const clonedShapes = (): ReadonlySet<string> => (cloned ??= clonedRecordShapes(mod));
+  const records = new Map((mod.records ?? []).map((record) => [record.id, record] as const));
 
   for (const def of defs) {
     if (def.runtime === true) continue;
@@ -139,6 +161,15 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
     }
 
     const explicit = def.singleOwner === true;
+    if (explicit) {
+      for (const shapeId of clonedShapes()) {
+        const shape = records.get(shapeId);
+        if (shape !== undefined && shape.fields.some((field) => reach.mentions(field.type, name))) {
+          reject("a record clone copies a field that holds it");
+          break;
+        }
+      }
+    }
     // Reference fields must be written by the constructor alone on unmarked
     // classes: a node that can be rewired after construction can gain a second
     // owner unless LinearUse verifies explicit single-owner moves and takes.

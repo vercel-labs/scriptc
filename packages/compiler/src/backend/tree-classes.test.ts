@@ -632,3 +632,46 @@ test("a module with a self-reaching union and no class is planned without a walk
   expect([...plan.classes]).toEqual([]);
   expect([...plan.rejected]).toEqual([]);
 });
+
+test("a cloned record shape keeps the node it holds in the counted layout", () => {
+  // `Root` holds the tree it roots, and a spread of a `Root` (`{ ...root }`)
+  // copies that field: the clone's retain is a no-op on a tree node, so the
+  // copy and the source would each destroy the node.
+  const rootT: IrType = { kind: "record", shapeId: "r_root" };
+  const node: IrClassDef = {
+    name: "Node",
+    singleOwner: true,
+    fields: [
+      { name: "left", type: MAYBE_NODE },
+      { name: "right", type: MAYBE_NODE },
+    ],
+    loc,
+  };
+  const ctor = fn(
+    "%Node.constructor",
+    [param("this.0", NODE), param("left.0", MAYBE_NODE), param("right.0", MAYBE_NODE)],
+    { kind: "void" },
+    [init("left", at("left.0", MAYBE_NODE)), init("right", at("right.0", MAYBE_NODE))],
+  );
+  const build = fn("build", [param("depth.0", F64_T)], NODE, [ret(null)]);
+  const spread = fn("copy", [param("root.0", rootT, true)], rootT, [
+    {
+      kind: "return",
+      value: { kind: "recordClone", source: at("root.0", rootT), overrides: [], type: rootT, loc },
+      loc,
+    },
+  ]);
+  const mod: IrModule = {
+    irVersion: 1,
+    sourceFile: loc.file,
+    entry: "build",
+    records: [{ id: "r_root", fields: [{ name: "node", type: NODE }] }],
+    classes: [node],
+    functions: [ctor, build, spread],
+  };
+  const plan = planTreeClasses(mod, {
+    borrowed: new Map([["%Node.constructor", new Set([0])]]),
+  });
+  expect([...plan.classes]).toEqual([]);
+  expect(plan.rejected.get("Node") ?? []).toContain("a record clone copies a field that holds it");
+});

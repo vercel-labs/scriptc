@@ -20,6 +20,40 @@ export interface RuntimePackArtifact {
   size: number;
 }
 
+/** The sysroot files a link names explicitly. A glibc executable starts
+ * through `Scrt1.o` and links the libc, libm, loader and resolv stubs, the
+ * nonshared libc pieces and the static compiler-rt and unwinder archives; a
+ * musl executable is static and starts through `crt1.o` or, when
+ * position-independent, `rcrt1.o`. */
+export type RuntimePackSysrootFileId =
+  | "Scrt1.o"
+  | "crt1.o"
+  | "rcrt1.o"
+  | "libc.so.6"
+  | "libm.so.6"
+  | "libld.so.2"
+  | "libresolv.so.2"
+  | "libc_nonshared.a"
+  | "libc.a"
+  | "libcompiler_rt.a"
+  | "libzigc.a"
+  | "libunwind.a";
+
+export interface RuntimePackSysrootFile extends RuntimePackArtifact {
+  id: RuntimePackSysrootFileId;
+}
+
+/** The C library files a bundled link uses, built for this pack's target and
+ * C library floor. `interpreter` is the program interpreter a dynamic glibc
+ * executable names. */
+export interface RuntimePackSysroot {
+  libc: "glibc" | "musl";
+  /** The C library release the files are built for ("2.34", "1.2"). */
+  version: string;
+  interpreter?: string;
+  files: RuntimePackSysrootFile[];
+}
+
 export interface RuntimePackVariant extends RuntimePackArtifact {
   id: string;
   when: Record<string, boolean>;
@@ -37,7 +71,12 @@ interface RuntimePackArchive extends RuntimePackArtifact {
   predicate: RuntimePredicate;
 }
 
-export type RuntimePackMode = "executable" | "library" | "library-thread";
+export type RuntimePackMode =
+  | "executable"
+  | "library"
+  | "library-thread"
+  | "library-host-loop"
+  | "library-thread-host-loop";
 export type RuntimePackFlavor =
   | "release"
   | "dev"
@@ -45,7 +84,11 @@ export type RuntimePackFlavor =
   | "library-release"
   | "library-dev"
   | "library-thread-release"
-  | "library-thread-dev";
+  | "library-thread-dev"
+  | "library-host-loop-release"
+  | "library-host-loop-dev"
+  | "library-thread-host-loop-release"
+  | "library-thread-host-loop-dev";
 
 interface RuntimePackFlavorManifest {
   optimization: "-O2" | "-O0";
@@ -86,6 +129,10 @@ export interface RuntimePackManifest {
    * headers scr_intl.c includes, which a sanitized build compiles that unit
    * against (native/sanitizer.ts). Only a pack that ships ICU lists them. */
   headers?: RuntimePackArtifact[];
+  /** The startup files, C library stubs and static archives a link can use
+   * without a system compiler. Optional: a pack built without Zig has none,
+   * and bundled linking falls back to the external driver there. */
+  sysroot?: RuntimePackSysroot;
   system_libraries: { name: string; predicate: RuntimePredicate }[];
   licenses: { path: string; license: string }[];
 }
@@ -100,6 +147,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   youngNursery: boolean;
   eventTarget: boolean;
   wasm: boolean;
+  wasmStreaming: boolean;
   /** The WebAssembly stack-switching build of scr_wasm.c: a program that
    * uses WebAssembly.Suspending, WebAssembly.promising or SuspendError. */
   wasmJspi: boolean;
@@ -277,6 +325,48 @@ function validArtifact(value: unknown): value is RuntimePackArtifact {
   );
 }
 
+const SYSROOT_FILE_IDS: readonly RuntimePackSysrootFileId[] = [
+  "Scrt1.o",
+  "crt1.o",
+  "rcrt1.o",
+  "libc.so.6",
+  "libm.so.6",
+  "libld.so.2",
+  "libresolv.so.2",
+  "libc_nonshared.a",
+  "libc.a",
+  "libcompiler_rt.a",
+  "libzigc.a",
+  "libunwind.a",
+];
+
+function validSysroot(value: unknown): value is RuntimePackSysroot {
+  const sysroot = object(value);
+  if (
+    sysroot === null ||
+    (sysroot.libc !== "glibc" && sysroot.libc !== "musl") ||
+    typeof sysroot.version !== "string" ||
+    sysroot.version === "" ||
+    (sysroot.interpreter !== undefined && typeof sysroot.interpreter !== "string") ||
+    !Array.isArray(sysroot.files) ||
+    sysroot.files.length === 0
+  )
+    return false;
+  const ids = new Set<string>();
+  return sysroot.files.every((raw) => {
+    const file = object(raw);
+    if (
+      !validArtifact(raw) ||
+      typeof file?.id !== "string" ||
+      !SYSROOT_FILE_IDS.includes(file.id as RuntimePackSysrootFileId) ||
+      ids.has(file.id)
+    )
+      return false;
+    ids.add(file.id);
+    return true;
+  });
+}
+
 export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
   const manifest = object(value);
   const target = object(manifest?.target);
@@ -341,6 +431,10 @@ export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
           "library-dev",
           "library-thread-release",
           "library-thread-dev",
+          "library-host-loop-release",
+          "library-host-loop-dev",
+          "library-thread-host-loop-release",
+          "library-thread-host-loop-dev",
         ].includes(name),
     ) ||
     ((flavors.release !== undefined || flavors.dev !== undefined) &&
@@ -361,6 +455,7 @@ export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
       (!Array.isArray(manifest.data) || !manifest.data.every(validArtifact))) ||
     (manifest.headers !== undefined &&
       (!Array.isArray(manifest.headers) || !manifest.headers.every(validArtifact))) ||
+    (manifest.sysroot !== undefined && !validSysroot(manifest.sysroot)) ||
     !Array.isArray(manifest.system_libraries) ||
     !manifest.system_libraries.every((raw) => {
       const library = object(raw);
@@ -427,6 +522,7 @@ export function effectiveRuntimeFeatures(
     youngNursery: features.youngNursery === true,
     eventTarget: features.eventTarget === true,
     wasm: features.wasm === true,
+    wasmStreaming: features.wasmStreaming === true,
     wasmJspi: features.wasmJspi === true,
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
@@ -485,6 +581,8 @@ export function effectiveRuntimeFeatures(
     hostAbsentGlobals: features.hostAbsentGlobals === true,
     deferredFence: features.deferredFence === true,
     functionOwnWrite: features.functionOwnWrite === true,
+    // The Proxy implementation build of scr_json.c (scr_dyn_proxy.c).
+    nativeProxy: features.nativeProxy === true,
     arrayLikeDispatch: features.arrayLikeDispatch === true,
     builtinMethodValue: features.builtinMethodValue === true,
     computedRequire: features.computedRequire === true,
@@ -525,6 +623,11 @@ export function effectiveRuntimeFeatures(
       nativeFetch ||
       features.nodeIsland === true ||
       features.nodeTest ||
+      // A promise inspection reads a rejected promise's reason through the
+      // unit, so a program whose only checked-dynamic promise work is the
+      // inspection links it and needs the map build that keys a boxed
+      // promise by its adapter's identity cell.
+      features.inspPromise === true ||
       // The stub resolver settles its promise results through the unit.
       features.dnsResolve,
     // The fetch unit has AbortController and AbortSignal; scr_abort.c is
@@ -590,8 +693,11 @@ export function validateRuntimePackIdentity(
       "invalid",
     );
   }
+  // A component target links the core target's pack: its manifest names the
+  // core target (wasm32-wasip2 -> wasm32-wasi), and every other identity
+  // field comes from the same spec spread.
   if (
-    manifest.target.name !== target.name ||
+    manifest.target.name !== (target.runtimePackTargetName ?? target.name) ||
     manifest.target.llvm_triple !== target.llvmTriple ||
     manifest.target.architecture !== target.architecture ||
     manifest.target.object_format !== target.objectFormat ||
@@ -607,6 +713,8 @@ export interface RuntimePackArtifacts {
   archives: RuntimePackArtifact[];
   /** Files to install beside the executable (ICU's data file for Intl). */
   data: RuntimePackArtifact[];
+  /** The pack's sysroot when it ships one (Linux packs built with Zig). */
+  sysroot?: RuntimePackSysroot;
   systemLibraries: string[];
 }
 
@@ -623,6 +731,12 @@ export function runtimePackFlavorKey(
   if (mode === "library") return optimized === "release" ? "library-release" : "library-dev";
   if (mode === "library-thread")
     return optimized === "release" ? "library-thread-release" : "library-thread-dev";
+  if (mode === "library-host-loop")
+    return optimized === "release" ? "library-host-loop-release" : "library-host-loop-dev";
+  if (mode === "library-thread-host-loop")
+    return optimized === "release"
+      ? "library-thread-host-loop-release"
+      : "library-thread-host-loop-dev";
   if (optimization === "speed" && manifest.flavors.speed !== undefined) return "speed";
   return optimized;
 }
@@ -723,6 +837,7 @@ export function selectRuntimePackArtifacts(
     ),
     // ICU's data file is 11.1 MiB: only a program that links ICU installs it.
     data: features.intl === true ? (manifest.data ?? []) : [],
+    ...(manifest.sysroot === undefined ? {} : { sysroot: manifest.sysroot }),
     systemLibraries: manifest.system_libraries
       .filter((entry) => evaluateRuntimePredicate(entry.predicate, features))
       .map((entry) => entry.name),

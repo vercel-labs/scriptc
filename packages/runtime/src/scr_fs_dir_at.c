@@ -29,10 +29,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* One component's name, as a string: never empty, never a directory walk. */
+/* One component's name, as a string: never empty, never a directory walk, and
+ * never carrying a separator. openat resolves a name with a slash component by
+ * component, so "../outside" or "sub/../../x" leaves the directory the
+ * descriptor names, which is what taking the descriptor was meant to prevent. */
 static bool scr_fs_dir_name_ok(const ScrStr *name, const char *what) {
   if (!scr_fs_path_ok(name, what)) return false;
   const char *text = name->data;
+  for (size_t i = 0; i < name->len; i++) {
+    if (text[i] != '/') continue;
+    static const char message[] =
+        "The \"path\" argument must name one entry of the directory, without a separator";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_VALUE");
+    return false;
+  }
   if (name->len == 0 || (name->len == 1 && text[0] == '.') ||
       (name->len == 2 && text[0] == '.' && text[1] == '.')) {
     scr_throw_error_msg_code(SCR_ERR_TYPE, "The \"path\" argument must name one entry, not \"\" , \".\" or \"..\"", 74, "ERR_INVALID_ARG_VALUE");

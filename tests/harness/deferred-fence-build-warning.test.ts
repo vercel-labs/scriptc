@@ -36,7 +36,7 @@ test("the build names each deferred site at its file and line", async () => {
     writeFileSync(
       part,
       "export function keep() {\n" +
-        '  return new Intl.Segmenter("en", { granularity: "sentence" }).segment("hi")\n' +
+        '  return new Intl.DurationFormat("en").format({ seconds: 1 })\n' +
         "}\n",
     );
     const entry = join(dir, "main.mjs");
@@ -54,7 +54,7 @@ test("the build names each deferred site at its file and line", async () => {
         line: text.slice(0, w.loc.start).split("\n").length,
       })),
     ).toEqual([{ file: part, line: 2 }]);
-    expect(deferred[0]!.message).toContain("Intl.Segmenter");
+    expect(deferred[0]!.message).toContain("Intl.DurationFormat");
     const run = await execFileAsync(outPath, [], { encoding: "utf8" });
     expect(run.stdout).toBe("function\n");
     expect(run.stderr).toBe("");
@@ -113,7 +113,7 @@ test("a deferred refusal that is a library call's validation ladder is named", a
     writeFileSync(
       part,
       "export function segments() {\n" +
-        '  return new Intl.Segmenter("en", { granularity: "sentence" }).segment("hi")\n' +
+        '  return new Intl.DurationFormat("en").format({ seconds: 1 })\n' +
         "}\n",
     );
     const entry = join(dir, "main.mjs");
@@ -126,7 +126,7 @@ test("a deferred refusal that is a library call's validation ladder is named", a
     const warnings = "warnings" in result ? (result.warnings ?? []) : [];
     const deferred = warnings.filter((w) => w.code === "SC6015");
     expect(deferred.map((w) => text.slice(0, w.loc.start).split("\n").length)).toEqual([2]);
-    expect(deferred[0]!.message).toContain("Intl.Segmenter");
+    expect(deferred[0]!.message).toContain("Intl.DurationFormat");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

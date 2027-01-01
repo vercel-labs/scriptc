@@ -42,20 +42,22 @@ async function deferredSites(source: string, file: string) {
   }
 }
 
-const SEGMENTER_TOP =
-  `const seg = new Intl.Segmenter("en", { granularity: "sentence" });\n` +
-  `console.log([...seg.segment("Hello. World.")].length);\n`;
-const SEGMENTER_BODY =
+// Intl.DurationFormat has no lowering, so a statement that constructs one
+// compiles to a throw. (Intl.Segmenter named this case until #5554 implemented
+// it: a supported construct fences nothing, so the warning it once produced
+// here is gone by design.)
+const DEFERRED_TOP = `const fmt = new Intl.DurationFormat("en");\n`;
+const DEFERRED_BODY =
   `function count(): number {\n` +
-  `  const seg = new Intl.Segmenter("en", { granularity: "sentence" });\n` +
-  `  return [...seg.segment("Hello. World.")].length;\n` +
+  `  const fmt = new Intl.DurationFormat("en");\n` +
+  `  return 1;\n` +
   `}\nconsole.log(count());\n`;
 // `new` through a held primitive constructor: the lowering records the
 // statement's SC6015 warning itself.
 const HELD_NEW = `const parse: typeof String = String;\n`;
 
 test("a top-level deferred statement a runtime fence names throws at startup", async () => {
-  const result = await deferredSites(SEGMENTER_TOP, "main.mjs");
+  const result = await deferredSites(DEFERRED_TOP, "main.mjs");
   expect(result.warnings).toEqual([true]);
   expect(result.envelope).toEqual([["deferred", true]]);
 });
@@ -70,7 +72,7 @@ test("a top-level deferred statement the lowering names throws at startup", asyn
 });
 
 test("a deferred statement in a function body runs later, not at startup", async () => {
-  const javascript = await deferredSites(SEGMENTER_BODY, "main.mjs");
+  const javascript = await deferredSites(DEFERRED_BODY, "main.mjs");
   const typescript = await deferredSites(
     `${HELD_NEW}function build(): String {\n  return new parse("7");\n}\nconsole.log(build());\n`,
     "main.ts",

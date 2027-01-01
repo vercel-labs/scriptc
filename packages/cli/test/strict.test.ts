@@ -248,6 +248,52 @@ test("strict mode applies to untyped package code the program compiles", async (
   }
 }, 300_000);
 
+test("strict names the call site of a method-value adapter that must stay dynamic, and stays quiet for a receiver-free closure", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-strict-adapter-"));
+  try {
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      entry,
+      `class Counter {
+  factor = 2;
+  scale(x: number): number { return x * this.factor; }
+}
+const counter = new Counter();
+console.log([1, 2].map(counter.scale).join(","));
+`,
+    );
+    const cache = join(dir, "cache");
+    const outPath = join(dir, process.platform === "win32" ? "program.exe" : "program");
+    // The method value needs its receiver forwarded, so its adapter is genuinely dynamic; strict
+    // names the user's call site, not the generated helper.
+    const dynamic = await cli(["build", entry, "-o", outPath, "--strict"], cache);
+    expect(dynamic.code).toBe(1);
+    expect(dynamic.stderr).toContain("SC6107");
+    expect(dynamic.stderr).toContain("counter.scale (main.ts:6)");
+    expect(dynamic.stderr).not.toContain("method.value");
+    expect(dynamic.stderr).not.toContain("method.receiver");
+
+    // A receiver-free capturing closure needs no dynamic receiver, so its adapter is static and
+    // strict names nothing.
+    const staticEntry = join(dir, "static.ts");
+    await writeFile(
+      staticEntry,
+      `const base = 2;
+const fold = (a: number, b: number): number => a + b + base;
+console.log([1, 2, 3].reduce(fold, 0));
+`,
+    );
+    const staticBuild = await cli(
+      ["build", staticEntry, "-o", join(dir, "static-program"), "--strict"],
+      join(dir, "static-cache"),
+    );
+    expect(staticBuild.code).toBe(0);
+    expect(staticBuild.stderr).not.toContain("SC6107");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 300_000);
+
 test("build --strict fails on a copy, accepts an allow comment, and a cached build fails the same way", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-strict-build-"));
   try {

@@ -68,6 +68,17 @@ export function nativeProgramPartitions(
  * the host reports available. The rest belongs to the compiler, the checker
  * and the rest of the machine. */
 const CODEGEN_MEMORY_SHARE = 0.75;
+/** What a code generation request holds before a lane optimizes anything:
+ * the module text it was given and, when one partition holds more than two
+ * thirds of the function text, that module parsed whole (partition.cpp). The
+ * lane plan is chosen before the helper can know which path it takes, so the
+ * estimate reserves the larger. Measured on the 623 MB native backdrop
+ * module: parsing it and holding the module peaks at 3.66 GB, 5.9x the text,
+ * while the same module split into 64 partitions peaks at 2.59 GB at three
+ * lanes and 3.82 GB at eight. Unoptimized (dev) builds never optimize the
+ * module whole, so their true baseline is lower and this one is
+ * conservative. */
+const MODULE_BASELINE_BYTES_PER_TEXT_BYTE = 5.9;
 /** A partition compile's peak, as a multiple of the bytes of the partition
  * it parses and optimizes; unoptimized partitions are compiled on their own
  * and peak lower. */
@@ -184,8 +195,9 @@ export function nativeCodegenAvailableBytes(
 
 /** The partitions one build compiles at once: its partitions, the host's
  * hardware threads, or as many lanes as the memory available for code
- * generation can give that much peak each, whichever is fewest. A module
- * that stays one partition is optimized as one and compiles on its own. */
+ * generation can give the module baseline plus that much peak each, whichever
+ * is fewest. A module that stays one partition is optimized as one and
+ * compiles on its own. */
 export function nativeCodegenJobs(
   llvmBytes: number,
   partitions: number,
@@ -215,7 +227,11 @@ export function nativeCodegenJobs(
         : OPTIMIZED_PARTITION_OVERHEAD),
     MIN_LANE_BYTES,
   );
-  const fit = Math.floor((availableBytes * CODEGEN_MEMORY_SHARE) / laneBytes);
+  // The module itself is held whatever the lane count, and on a large module
+  // it can be most of the memory: a host whose whole budget it fills runs one
+  // lane rather than five that fit only the lanes.
+  const baselineBytes = llvmBytes * MODULE_BASELINE_BYTES_PER_TEXT_BYTE;
+  const fit = Math.floor((availableBytes * CODEGEN_MEMORY_SHARE - baselineBytes) / laneBytes);
   return Math.max(1, Math.min(parallelism, fit));
 }
 

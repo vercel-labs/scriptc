@@ -184,13 +184,14 @@ test("caps codegen lanes by the memory available", () => {
   // A lane parses and optimizes one of the module's 64 partitions and may
   // hold 16 times its 8 MB, or the 192 MB floor: 2 GB gives every thread a
   // lane; dividing by the thread count instead would model 64 MB lanes and
-  // run a fraction of them.
+  // run a fraction of them. The module itself, held before any lane runs, is
+  // 5.9 times its text (3 GB here), so a host whose budget it fills runs one.
   expect(nativeCodegenJobs(bytes, 64, { availableBytes: 64 * 2 ** 30, parallelism: 8 })).toBe(8);
-  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 2 * 2 ** 30, parallelism: 8 })).toBe(8);
+  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 2 * 2 ** 30, parallelism: 8 })).toBe(1);
   // A few large partitions peak higher: two 256 MB partitions are 4 GB lanes,
   // so a smaller host gives the build fewer of them.
   expect(nativeCodegenJobs(bytes, 2, { availableBytes: 8 * 2 ** 30, parallelism: 8 })).toBe(1);
-  expect(nativeCodegenJobs(bytes, 2, { availableBytes: 16 * 2 ** 30, parallelism: 8 })).toBe(3);
+  expect(nativeCodegenJobs(bytes, 2, { availableBytes: 16 * 2 ** 30, parallelism: 8 })).toBe(2);
   expect(nativeCodegenJobs(bytes, 2, { availableBytes: 64 * 2 ** 30, parallelism: 8 })).toBe(8);
   // An unoptimized build's lanes peak lower, and one partition compiles alone.
   expect(
@@ -199,8 +200,22 @@ test("caps codegen lanes by the memory available", () => {
       parallelism: 8,
       unoptimized: true,
     }),
-  ).toBe(2);
+  ).toBe(1);
   expect(nativeCodegenJobs(bytes, 1, { availableBytes: 64 * 2 ** 30, parallelism: 8 })).toBe(1);
+});
+
+test("reserves the module baseline on the native backdrop module", () => {
+  // The measured module: 623 MB of LLVM text, 64 partitions, 8 threads. Its
+  // text parses into a module of 3.66 GB (5.9x), and the partitioned helper
+  // peaks at 2.59 GB at three lanes and 3.82 GB at eight. A 16 GB Mac (whose
+  // available memory is its physical memory) and an 8 GB host fill eight
+  // lanes; four gigabytes cannot hold the module baseline plus one, so the
+  // build runs one lane there rather than the five lane peaks that fit.
+  const bytes = 623 * 1024 * 1024;
+  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 16 * 2 ** 30, parallelism: 8 })).toBe(8);
+  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 8 * 2 ** 30, parallelism: 8 })).toBe(8);
+  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 4 * 2 ** 30, parallelism: 8 })).toBe(1);
+  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 3 * 2 ** 30, parallelism: 8 })).toBe(1);
 });
 
 test("measures macOS memory by its physical memory", () => {

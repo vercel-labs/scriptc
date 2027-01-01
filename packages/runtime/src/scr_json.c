@@ -14066,8 +14066,37 @@ static void scr_brief_elem(ScrJsonBuf *b, const ScrBytes *bytes, size_t index) {
 /* The "Received" tail's rendering of one value, flat, as util.inspect lays it
  * out at its default depth. Strings go through the string layout above, so
  * quoting, escaping and the 10000-unit cap are the ones errors.js applies. */
+/* A value's [util.inspect.custom] answer, when it has one: printing the
+ * enumerable fields of an object a program redacts there would leak exactly
+ * what the program hides. The inspector's string result is its rendering, as
+ * util.inspect lays it out; any other result leaves the caller to render the
+ * value as before. */
+static bool scr_brief_custom_into(ScrJsonBuf *b, ScrDyn *v, int depth) {
+  if (v->kind != SCR_DYN_OBJ && v->kind != SCR_DYN_ARR && v->kind != SCR_DYN_FUNC) return false;
+  ScrDyn *key = scr_dyn_inspect_custom_symbol();
+  if (key == NULL) return false;
+  ScrDyn *fn = scr_dyn_reflect_get(v, key, v);
+  if (fn == NULL) return false;
+  bool printed = false;
+  if (fn->kind == SCR_DYN_FUNC) {
+    ScrDyn *args[1] = {scr_dyn_new_num((double)depth)};
+    ScrDyn *result = scr_dyn_call(fn, args, 1, "inspect");
+    scr_dyn_release(args[0]);
+    if (result != NULL) {
+      if (result->kind == SCR_DYN_STR) {
+        scr_brief_put(b, result->v.str->data, result->v.str->len);
+        printed = true;
+      }
+      scr_dyn_release(result);
+    }
+  }
+  scr_dyn_release(fn);
+  return printed;
+}
+
 static void scr_brief_into(ScrJsonBuf *b, const ScrDyn *v, int depth) {
   if (scr_brief_full(b)) return;
+  if (scr_brief_custom_into(b, (ScrDyn *)v, depth)) return;
   switch (v->kind) {
   case SCR_DYN_NULL: scr_jb_puts(b, "null"); return;
   case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); return;

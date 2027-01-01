@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/byte-scan-inclusive-bounds.ts"
+ ],
+ "diags": []
+}

@@ -17119,9 +17119,36 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       (headT?.kind === "generator" && headT.async !== true) ||
       classIterable ||
       isJsSourceFile(stmt.getSourceFile());
+    // An async-iterable INTERFACE head (a union carrying one maps to the
+    // checked dynamic, and narrowing it leaves the interface alone) opens its
+    // iterator through the run-time protocol, exactly as an untyped value
+    // does: no class carries the method, so the class route above cannot see
+    // it.
+    const asyncIterableHead =
+      headT?.kind === "object" &&
+      lowerer.checker
+        .getPropertiesOfType(lowerer.typeOf(stmt.expression))
+        .some((property) => ts.symbolName(property).startsWith("__@asyncIterator@"));
+    // An ASYNC generator head reached here is a value whose storage is not a
+    // native capsule: narrowing a union that carried one leaves the declared
+    // type behind, and the union itself lowered to the checked dynamic (the
+    // async-iterable collapse). The checks below read the lowered value, find
+    // the dynamic slot and open the run-time protocol, so the head decides
+    // whether to enter here, not whether the value is a capsule.
+    const asyncGeneratorHead = headT?.kind === "generator" && headT.async === true;
+    // A checked-dynamic head is what a union carrying an async iterable maps
+    // to (type-mapper, the async-iterable collapse): its run-time value may
+    // be an async iterable, and the dynamic loop opens the iterator through
+    // the runtime protocol, so it lowers here instead of being fenced as a
+    // value the loop cannot read.
     if (
       lowerer.ctx.isAsync &&
-      (syncGenerator || h2Stream || isUntypedIterable(lowerer, stmt.expression))
+      (syncGenerator ||
+        h2Stream ||
+        headT?.kind === "dyn" ||
+        asyncGeneratorHead ||
+        asyncIterableHead ||
+        isUntypedIterable(lowerer, stmt.expression))
     ) {
       const iterable = lowerer.lowerExpr(stmt.expression);
       if (iterable.type.kind === "generator" && iterable.type.async)
@@ -17136,6 +17163,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
         (iterable.type.kind === "generator" ||
           h2Stream ||
           classIterable ||
+          asyncIterableHead ||
           isJsSourceFile(stmt.getSourceFile())) &&
         lowerer.dynConvertible(iterable.type)
       )

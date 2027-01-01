@@ -5737,19 +5737,34 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   }
 
   /* listen(), listen(null), listen(cb) and options whose port is null or
-   * an explicit undefined: bind an arbitrary port. The value stays local: a
-   * write through the bag's ordinary setter would replace an accessor the
-   * bag's owner installed for it (a capsule's adopted getter included), and
-   * Node never writes the caller's options object. */
+   * an explicit undefined: bind an arbitrary port. Node writes the port it
+   * picked back into the caller's options before it binds (`options.port = 0`
+   * in net.js), so the caller sees 0 afterwards; the write is an ordinary
+   * assignment rather than a store into the bag's entry, so a setter the
+   * owner installed runs with 0 (a capsule's adopted setter included) and a
+   * property that refuses the write keeps the value it answers. */
   const ScrDyn *o_port = o.port;
   bool port_unset = a0->kind == SCR_DYN_FUNC ||
                     (o_port != NULL && (o_port->kind == SCR_DYN_NULL ||
                                         (o_port->kind == SCR_DYN_UNDEF &&
                                          scr_net_listen_in(bag, "port", 4))));
+  if (port_unset) {
+    ScrStr *port_key = scr_str_new("port", 4);
+    ScrDyn *zero = scr_dyn_new_num(0);
+    scr_dyn_key_set_sloppy((ScrDyn *)bag, port_key, zero);
+    scr_str_release(port_key);
+    scr_dyn_release(zero);
+    if (scr_exc_pending()) {
+      scr_net_listen_bag_drop(&o);
+      scr_dyn_release(made);
+      return;
+    }
+    o_port = scr_dyn_obj_get(bag, "port", 4);
+  }
 
-  if (port_unset || (o_port != NULL && (o_port->kind == SCR_DYN_NUM || o_port->kind == SCR_DYN_STR))) {
+  if (o_port != NULL && (o_port->kind == SCR_DYN_NUM || o_port->kind == SCR_DYN_STR)) {
     double port = 0;
-    if (!port_unset && !scr_net_validate_port_dyn(o_port, "options.port", &port)) {
+    if (!scr_net_validate_port_dyn(o_port, "options.port", &port)) {
       scr_net_listen_bag_drop(&o);
       scr_dyn_release(made);
       return;

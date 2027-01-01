@@ -156,7 +156,7 @@ test.each([
   });
   vi.mocked(emitNativeObject).mockImplementation((options) => {
     writeFileSync(options.outputPath, "object");
-    return { outputs: [options.outputPath], profileMatch: null };
+    return { outputs: [options.outputPath], profileMatch: null, linked: false };
   });
   const cache = new NativeCache(join(directory, "cache"));
   const key = contentDigest("executable link");
@@ -299,7 +299,7 @@ test.each([false, true])(
       expect(emitted).toContain("define i32 @main");
       if (fail) throw new Error("codegen failed");
       writeFileSync(options.outputPath, "new object");
-      return { outputs: [options.outputPath], profileMatch: null };
+      return { outputs: [options.outputPath], profileMatch: null, linked: false };
     });
     const target = MACOS_ARM64_TARGET;
     const toolchain: NativeToolchain = {
@@ -390,7 +390,7 @@ test.skipIf(process.platform === "win32").each([false, true])(
     });
     vi.mocked(emitNativeObject).mockImplementation((options) => {
       writeFileSync(options.outputPath, "object");
-      return { outputs: [options.outputPath], profileMatch: null };
+      return { outputs: [options.outputPath], profileMatch: null, linked: false };
     });
     vi.mocked(openNativeExecutableCache).mockReturnValue(null);
     const links: string[][] = [];
@@ -486,7 +486,7 @@ test.skipIf(process.platform === "win32")(
     vi.mocked(emitNativeObject).mockImplementation((options) => {
       expect(options.profile?.use?.path).toBe(profile);
       writeFileSync(options.outputPath, "object");
-      return { outputs: [options.outputPath], profileMatch: match };
+      return { outputs: [options.outputPath], profileMatch: match, linked: false };
     });
     vi.mocked(openNativeExecutableCache).mockReturnValue(null);
     vi.mocked(execFileSync).mockImplementation((_command, args) => {
@@ -593,7 +593,7 @@ test.skipIf(process.platform === "win32")(
     });
     vi.mocked(emitNativeObject).mockImplementation((options) => {
       writeFileSync(options.outputPath, "object");
-      return { outputs: [options.outputPath], profileMatch: null };
+      return { outputs: [options.outputPath], profileMatch: null, linked: false };
     });
     vi.mocked(openNativeExecutableCache).mockReturnValue(null);
     vi.mocked(execFileSync).mockImplementation((_command, args) => {
@@ -703,7 +703,7 @@ test.skipIf(process.platform === "win32")(
     });
     vi.mocked(emitNativeObject).mockImplementation((options) => {
       writeFileSync(options.outputPath, "object");
-      return { outputs: [options.outputPath], profileMatch: null };
+      return { outputs: [options.outputPath], profileMatch: null, linked: false };
     });
     vi.mocked(openNativeExecutableCache).mockReturnValue(null);
     vi.mocked(execFileSync).mockImplementation((_command, args) => {
@@ -1023,7 +1023,7 @@ test("native wasm32-wasip2 builds wrap the linked module into a component", asyn
   });
   vi.mocked(emitNativeObject).mockImplementation((options) => {
     writeFileSync(options.outputPath, "wasm object");
-    return { outputs: [options.outputPath], profileMatch: null };
+    return { outputs: [options.outputPath], profileMatch: null, linked: false };
   });
   vi.mocked(openNativeExecutableCache).mockReturnValue(null);
   const coreHeader = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);

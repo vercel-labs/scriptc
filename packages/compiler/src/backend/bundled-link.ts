@@ -8,7 +8,7 @@
  * the same executable structure; the plan below mirrors the driver's flags. */
 import type { NativeOptimization } from "./optimization.js";
 import type { RuntimePackSysrootFileId } from "./runtime-pack-core.js";
-import type { NativeTargetSpec } from "./targets.js";
+import { executableNapiBundledArgs, type NativeTargetSpec } from "./targets.js";
 
 /** The lld driver spelling for a target's object format. */
 export type BundledLinkFlavor = "elf" | "macho" | "coff" | "mingw" | "wasm";
@@ -44,14 +44,18 @@ export interface BundledLinkOptions {
   /** Names the link resolves with `-l`; all but the C library and unwinder
    * mean the link needs a system library the pack does not carry. */
   systemLibraries?: readonly string[];
+  /** Export the Node-API ABI (napi_* and node_api_*) for a program that loads
+   * an addon through process.dlopen: the addon leaves those symbols undefined
+   * and the loader resolves them against the executable's dynamic symbol
+   * table. Windows needs no flag, since the addon host marks every definition
+   * `__declspec(dllexport)`. */
+  napi?: boolean;
   /** Frameworks need the macOS SDK's stubs, which a pack does not carry. */
   frameworks?: readonly string[];
   /** An lld symbol-ordering file for the program's start-up functions. */
   symbolOrderingFile?: string;
   /** The PE subsystem a Windows executable names. */
   windowsSubsystem?: "console" | "gui";
-  /** The program loads a Node-API addon: its ABI must stay in the dynamic symbol table. */
-  napi?: boolean;
 }
 
 export interface BundledLinkPlan {
@@ -135,11 +139,12 @@ export function bundledLinkPlan(options: BundledLinkOptions): BundledLinkPlan {
     );
   }
   if (options.profileLayout === true) args.push("-z", "keep-text-section-prefix");
-  // `process.dlopen` resolves napi_*/node_api_* from this executable, exactly as the driver
-  // link's `-Wl,--export-dynamic-symbol` does; lld takes the pattern without the `-Wl,` prefix.
-  if (options.napi === true && !musl) {
-    args.push("--export-dynamic-symbol=napi_*", "--export-dynamic-symbol=node_api_*");
-  }
+  // A program that loads an addon exports that ABI from its dynamic symbol
+  // table even though no program object references it, so --gc-sections does
+  // not drop it: the flags are the driver path's without the `-Wl,` prefix.
+  // A musl link is static and refuses Node-API addons before it gets here.
+  if (options.napi === true && !musl)
+    args.push(...executableNapiBundledArgs(target.platform, options.napi === true));
   if (options.symbolOrderingFile !== undefined)
     args.push(`--symbol-ordering-file=${options.symbolOrderingFile}`, "--no-warn-symbol-ordering");
   if (options.hugeText === true) args.push("-z", "max-page-size=0x200000");
@@ -180,8 +185,9 @@ export function bundledLinkPlan(options: BundledLinkOptions): BundledLinkPlan {
 
 export type BundledLinkerMode = "auto" | "force" | "off";
 
-/** The mode `SCRIPTC_BUNDLED_LINKER` names. Auto links with the helper only
- * when the driver is not installed. */
+/** The mode `SCRIPTC_BUNDLED_LINKER` names. Auto links with the helper when
+ * the runtime pack can serve every file the link names, and keeps a compiler
+ * driver only for links the pack cannot serve. */
 export function bundledLinkerMode(env: NodeJS.ProcessEnv): BundledLinkerMode | null {
   const value = env["SCRIPTC_BUNDLED_LINKER"] ?? "auto";
   if (value === "auto") return "auto";
@@ -190,9 +196,10 @@ export function bundledLinkerMode(env: NodeJS.ProcessEnv): BundledLinkerMode | n
   return null;
 }
 
-/** Whether a link uses the bundled linker. `driverFound` is whether the
- * compiler driver the build would start exists, and `refusal` why a bundled
- * link could not run (null when it can). */
+/** Whether a link uses the bundled linker. `refusal` is why a bundled link
+ * could not run (null when it can). The bundled linker is the default: auto
+ * uses it whenever the pack can serve the link and a compiler driver only for
+ * a link the pack cannot serve. */
 export function useBundledLinker(options: {
   env: NodeJS.ProcessEnv;
   driverFound: boolean;
@@ -273,6 +280,8 @@ function bundledMachOPlan(options: BundledLinkOptions): BundledLinkPlan {
     "-dead_strip",
   ];
   if (options.strip === true) args.push("-S", "-x");
+  // The addon host's napi_* definitions stay exported through -dead_strip.
+  args.push(...executableNapiBundledArgs(target.platform, options.napi === true));
   args.push("-o", options.output, ...options.inputs);
   args.push(file("libSystem.tbd"), file("libcompiler_rt.a"));
   // arm64 images carry an ad-hoc signature; ld64.lld writes one when asked.

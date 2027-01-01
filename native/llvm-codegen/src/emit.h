@@ -52,6 +52,12 @@ struct EmitOptions {
   // "off" (the program's own level) or "light" (the O1 function
   // simplification over the large ones, and nothing more).
   std::string DispatchOpt = "off";
+  // `emit-and-link`: after the outputs are published, link them with the
+  // in-process lld driver this flavor names (link.h's spelling). Empty: emit
+  // only.
+  std::string LinkFlavor;
+  // The link line that follows `--link-flavor <flavor> --`, unchanged.
+  std::vector<std::string> LinkArgs;
 };
 
 std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv);

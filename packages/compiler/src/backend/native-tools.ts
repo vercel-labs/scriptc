@@ -139,10 +139,17 @@ export function emitNativeObject(options: {
   /** Level for the emitter's generated dynamic-dispatch helpers. Sent only
    * when the helper advertises `dispatch-opt`. */
   dispatchOpt?: NativeDispatchOpt;
+  /** Link the published outputs in the same helper call (`emit-and-link`):
+   * the flavor and link line, whose `-o` is the executable to produce. */
+  link?: { flavor: string; args: readonly string[] };
   verified?: NativeHelperVerification;
-}): { outputs: string[]; profileMatch: NativeProfileMatch | null } {
+}): { outputs: string[]; profileMatch: NativeProfileMatch | null; linked: boolean } {
   verifyNativeHelper(options);
   const outputs = nativePartitionPaths(options.outputPath, options.partitions ?? 1);
+  // An installation whose helper predates `emit-and-link` emits only; the
+  // caller runs the link as its own request.
+  const link =
+    options.link === undefined || !helperHasFeature(options, "emit-and-link") ? null : options.link;
   const jobs =
     outputs.length < 2
       ? null
@@ -150,7 +157,7 @@ export function emitNativeObject(options: {
           unoptimized: options.optimization === "dev",
         });
   const stdout = runHelperTool(options.server ?? null, options.executable, [
-    "emit",
+    link === null ? "emit" : "emit-and-link",
     "--input",
     options.inputPath,
     ...outputs.flatMap((output) => ["--output", output]),
@@ -181,11 +188,13 @@ export function emitNativeObject(options: {
       ? []
       : ["--dispatch-opt", options.dispatchOpt]),
     ...nativeProfileHelperArgs(options.profile),
+    ...(link === null ? [] : ["--link-flavor", link.flavor, "--", ...link.args]),
   ]);
   for (const output of outputs) requireNativeArtifact(output);
   return {
     outputs,
     profileMatch: options.profile?.use === undefined ? null : parseNativeProfileMatch(stdout),
+    linked: link !== null,
   };
 }
 

@@ -723,6 +723,9 @@ void scr_promise_fulfill_ref(ScrPromise *p, void *v, void *(*retain)(void *), vo
  * conversion. */
 void scr_promise_fulfill_like(ScrPromise *p, const ScrPromise *src);
 void scr_promise_fulfill_void(ScrPromise *p);
+/* The checked-dynamic tree takes `p` (scr_dyn_new_promise): fulfilled without
+ * a value, before or after, it holds the undefined value. */
+void scr_promise_expect_dyn(ScrPromise *p);
 
 void scr_promise_reject_pending(ScrPromise *p);
 

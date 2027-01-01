@@ -142,6 +142,11 @@ function emitDenseGuard(
       integral = B.tmp();
       B.line(`${integral} = and i1 ${nanIndex.ordered}, ${inRange}`);
     }
+  } else if (proven) {
+    // Proven dense index (loop-versioned or checked-fact asserted): guaranteed
+    // to be a canonical integer in [0, filled), so omit the double round-trip.
+    wide = B.tmp();
+    B.line(`${wide} = fptosi double ${index.name} to i64`);
   } else {
     // freeze keeps NaN/out-of-range conversions from producing poison; the
     // exact round-trip comparison then rejects every value that is not an

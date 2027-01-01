@@ -66,17 +66,28 @@ export function findScalarStringConcats(
 
 /** Snapshot both input strings in source order and transfer their +1 frame
  * ownership into scope-owned slots so later appends to either source local
- * cannot mutate the snapshot. */
+ * cannot mutate the snapshot. Reuses one slot pair per local across speculative
+ * loop copies so a bailout after declaration reads and releases the stored
+ * pointers rather than uninitialized stack slots. */
 export function emitStringConcatSnapshot(
   host: LlvmEmitterContext,
+  localId: string,
   concat: ScalarConcat,
 ): StringConcatSnapshot {
   const B = host.B;
   const left = host.emitExpr(concat.left);
   const right = host.emitExpr(concat.right);
-  const leftSlot = B.slot(),
-    rightSlot = B.slot();
-  B.entryAllocas.push(`${leftSlot} = alloca ptr`, `${rightSlot} = alloca ptr`);
+  const existing = host.stringConcats.get(localId);
+  const leftSlot = existing ? existing.leftSlot : B.slot();
+  const rightSlot = existing ? existing.rightSlot : B.slot();
+  if (!existing) {
+    B.entryAllocas.push(
+      `${leftSlot} = alloca ptr`,
+      `store ptr null, ptr ${leftSlot}`,
+      `${rightSlot} = alloca ptr`,
+      `store ptr null, ptr ${rightSlot}`,
+    );
+  }
   B.line(`store ptr ${left.name}, ptr ${leftSlot}`);
   B.line(`store ptr ${right.name}, ptr ${rightSlot}`);
   host.toFrame(left);

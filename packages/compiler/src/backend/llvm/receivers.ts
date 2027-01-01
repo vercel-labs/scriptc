@@ -143,7 +143,7 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
     return { name: emitStackRecordKeyGet(emitter, e), type: e.type };
   if (e.kind === "unionNarrow") {
     const union = emitter.emitUnionProjection(e.value);
-    emitUnionNarrowGuard(emitter, union.name, e.unionId, e.tag);
+    emitUnionNarrowGuard(emitter, union.name, e.unionId, e.tag, e.uncheckedTag === true);
     return { name: emitter.unionPeek(union.name, e.unionId), type: e.type };
   }
   if ((e.kind === "downcast" || e.kind === "upcast") && e.value.type.kind === "object") {

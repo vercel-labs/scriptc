@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../../index.js";
 import type { IrExpr, IrModule } from "../../ir/ir.js";
+import { takeCustomInspectSubclassVisits } from "./lower-inspect.js";
 
 /** The IR of a one-file program's module. */
 async function lower(source: string): Promise<IrModule> {
@@ -114,4 +115,23 @@ test("a unit-typed read with no effects folds to the constant text", async () =>
     const arg = logArg(await lower(program(body)));
     expect(arg, body).toMatchObject({ kind: "strLit" });
   }
+});
+
+test("a deep hierarchy is walked once, not once per rendered value", async () => {
+  // Twenty classes in a chain, each rendered through util.inspect: the
+  // subclass walk behind the custom-inspect demand answers each class once,
+  // rather than re-walking the tree below every value it is asked about.
+  const depth = 20;
+  const classes = Array.from({ length: depth }, (_, index) => {
+    const parent = index === 0 ? "" : ` extends C${String(index - 1)}`;
+    return `class C${String(index)}${parent} {}
+`;
+  }).join("");
+  const renders = Array.from(
+    { length: depth },
+    (_, index) => `console.log(inspect(new C${String(index)}()));\n`,
+  ).join("");
+  takeCustomInspectSubclassVisits();
+  await lower(`import { inspect } from "node:util";\n${classes}${renders}`);
+  expect(takeCustomInspectSubclassVisits()).toBeLessThanOrEqual(2 * depth);
 });

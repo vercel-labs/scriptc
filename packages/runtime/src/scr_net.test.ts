@@ -50,6 +50,8 @@ test.skipIf(process.platform === "win32")(
       expect(result.stdout).toBe(
         "listen null port writes 0 into the caller's options: ok\n" +
           "listen null port runs the setter and keeps the accessor: ok (writes 1, value 0)\n" +
+          "listen null port reads the port back through its getter: ok\n" +
+          "listen null port refuses a read-only port: ok\n" +
           "a failed post-bind chmod removes the socket file and throws its errno\n" +
           "a successful post-bind chmod listens with Node's mode, and close removes the file\n" +
           "umask 0200 cannot keep the stage directory from binding\n" +

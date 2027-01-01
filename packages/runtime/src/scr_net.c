@@ -5751,7 +5751,10 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   if (port_unset) {
     ScrStr *port_key = scr_str_new("port", 4);
     ScrDyn *zero = scr_dyn_new_num(0);
-    scr_dyn_key_set_sloppy((ScrDyn *)bag, port_key, zero);
+    /* The write Node makes is an assignment, so a member that refuses it
+     * reports the failure: a read-only port raises the TypeError instead of
+     * letting listen fall through to a pipe path the caller also supplied. */
+    scr_dyn_key_set((ScrDyn *)bag, port_key, zero);
     scr_str_release(port_key);
     scr_dyn_release(zero);
     if (scr_exc_pending()) {
@@ -5759,7 +5762,20 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       scr_dyn_release(made);
       return;
     }
-    o_port = scr_dyn_obj_get(bag, "port", 4);
+    /* Read the member back the way the caller's own code reads it: a setter
+     * the write just ran may have changed what its getter answers. */
+    ScrDyn *readback = scr_dyn_option_read(bag, "port", 4);
+    if (scr_exc_pending()) {
+      scr_dyn_release(readback);
+      scr_net_listen_bag_drop(&o);
+      scr_dyn_release(made);
+      return;
+    }
+    if (readback != NULL) {
+      scr_dyn_release(o.port);
+      o.port = readback;
+      o_port = readback;
+    }
   }
 
   if (o_port != NULL && (o_port->kind == SCR_DYN_NUM || o_port->kind == SCR_DYN_STR)) {

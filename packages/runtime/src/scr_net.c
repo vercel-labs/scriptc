@@ -1172,7 +1172,10 @@ static SCR_TL double scr_net_dc_handles[SCR_NET_DC_CHANNELS];
 /* The name as the dyn string scr_dc's entry points take (+1). */
 static ScrDyn *scr_net_dc_name(int index) {
   const char *text = scr_net_dc_names[index];
-  return scr_dyn_new_str(scr_str_new(text, strlen(text)));
+  ScrStr *name = scr_str_new(text, strlen(text));
+  ScrDyn *value = scr_dyn_new_str(name); /* retains the string */
+  scr_str_release(name);
+  return value;
 }
 
 static double scr_net_dc_handle(int index) {

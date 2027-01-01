@@ -5173,11 +5173,13 @@ static void scr_tls_drain(void *tctx) {
      * write parked on the peer's post-handshake records holds its record
      * inside the engine), then the transport's held bytes. */
     if (!t->stepping) (void)mbedtls_ssl_flush_output(&t->ssl);
-    if (!t->holding) return;
+    /* the inner stream says it can take more: whatever the engine parked
+     * goes out through the Duplex now, held bytes first */
+    if (t->held_len > t->held_off) (void)scr_tls_duplex_flush_held(t);
+    return;
   }
   if (t->holding || t->held_len <= t->held_off) return;
-  if (t->dup != NULL) (void)scr_tls_duplex_flush_held(t);
-  else (void)scr_tls_flush_held(t);
+  (void)scr_tls_flush_held(t);
 }
 
 /* The 'secure' event: after a client's secureConnect listeners, as Node
@@ -7785,7 +7787,10 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host, const ScrD
 /* The one spread Node reads tls.connect's options through. */
 static ScrDyn *scr_tls_options_spread(const ScrDyn *opts) {
   ScrDyn *copy = scr_dyn_new_obj();
-  (void)scr_dyn_copy_data_properties(copy, opts);
+  /* the helper answers a retained target: drop that reference, `copy`
+   * itself is the one this call owns */
+  ScrDyn *kept = scr_dyn_copy_data_properties(copy, opts);
+  if (kept != NULL) scr_dyn_release(kept);
   if (scr_exc_pending()) {
     scr_dyn_release(copy);
     return NULL;
@@ -7895,10 +7900,13 @@ ScrNetSocket *scr_tls_connect_args(const ScrDyn *a0, const ScrDyn *a1, const Scr
       if (second->kind == SCR_DYN_STR) scr_dyn_obj_set(record, "host", 4, scr_dyn_retain((ScrDyn *)second));
     }
   }
-  if (record == NULL ||
-      (merge->kind != SCR_DYN_UNDEF &&
-       (scr_dyn_copy_data_properties(record, merge), scr_exc_pending())) ||
-      scr_exc_pending()) {
+  bool merge_failed = false;
+  if (merge->kind != SCR_DYN_UNDEF) {
+    ScrDyn *merged = scr_dyn_copy_data_properties(record, merge);
+    if (merged != NULL) scr_dyn_release(merged); /* the retained answer */
+    merge_failed = scr_exc_pending();
+  }
+  if (record == NULL || merge_failed || scr_exc_pending()) {
     scr_dyn_release(record);
     scr_closure_release(cb);
     return NULL;

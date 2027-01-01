@@ -138,12 +138,16 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
       continue;
     }
 
-    // Reference fields must be written by the constructor alone: a node
-    // that can be rewired after construction can gain a second owner.
-    for (const field of def.fields) {
-      if (!reach.mentions(field.type, name)) continue;
-      if (immutable?.classField(name, field.name) !== true)
-        reject(`field ${field.name} is written after construction`);
+    const explicit = def.singleOwner === true;
+    // Reference fields must be written by the constructor alone on unmarked
+    // classes: a node that can be rewired after construction can gain a second
+    // owner unless LinearUse verifies explicit single-owner moves and takes.
+    if (!explicit) {
+      for (const field of def.fields) {
+        if (!reach.mentions(field.type, name)) continue;
+        if (immutable?.classField(name, field.name) !== true)
+          reject(`field ${field.name} is written after construction`);
+      }
     }
 
     // Only a constructor that never lets `this` out can be a node: every
@@ -173,7 +177,7 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
         reject(`${slot.where} boxes it in a union that can reach a cycle`);
         continue;
       }
-      if (!treeSlot(slot, name))
+      if (!treeSlot(slot, name, explicit))
         reject(`${slot.where} lets a reference escape the tree discipline`);
     }
     if (reasons.length > 0) {
@@ -185,7 +189,7 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
     // A function none of whose slots mentions the class has no tree local,
     // no tree result and no expression that holds a node, which is where
     // the linear-use check of a function returns before it looks further.
-    const check = new LinearUse(name, reach, functions, facts);
+    const check = new LinearUse(name, reach, functions, facts, explicit);
     for (const fn of mentioned().functions.get(name) ?? []) check.function(fn);
     for (const why of check.reasons()) reject(why);
     finish();
@@ -211,7 +215,7 @@ interface TypeSlot {
   owner?: string;
 }
 
-function treeSlot(slot: TypeSlot, name: string): boolean {
+function treeSlot(slot: TypeSlot, name: string, explicit = false): boolean {
   switch (slot.slot) {
     // Values in flight: parameters arrive owned or borrowed, locals hold an
     // owner for their scope, and a result leaves through a move.
@@ -220,12 +224,13 @@ function treeSlot(slot: TypeSlot, name: string): boolean {
     case "local":
     case "result":
       return true;
-    // Only the class's own fields may point at its nodes. Another class or
-    // record field would be a second owner the destroy walk cannot follow
-    // (it walks one shape), so the class stays counted.
+    // Only the class's own fields may point at its nodes on unmarked classes.
+    // Explicit singleOwner classes may also be owned by a record field (e.g. a
+    // tree root wrapper) whose transfers LinearUse verifies via recordSet/take.
     case "classField":
       return slot.owner === name;
     case "recordField":
+      return explicit;
     case "global":
     case "capture":
       return false;
@@ -380,8 +385,9 @@ function constructorEscaped(fn: IrFunction, thisId: string, baseCtor: string | n
 type Provenance = "fresh" | "owned" | "borrowed" | "view" | "pending" | "none";
 
 /** What a local holds. `pending` is a constructor parameter: the call that
- * created the object owns it until the body stores it in a field. */
-type LocalState = "owned" | "borrowed" | "pending" | "moved";
+ * created the object owns it until the body stores it in a field.
+ * `invalidated` is a borrow whose owner may have been overwritten or taken. */
+type LocalState = "owned" | "borrowed" | "pending" | "moved" | "invalidated";
 
 const MAX_REASONS = 4;
 
@@ -402,6 +408,7 @@ class LinearUse {
     private readonly reach: MentionedClasses,
     private readonly functions: ReadonlyMap<string, IrFunction>,
     private readonly facts: TreeClassFacts,
+    private readonly explicit = false,
   ) {}
 
   reasons(): readonly string[] {
@@ -446,6 +453,16 @@ class LinearUse {
     return null;
   }
 
+  /** On explicit single-owner classes whose fields can be overwritten or taken
+   * outside constructors, any mutation that may destroy or replace a tree
+   * field invalidates all live unretained borrows in `state`. */
+  private invalidateBorrows(state: Map<string, LocalState>): void {
+    if (!this.explicit) return;
+    for (const [id, st] of state) {
+      if (st === "borrowed" && id !== this.ctorThis) state.set(id, "invalidated");
+    }
+  }
+
   private tree(type: IrType): boolean {
     return this.reach.mentions(type, this.cls);
   }
@@ -479,10 +496,12 @@ class LinearUse {
     const ctorThis = fn.name === `%${this.cls}.constructor` ? fn.params[0]?.localId : undefined;
     this.ctorThis = ctorThis;
     // A tree local that a later assignment could rebind needs the store
-    // path the lowering does not have; parameters are the exception, since
-    // their binding never changes.
-    for (const local of this.treeLocals.values())
-      if (!params.has(local.id) && local.mutable) this.fail(`local ${local.id} is rebound`);
+    // path the lowering does not have on unmarked classes; explicit singleOwner
+    // classes verify each assignment in statement("assign") below.
+    if (!this.explicit) {
+      for (const local of this.treeLocals.values())
+        if (!params.has(local.id) && local.mutable) this.fail(`local ${local.id} is rebound`);
+    }
     const state = new Map<string, LocalState>();
     const borrowedParams = this.facts.borrowed.get(fn.name);
     for (const [index, param] of fn.params.entries()) {
@@ -527,6 +546,20 @@ class LinearUse {
         }
         if (stmt.init === null)
           return this.fail(`local ${stmt.localId} is declared without a value`) !== null;
+        if (this.explicit) {
+          const borrowRoot =
+            stmt.init.kind === "varRef"
+              ? stmt.init
+              : (stmt.init.kind === "unionNarrow" || stmt.init.kind === "unionWrap") &&
+                  stmt.init.value.kind === "varRef"
+                ? stmt.init.value
+                : null;
+          if (borrowRoot !== null && state.get(borrowRoot.localId) === "borrowed") {
+            this.borrow(stmt.localId);
+            state.set(stmt.localId, "borrowed");
+            return true;
+          }
+        }
         const provenance = this.expr(stmt.init, "move", state);
         if (provenance === null) return false;
         if (provenance === "view")
@@ -542,8 +575,26 @@ class LinearUse {
         return true;
       }
       case "assign": {
-        if (this.treeLocals.has(stmt.localId) || this.tree(stmt.value.type))
-          return this.fail("a tree local is assigned a second value") !== null;
+        if (this.treeLocals.has(stmt.localId) || this.tree(stmt.value.type)) {
+          if (!this.explicit) return this.fail("a tree local is assigned a second value") !== null;
+          const cur = state.get(stmt.localId);
+          if (cur === "borrowed" || cur === "invalidated") {
+            const prov = this.expr(stmt.value, "borrow", state);
+            if (prov === null) return false;
+            if (prov !== "borrowed" && prov !== "none")
+              return (
+                this.fail(`borrowed local ${stmt.localId} is assigned an owned value`) !== null
+              );
+            state.set(stmt.localId, "borrowed");
+            return true;
+          }
+          const prov = this.expr(stmt.value, "move", state);
+          if (prov === null) return false;
+          if (this.unowned(prov))
+            return this.fail(`local ${stmt.localId} aliases a node it does not own`) !== null;
+          state.set(stmt.localId, "owned");
+          return true;
+        }
         return this.expr(stmt.value, "borrow", state) !== null;
       }
       case "exprStmt": {
@@ -559,8 +610,19 @@ class LinearUse {
         if (!this.borrowOnly(stmt.cond, state)) return false;
         const then = new Map(state);
         if (!this.statements(stmt.then, then)) return false;
-        const otherwise = stmt.else_ === null ? state : new Map(state);
+        const thenEnds = this.explicit && stmtsTerminate(stmt.then);
+        const otherwise = stmt.else_ === null ? new Map(state) : new Map(state);
         if (stmt.else_ !== null && !this.statements(stmt.else_, otherwise)) return false;
+        const elseEnds = this.explicit && stmt.else_ !== null && stmtsTerminate(stmt.else_);
+        if (thenEnds && elseEnds) return true;
+        if (thenEnds) {
+          for (const [id] of state) state.set(id, otherwise.get(id) ?? state.get(id)!);
+          return true;
+        }
+        if (elseEnds) {
+          for (const [id] of state) state.set(id, then.get(id) ?? state.get(id)!);
+          return true;
+        }
         return this.join(state, then, otherwise);
       }
       case "block":
@@ -612,6 +674,7 @@ class LinearUse {
           return (
             this.fail(`field ${stmt.field} takes a node from a field it does not own`) !== null
           );
+        this.invalidateBorrows(state);
         return true;
       }
       case "return": {
@@ -633,7 +696,23 @@ class LinearUse {
         // unwind. Keep the class counted instead.
         if (this.holdsTree(stmt)) return this.fail("a try statement holds one") !== null;
         return true;
-      case "recordSet":
+      case "recordSet": {
+        if (this.explicit) {
+          if (!this.expr(stmt.obj, "borrow", state)) return false;
+          if (!this.tree(stmt.value.type)) return this.expr(stmt.value, "borrow", state) !== null;
+          const provenance = this.expr(stmt.value, "move", state);
+          if (provenance === null) return false;
+          if (this.unowned(provenance))
+            return (
+              this.fail(`record field ${stmt.field} takes a node from a field it does not own`) !==
+              null
+            );
+          this.invalidateBorrows(state);
+          return true;
+        }
+        if (this.holdsTree(stmt)) return this.fail(`a ${stmt.kind} holds one`) !== null;
+        return true;
+      }
       case "recordKeySet":
       case "recordKeyDelete":
       case "arraySet":
@@ -687,6 +766,10 @@ class LinearUse {
       case "varRef": {
         if (!this.tree(expr.type)) return "none";
         const held = state.get(expr.localId);
+        if (held === "invalidated")
+          return this.fail(
+            `borrowed local ${expr.localId} is used after a field write or take may have replaced its owner`,
+          );
         if (held === undefined || held === "moved")
           return this.fail(`local ${expr.localId} is used after it was moved`);
         // A pending constructor argument is owned by the object under
@@ -724,6 +807,11 @@ class LinearUse {
         const consumes = expr.args.some((arg) => this.tree(arg.type));
         if (!this.tree(expr.type) && !consumes) {
           for (const arg of expr.args) if (!this.borrowOnly(arg, state)) return null;
+          if (
+            this.explicit &&
+            expr.args.some((arg) => arg.type.kind === "record" || arg.type.kind === "object")
+          )
+            this.invalidateBorrows(state);
           return "none";
         }
         const callee = this.functions.get(expr.callee);
@@ -734,8 +822,27 @@ class LinearUse {
         if (this.tree(expr.type) && this.facts.borrowedReturns?.has(expr.callee) === true)
           return this.fail(`callee ${expr.callee} lends the node it returns`);
         const borrowed = this.facts.borrowed.get(expr.callee);
+        let sawView = false;
         for (let i = 0; i < expr.args.length; i++) {
           const arg = expr.args[i]!;
+          if (
+            this.explicit &&
+            sawView &&
+            arg.kind !== "varRef" &&
+            arg.kind !== "numLit" &&
+            arg.kind !== "boolLit" &&
+            arg.kind !== "strLit"
+          ) {
+            // A later call or take argument could overwrite the slot behind an
+            // earlier view argument before the callee runs.
+            if (
+              arg.kind === "call" ||
+              ((arg.kind === "fieldGet" || arg.kind === "recordGet") && arg.take === true)
+            )
+              return this.fail(
+                `callee ${expr.callee} mixes a borrowed view with a later mutating argument`,
+              );
+          }
           if (!this.tree(arg.type)) {
             if (!this.borrowOnly(arg, state)) return null;
             continue;
@@ -745,7 +852,16 @@ class LinearUse {
           if (provenance === null) return null;
           if (!borrows && this.unowned(provenance))
             return this.fail(`callee ${expr.callee} consumes a node that comes from a field`);
+          if (borrows && provenance === "view") sawView = true;
         }
+        if (
+          this.explicit &&
+          expr.args.some(
+            (arg, i) =>
+              arg.type.kind === "record" || (this.tree(arg.type) && borrowed?.has(i) !== true),
+          )
+        )
+          this.invalidateBorrows(state);
         return this.tree(expr.type) ? "fresh" : "none";
       }
       case "fieldGet": {
@@ -758,6 +874,10 @@ class LinearUse {
           through = provenance;
         } else if (!this.borrowOnly(expr.obj, state)) return null;
         if (!this.tree(expr.type)) return "none";
+        if (this.explicit && expr.take === true) {
+          this.invalidateBorrows(state);
+          return "fresh";
+        }
         // A field of a borrowed node is a borrow too; a field of an owner
         // this function holds is only a view of it. The constructor's `this`
         // is borrowed from its caller, but its fields are the new object's
@@ -765,6 +885,57 @@ class LinearUse {
         // `this` is a view that must not be copied (a later store could
         // release the node it names).
         return through === "borrowed" && !this.throughThis(expr.obj) ? "borrowed" : "view";
+      }
+      case "recordGet": {
+        if (!this.explicit) {
+          return this.holdsTree(expr) ? this.fail(`a ${expr.kind} expression holds one`) : "none";
+        }
+        if (!this.borrowOnly(expr.obj, state)) return null;
+        if (!this.tree(expr.type)) return "none";
+        if (expr.take === true) {
+          this.invalidateBorrows(state);
+          return "fresh";
+        }
+        // A non-take read of a mutable record field is a view of that slot,
+        // never a long-lived borrow: replacing the field destroys the node.
+        return "view";
+      }
+      case "recordLit": {
+        if (!this.explicit) {
+          return this.holdsTree(expr) ? this.fail(`a ${expr.kind} expression holds one`) : "none";
+        }
+        for (const f of expr.fields) {
+          if (!this.tree(f.value.type)) {
+            if (!this.borrowOnly(f.value, state)) return null;
+            continue;
+          }
+          const prov = this.expr(f.value, "move", state);
+          if (prov === null) return null;
+          if (this.unowned(prov))
+            return this.fail(`record field ${f.name} takes a node it does not own`);
+        }
+        return "none";
+      }
+      case "ternary": {
+        if (!this.explicit) {
+          return this.holdsTree(expr) ? this.fail(`a ${expr.kind} expression holds one`) : "none";
+        }
+        if (!this.borrowOnly(expr.cond, state)) return null;
+        const leftState = new Map(state);
+        const rightState = new Map(state);
+        const lp = this.expr(expr.then, mode, leftState);
+        if (lp === null) return null;
+        const rp = this.expr(expr.else_, mode, rightState);
+        if (rp === null) return null;
+        if (!this.join(state, leftState, rightState)) return null;
+        if (!this.tree(expr.type)) return "none";
+        if (lp === "view" || rp === "view") return "view";
+        if (lp === "borrowed" || rp === "borrowed")
+          return lp === "fresh" || lp === "owned" || rp === "fresh" || rp === "owned"
+            ? this.fail("ternary mixes owned and borrowed nodes")
+            : "borrowed";
+        if (lp === "none" && rp === "none") return "none";
+        return "fresh";
       }
       // Wrappers that move no ownership: unboxing, narrowing, upcasts and
       // the tag test of a nullable slot.
@@ -782,6 +953,9 @@ class LinearUse {
       case "logical":
         if (!this.borrowOnly(expr.left, state) || !this.borrowOnly(expr.right, state)) return null;
         return "none";
+      case "unary":
+        if (this.tree(expr.type)) return this.fail("a unary operator produces it");
+        return this.borrowOnly(expr.operand, state) ? "none" : null;
       case "bin":
         if (this.tree(expr.type)) return this.fail("an operator produces it");
         if (!this.borrowOnly(expr.left, state) || !this.borrowOnly(expr.right, state)) return null;
@@ -834,6 +1008,20 @@ class LinearUse {
 }
 
 const NO_TYPE: IrType = { kind: "void" };
+
+/** Whether every control-flow path through `stmts` terminates without
+ * falling through (return, throw, break, continue, or an if/else whose both
+ * branches terminate). */
+function stmtsTerminate(stmts: readonly IrStmt[]): boolean {
+  for (const s of stmts) {
+    if (s.kind === "return" || s.kind === "throw" || s.kind === "break" || s.kind === "continue")
+      return true;
+    if (s.kind === "block" && stmtsTerminate(s.body)) return true;
+    if (s.kind === "if" && s.else_ !== null && stmtsTerminate(s.then) && stmtsTerminate(s.else_))
+      return true;
+  }
+  return false;
+}
 
 /** Every kind of the IR's statement union, which is the only list of them:
  * the traversal walks anything else as an expression, so a statement kind

@@ -167,6 +167,7 @@ export function unwindAbiFunctions(
   // passed to the runtime) reach ANY_FUNCTION, which reaches every function
   // a value can hold.
   const throws = new Set<string>();
+  let hasTryCatch = false;
   const callers = new Map<string, string[]>();
   const callees = new Map<string, string[]>();
   const edge = (from: string, to: string): void => {
@@ -219,6 +220,7 @@ export function unwindAbiFunctions(
       stmt: (s: IrStmt) => {
         const kind = s.kind as string;
         if (kind === "throw" || kind === "rethrow") throws.add(fn.name);
+        if (kind === "tryCatch") hasTryCatch = true;
         eachStringField(s, noteName);
         return true;
       },
@@ -249,7 +251,9 @@ export function unwindAbiFunctions(
       level = next;
     }
     for (const name of near) blocked.add(name);
-    for (const name of recursiveFunctions(callees)) blocked.add(name);
+    if (hasTryCatch) {
+      for (const name of recursiveFunctions(callees)) blocked.add(name);
+    }
   }
   const result = new Set<string>();
   for (const fn of mod.functions) {

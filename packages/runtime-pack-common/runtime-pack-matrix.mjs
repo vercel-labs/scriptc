@@ -380,6 +380,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_test.c", "nodeTest"],
   ["scr_tls_ca.c", "tlsCaEffective"],
   ["scr_tls.c", "tlsEffective"],
+  // The ML-KEM half of TLS 1.3's X25519MLKEM768 group, over the vendored
+  // mlkem-native archive.
+  ["scr_tls_hybrid.c", "tlsEffective"],
   ["scr_cipher.c", "cipher"],
   ["scr_ecdh.c", "ecdh"],
   ["scr_dh.c", "dh"],
@@ -982,8 +985,8 @@ export function createRuntimePackMatrix({
     { id: "icu", predicate: "intl" },
     { id: "mbedtls", predicate: any("tlsEffective", "cipher", "ecdh", "dh", "pki") },
     // ML-KEM (mlkem-native): the post-quantum KEM surfaces of node:crypto
-    // and WebCrypto.
-    { id: "mlkem", predicate: "mlkem" },
+    // and WebCrypto, and the ML-KEM half of TLS 1.3's X25519MLKEM768 group.
+    { id: "mlkem", predicate: any("mlkem", "tlsEffective") },
     { id: "sqlite", predicate: "sqlite" },
   ];
   const matrix = withLibraryRuntimeFlavors(

@@ -139,6 +139,7 @@ import {
   type IntegerRanges,
 } from "../../ir/integer-ranges.js";
 import { unshareNodes } from "../../ir/unshare.js";
+import { rewriteSelfTailCalls } from "../../ir/tail-calls.js";
 import { rollLiteralTables } from "../../ir/literal-tables.js";
 import { runPairedWhileLoopsAsFor } from "../../ir/paired-while-loops.js";
 import { copyStableCaptures } from "../../ir/capture-values.js";
@@ -227,7 +228,11 @@ import {
   mangleWrapper,
   mangleBorrowingWrapper,
 } from "../mangle.js";
-import { analyzeCallLifetimes, type CallLifetimes } from "./call-lifetimes.js";
+import {
+  analyzeCallLifetimes,
+  stripSingleOwnerBorrowedParams,
+  type CallLifetimes,
+} from "./call-lifetimes.js";
 import {
   stackObjectStruct,
   type StackObjectField,
@@ -458,6 +463,7 @@ import {
 } from "./record-views.js";
 import { LlvmUnsupportedError, anchorRefusal } from "./unsupported.js";
 import { singleOwnerErrors } from "./single-owner.js";
+import { denseArrayKey } from "./dense-array-loops.js";
 import { LlWalkers } from "./walkers.js";
 import {
   isObjectArm,
@@ -627,6 +633,9 @@ export interface LlvmTargetOptions {
    * (what the emitter tests read bodies from) sets it so a test sees the body
    * it asked for; every real build folds. */
   noBodyFold?: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time with explicit trap assertions instead of eliding checks. */
+  verifyCheckedFacts?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
   /** The target's LLVM data layout, which the module header names so a
@@ -906,7 +915,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // lowered in memory or read back from its serialized form.
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
-  const rolled = rollLiteralTables(unshareNodes(input));
+  const rolled = rewriteSelfTailCalls(rollLiteralTables(unshareNodes(input)));
   // Each proof selectInt32Arrays asks for analyzes a marked module; the
   // emitter of the module it returns reuses the last one. A proof that
   // revised functions analyzed the module of the functions it ended with.
@@ -1754,26 +1763,38 @@ export class LlEmitter {
     if (arr.kind === "varRef") {
       const length = this.constLengthParams.get(arr.localId);
       if (length !== undefined) {
-        if (
-          index.kind === "numLit" &&
-          Number.isInteger(index.value) &&
-          index.value >= 0 &&
-          index.value < length
-        )
-          return true;
+        if (index.kind === "numLit") {
+          if (
+            index.type.kind === "f64" &&
+            Number.isInteger(index.value) &&
+            index.value >= 0 &&
+            index.value < length
+          ) {
+            return true;
+          }
+          if (
+            (index.type.kind === "i64" || index.type.kind === "u64") &&
+            index.spelling !== undefined &&
+            /^-?(?:0|[1-9][0-9]*)$/.test(index.spelling)
+          ) {
+            const exact = BigInt(index.spelling);
+            if (Number(exact) === index.value && exact >= 0n && exact < BigInt(length)) return true;
+          }
+        }
         const range = this.integerRanges.get(index);
         if (range !== null && range !== undefined && range.min >= 0 && range.max < length)
           return true;
       }
     }
     const loop = LOOPS.of(this).denseLoop;
+    if (loop === null) return false;
+    const key = denseArrayKey(arr, loop.nativeInt !== null);
     return (
-      loop !== null &&
-      arr.kind === "varRef" &&
-      loop.arrays.has(arr.localId) &&
+      key !== null &&
+      loop.arrays.has(key) &&
       index.kind === "varRef" &&
       (index.localId === loop.counter || index.localId === loop.pair?.high) &&
-      this.integerLoopBindings.has(index.localId)
+      (this.integerLoopBindings.has(index.localId) || loop.nativeInt !== null)
     );
   }
 
@@ -1843,6 +1864,9 @@ export class LlEmitter {
   readonly targetTriple: string;
   /** Emitted functions carry `sanitize_address` (LlvmTargetOptions). */
   readonly sanitizeAttributes: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time instead of eliding checks. */
+  readonly verifyCheckedFacts: boolean;
   /** LlvmTargetOptions.cpuDispatch, where it applies. */
   readonly cpuDispatch: boolean;
   /** LlvmTargetOptions.cpuCopyFunctions. */
@@ -2350,6 +2374,9 @@ export class LlEmitter {
   /** Locals initialized from `a[i]` in one of those loops: they take the
    * iteration's piece (or keep it as a byte span when deferred). */
   indexedSplitPieces = new Set<string>();
+  /** Cached `const n = a.length` declarations whose only uses are accepted
+   * indexed split loop bounds (skipped to avoid an extra scan). */
+  unusedSplitLengthDecls = new Set<IrStmt>();
   /** The piece the enclosing indexed split loop is serving, owned by the
    * iteration's local scope. */
   currentSplitPiece: string | null = null;
@@ -2875,6 +2902,7 @@ export class LlEmitter {
     this.targetCpu = options.targetCpu;
     this.targetTriple = options.targetTriple ?? "";
     this.sanitizeAttributes = options.sanitizeAttributes !== false;
+    this.verifyCheckedFacts = options.verifyCheckedFacts === true;
     const copyable =
       !this.wasi &&
       mod.lib === undefined &&
@@ -3130,6 +3158,7 @@ export class LlEmitter {
       },
       (wrap) => this.borrowableNullableWrap(wrap) === "ref",
     );
+    stripSingleOwnerBorrowedParams(mod, this.callLifetimes);
     if (this.stackObjects) this.frameEscapes = analyzeFrameEscapes(this.mod);
     if (this.debug === null) {
       const strings = findLentStringParameters(this.fnByName, this.callLifetimes);
@@ -3591,10 +3620,14 @@ export class LlEmitter {
       for (const name of plan.classes) this.classMeta.get(name)!.tree = true;
       this.treeMoves = plan.classes.size > 0 ? new Set(plan.moves) : null;
       this.treeBorrows = plan.classes.size > 0 ? new Map(plan.borrows) : null;
-      // A class the program marked `implements SingleOwner` asked for this
-      // layout, so a rejection is an error here rather than the silent
-      // counted fallback an unmarked class gets (SC7010).
-      const marked = (mod.contracts?.singleOwner ?? []).filter((name) => plan.rejected.has(name));
+      // A class the program marked `implements SingleOwner` or `singleOwner: true`
+      // asked for this layout, so a rejection is an error here rather than the
+      // silent counted fallback an unmarked class gets (SC7010).
+      const markedNames = new Set([
+        ...(mod.contracts?.singleOwner ?? []),
+        ...(mod.classes ?? []).filter((c) => c.singleOwner === true).map((c) => c.name),
+      ]);
+      const marked = [...markedNames].filter((name) => plan.rejected.has(name));
       if (marked.length > 0) {
         const broken = singleOwnerErrors(mod, marked, plan.rejected);
         if (broken[0] !== undefined) throw broken[0];
@@ -7505,7 +7538,7 @@ export class LlEmitter {
     layout: EnvironmentLayout,
     closure: string,
     index: number,
-  ): { ptr: string; type: "ptr" | "double" | "i8" } {
+  ): { ptr: string; type: "ptr" | "double" | "i64" | "i8" } {
     const slot = layout.slots[index]!;
     if (slot.kind === "box")
       throw new InternalCompilerError("llvm emitter bug: a boxed capture has no value slot");
@@ -7571,6 +7604,10 @@ export class LlEmitter {
     const value = this.emitExpr(read);
     if (slot.type === "double") {
       B.line(`store double ${value.name}, ptr ${slot.ptr}`);
+      return;
+    }
+    if (slot.type === "i64") {
+      B.line(`store i64 ${value.name}, ptr ${slot.ptr}`);
       return;
     }
     const byte = B.tmp();
@@ -9248,7 +9285,7 @@ export class LlEmitter {
 
   /** A snapshot the current statement frames own (+1), or an immortal
    * value: it stays valid after its container releases the same string. */
-  private ownsSnapshot(name: string): boolean {
+  ownsSnapshot(name: string): boolean {
     return (
       this.isImmortal(name) || this.frames.some((f) => f.some((v) => v.name === name && !v.slot))
     );
@@ -10262,8 +10299,13 @@ export class LlEmitter {
         if (!isUnitType(value.value.type)) this.emitExpr(value.value);
         next = "null";
       }
-    } else if (value.kind === "varRef" && !this.canBorrowReceiver(value)) {
-      next = this.unionToNullable(this.emitExpr(value).name, nullable);
+    } else if (
+      this.isTreeValue(value.type) ||
+      (value.kind === "varRef" && !this.canBorrowReceiver(value))
+    ) {
+      const moved = this.emitExpr(value);
+      if (this.isTreeValue(value.type)) this.toHeap(moved);
+      next = this.unionToNullable(moved.name, nullable);
     } else {
       next = this.unionToNullable(this.emitUnionProjection(value).name, nullable);
     }

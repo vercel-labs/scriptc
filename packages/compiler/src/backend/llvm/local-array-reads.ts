@@ -17,7 +17,8 @@ import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { ReferenceEffects } from "./reference-effects.js";
 import { SCR_ARR_FIELD, loadArrCount, scrArrStateAt } from "./common.js";
 import { indexInteger } from "./integer-values.js";
-import { READ_FALLBACK } from "./dense-array-access.js";
+import { indexAsDouble, READ_FALLBACK } from "./dense-array-access.js";
+import { emitDenseBoundsFactGuard } from "./narrow-guards.js";
 import { emitPointerRetype, pointerRetypeSteps } from "./pointer-retype.js";
 import { compactRefLoadLines } from "./classes.js";
 
@@ -716,10 +717,19 @@ export function emitBorrowedArrayRead(
     }
   }
   const array = host.emitStableReceiver(read.arr, [read.index]);
+  const inBounds = read.inBounds === true;
   const loopIndex = host.emitIntegerLoopIndex(read.index);
-  if (loopIndex !== null && host.provenDenseIndex(read.arr, read.index)) {
-    // In a dense array loop's fast copy, the entry test proved the counter
-    // below the array's hole-free prefix: the slot holds a present value.
+  if (loopIndex !== null && (inBounds || host.provenDenseIndex(read.arr, read.index))) {
+    if (inBounds && host.verifyCheckedFacts) {
+      let wide = loopIndex;
+      if (host.sizeType !== "i64") {
+        wide = B.tmp();
+        B.line(`${wide} = zext ${host.sizeType} ${loopIndex} to i64`);
+      }
+      emitDenseBoundsFactGuard(host, array.name, { name: wide, type: { kind: "i64" } }, read.index);
+    }
+    // In a dense array loop's fast copy (or a frontend-asserted in-bounds
+    // read), the index is proven below the array's hole-free prefix.
     const dataPtr = B.tmp(),
       data = B.tmp(),
       valuePtr = B.tmp(),
@@ -751,6 +761,9 @@ export function emitBorrowedArrayRead(
     return;
   }
   const index = host.emitExpr(read.index);
+  if (inBounds && host.verifyCheckedFacts) {
+    emitDenseBoundsFactGuard(host, array.name, index, read.index);
+  }
   // A proven integer index (an int32 local, say), or a wide view exact at
   // every index below the capacity, needs no double round-trip; a negative
   // one compares above the capacity as unsigned.
@@ -779,7 +792,7 @@ export function emitBorrowedArrayRead(
   // The fallback only reads the array (a hole or an out-of-range index
   // traps), so loops keep the array's header loads hoisted past it.
   B.line(
-    `${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})${READ_FALLBACK}`,
+    `${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${indexAsDouble(host, index)})${READ_FALLBACK}`,
   );
   host.guardRetargetedElem(value, elem);
   B.line(`store ptr ${value}, ptr ${slot}`);
@@ -895,26 +908,29 @@ export function emitLocalArrayRead(
       const state = B.tmp(),
         found = B.tmp();
       host.declare(`declare double @scr_arr_state(ptr, double)`);
+      const idxF64 = indexAsDouble(host, index);
       B.line(
-        `${state} = call double @scr_arr_state(ptr ${array.name}, double ${index.name})${READ_FALLBACK}`,
+        `${state} = call double @scr_arr_state(ptr ${array.name}, double ${idxF64})${READ_FALLBACK}`,
       );
       B.line(`${found} = fcmp oeq double ${state}, 1.0`);
       B.condBr(found, present, no);
       B.startBlock(present);
       const value = B.tmp();
       host.declare("declare ptr @scr_arr_borrow_ref(ptr, double)");
-      B.line(`${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(`${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${idxF64})`);
       store(value);
     } else if (host.retargetedView(arrayElem) !== undefined) {
       // A shared array's present slot may hold NULL (a unit arm a union
       // view stored): the slot's state decides presence, and the element
       // check rejects the NULL instead of reading it as missing.
-      emitPresentSlotRead(host, array.name, index.name, present, no, store);
+      emitPresentSlotRead(host, array.name, indexAsDouble(host, index), present, no, store);
     } else {
       host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
       const value = B.tmp(),
         found = B.tmp();
-      B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(
+        `${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${indexAsDouble(host, index)})`,
+      );
       B.line(`${found} = icmp ne ptr ${value}, null`);
       B.condBr(found, present, no);
       B.startBlock(present);

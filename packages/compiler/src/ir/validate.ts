@@ -156,7 +156,17 @@ function validateNativeIntLiteral(
   const low = kind === "i64" ? -(2n ** 63n) : 0n;
   const high = kind === "i64" ? 2n ** 63n - 1n : 2n ** 64n - 1n;
   if (exact < low || exact > high) err(`${kind} literal ${spelling} is out of range`, loc);
-  if (!Number.isFinite(value)) err(`${kind} literal value must be a finite number`, loc);
+  if (!Number.isFinite(value)) {
+    err(`${kind} literal value must be a finite number`, loc);
+  } else {
+    const expected = Number(exact);
+    if (value !== expected || Object.is(value, -0)) {
+      err(
+        `${kind} literal value ${value} disagrees with spelling ${JSON.stringify(spelling)}`,
+        loc,
+      );
+    }
+  }
 }
 
 /** The arrIntrinsic methods an `i64`/`u64` element array supports: the raw
@@ -1311,6 +1321,13 @@ function validateFunction(
     }
   }
 
+  const expectArrayIndex = (expr: IrExpr, what: string) => {
+    const k = expr.type.kind;
+    if (k !== "f64" && k !== "i64" && k !== "u64") {
+      err(`${what}: expected f64, i64, or u64, got ${k}`, expr.loc);
+    }
+  };
+
   const expectType = (expr: IrExpr, want: IrType, what: string) => {
     if (!typeEquals(expr.type, want)) {
       // Same-kind mismatches (func vs func, record vs record) would be
@@ -2262,13 +2279,13 @@ function validateFunction(
           );
         }
         checkExpr(e.length);
-        expectType(e.length, F64, "arrayNewLen length");
+        expectArrayIndex(e.length, "arrayNewLen length");
         break;
       }
       case "arrayGet": {
         checkExpr(e.arr);
         checkExpr(e.index);
-        expectType(e.index, F64, "arrayGet index");
+        expectArrayIndex(e.index, "arrayGet index");
         if (e.arr.type.kind !== "array") {
           err(`arrayGet on non-array ${e.arr.type.kind}`, e.loc);
         } else if (!typeEquals(e.type, e.arr.type.elem)) {
@@ -2279,7 +2296,7 @@ function validateFunction(
       case "arrayHas": {
         checkExpr(e.arr);
         checkExpr(e.index);
-        expectType(e.index, F64, "arrayHas index");
+        expectArrayIndex(e.index, "arrayHas index");
         if (!typeEquals(e.type, BOOL)) err(`arrayHas result ${e.type.kind} != bool`, e.loc);
         if (e.arr.type.kind !== "array") {
           err(`arrayHas on non-array ${e.arr.type.kind}`, e.loc);
@@ -2289,7 +2306,7 @@ function validateFunction(
       case "arrayState": {
         checkExpr(e.arr);
         checkExpr(e.index);
-        expectType(e.index, F64, "arrayState index");
+        expectArrayIndex(e.index, "arrayState index");
         if (!typeEquals(e.type, F64)) err(`arrayState result ${e.type.kind} != f64`, e.loc);
         if (e.arr.type.kind !== "array") err(`arrayState on non-array ${e.arr.type.kind}`, e.loc);
         break;
@@ -3201,6 +3218,15 @@ function validateFunction(
           if (!typeEquals(e.type, fieldType)) {
             err(`fieldGet ${e.className}.${e.field} type mismatch`, e.loc);
           }
+          if (e.take === true) {
+            const u = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+            const arms = u?.arms ?? [];
+            const refArms = arms.filter((a) => isRefCounted(a));
+            const unitArms = arms.filter((a) => isUnitType(a));
+            if (refArms.length !== 1 || unitArms.length !== 1 || arms.length !== 2) {
+              err(`fieldGet take requires a single-arm nullable union field`, e.loc);
+            }
+          }
         }
         break;
       }
@@ -3607,6 +3633,15 @@ function validateFunction(
           expectType(e.obj, { kind: "record", shapeId: e.shapeId }, "recordGet receiver");
           if (!typeEquals(e.type, field)) {
             err(`recordGet ${e.shapeId}.${e.field} type mismatch`, e.loc);
+          }
+          if (e.take === true) {
+            const u = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+            const arms = u?.arms ?? [];
+            const refArms = arms.filter((a) => isRefCounted(a));
+            const unitArms = arms.filter((a) => isUnitType(a));
+            if (refArms.length !== 1 || unitArms.length !== 1 || arms.length !== 2) {
+              err(`recordGet take requires a single-arm nullable union field`, e.loc);
+            }
           }
         }
         break;
@@ -7651,7 +7686,7 @@ function validateFunction(
         checkExpr(s.arr);
         checkExpr(s.index);
         checkExpr(s.value);
-        expectType(s.index, F64, "arraySet index");
+        expectArrayIndex(s.index, "arraySet index");
         if (s.arr.type.kind !== "array") {
           err(`arraySet on non-array ${s.arr.type.kind}`, s.loc);
         } else {

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/symbol-view-refresh-keeps-installed-accessor.ts"
+ ],
+ "diags": []
+}

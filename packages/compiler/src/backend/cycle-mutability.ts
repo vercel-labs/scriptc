@@ -322,6 +322,12 @@ export function computeCycleMutability(
           if (target !== undefined) result.units.add(unitOfClass(target.name));
           break;
         }
+        case "fieldGet":
+          if (e.take === true) result.fields.add(fieldKey(unitOfClass(e.className), e.field));
+          break;
+        case "recordGet":
+          if (e.take === true) result.fields.add(fieldKey(`record:${e.shapeId}`, e.field));
+          break;
       }
       return everyExprChild(e, expr, stmt);
     };

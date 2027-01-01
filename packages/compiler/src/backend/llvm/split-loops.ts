@@ -26,6 +26,9 @@ interface IndexedSplitMatch extends IndexedSplitLoop {
   /** The loop body's dense read of `a[i]`. */
   arrayRef: IrExpr;
   indexRef: IrExpr;
+  /** The `varRef` to a cached length local used as `cond.right`, if any. */
+  lengthRef: IrExpr | null;
+  lengthLocalId: string | null;
 }
 
 export interface SplitStreams {
@@ -37,6 +40,58 @@ export interface SplitStreams {
   /** Locals initialized from `a[i]` in one of those loops: each holds the
    * iteration's piece. */
   pieceLocals: Set<string>;
+  /** Cached `const n = a.length` declarations whose only reads are `cond.right`
+   * of accepted indexed split loops: skipped so the cursor does not scan twice. */
+  unusedLengthDecls: Set<IrStmt>;
+}
+
+interface CachedSplitLength {
+  arrayLocalId: string;
+  decl: IrStmt & { kind: "varDecl" };
+  kind: "f64" | "i64" | "u64";
+}
+
+function exactZeroLiteral(e: IrExpr): boolean {
+  if (e.kind !== "numLit" || e.value !== 0) return false;
+  if (e.type.kind === "f64") return true;
+  return (e.type.kind === "i64" || e.type.kind === "u64") && e.spelling === "0";
+}
+
+function exactOneLiteral(e: IrExpr): boolean {
+  if (e.kind !== "numLit" || e.value !== 1) return false;
+  if (e.type.kind === "f64") return true;
+  return (e.type.kind === "i64" || e.type.kind === "u64") && e.spelling === "1";
+}
+
+/** Matches `a.length` or `int.f64ToI64(a.length)` / `int.f64ToU64(a.length)`. */
+function splitLengthArrayId(
+  value: IrExpr,
+): { arrayLocalId: string; kind: "f64" | "i64" | "u64" } | null {
+  if (
+    value.kind === "arrIntrinsic" &&
+    value.method === "length" &&
+    value.receiver.kind === "varRef"
+  ) {
+    return { arrayLocalId: value.receiver.localId, kind: "f64" };
+  }
+  if (
+    value.kind === "libCall" &&
+    (value.fn === "int.f64ToI64" || value.fn === "int.f64ToU64") &&
+    value.args.length === 1
+  ) {
+    const inner = value.args[0]!;
+    if (
+      inner.kind === "arrIntrinsic" &&
+      inner.method === "length" &&
+      inner.receiver.kind === "varRef"
+    ) {
+      return {
+        arrayLocalId: inner.receiver.localId,
+        kind: value.fn === "int.f64ToI64" ? "i64" : "u64",
+      };
+    }
+  }
+  return null;
 }
 
 function isVarRef(value: IrExpr | null | undefined, localId: string): boolean {
@@ -51,19 +106,25 @@ function indexedSplitRead(
   arrayLocalId: string,
   indexLocalId: string,
 ): { arrayRef: IrExpr; indexRef: IrExpr } | null {
+  const indexExpr = (e: IrExpr | undefined): IrExpr | undefined =>
+    e?.kind === "libCall" &&
+    (e.fn === "int.i64ToF64" || e.fn === "int.u64ToF64") &&
+    e.args.length === 1
+      ? e.args[0]
+      : e;
   if (
     value.kind === "call" &&
     value.callee.startsWith("%arr.idxOr.") &&
     isVarRef(value.args[0], arrayLocalId) &&
-    isVarRef(value.args[1], indexLocalId)
+    isVarRef(indexExpr(value.args[1]), indexLocalId)
   )
-    return { arrayRef: value.args[0]!, indexRef: value.args[1]! };
+    return { arrayRef: value.args[0]!, indexRef: indexExpr(value.args[1])! };
   if (
     value.kind === "arrayGet" &&
     isVarRef(value.arr, arrayLocalId) &&
-    isVarRef(value.index, indexLocalId)
+    isVarRef(indexExpr(value.index), indexLocalId)
   )
-    return { arrayRef: value.arr, indexRef: value.index };
+    return { arrayRef: value.arr, indexRef: indexExpr(value.index)! };
   return null;
 }
 
@@ -75,18 +136,32 @@ function indexedSplitRead(
 function matchIndexedSplitLoop(
   stmt: IrStmt & { kind: "for" },
   splits: Map<string, StringSplit>,
+  lengthLocals: Map<string, CachedSplitLength>,
   isBoxedUnion: (unionId: string) => boolean,
 ): IndexedSplitMatch | null {
   const init = stmt.init;
-  if (!init || init.kind !== "varDecl" || !init.init || init.init.kind !== "numLit") return null;
-  if (init.init.value !== 0) return null;
+  if (!init || init.kind !== "varDecl" || !init.init || !exactZeroLiteral(init.init)) return null;
+  const counterKind = init.init.type.kind;
+  if (counterKind !== "f64" && counterKind !== "i64" && counterKind !== "u64") return null;
   const indexLocalId = init.localId;
   const cond = stmt.cond;
   if (!cond || cond.kind !== "bin" || cond.op !== "<") return null;
-  if (!isVarRef(cond.left, indexLocalId)) return null;
-  if (cond.right.kind !== "arrIntrinsic" || cond.right.method !== "length") return null;
-  if (cond.right.receiver.kind !== "varRef") return null;
-  const arrayLocalId = cond.right.receiver.localId;
+  if (!isVarRef(cond.left, indexLocalId) || cond.left.type.kind !== counterKind) return null;
+  let arrayLocalId: string | null = null;
+  let lengthRef: IrExpr | null = null;
+  let lengthLocalId: string | null = null;
+  const directLen = splitLengthArrayId(cond.right);
+  if (directLen !== null && directLen.kind === counterKind) {
+    arrayLocalId = directLen.arrayLocalId;
+  } else if (cond.right.kind === "varRef") {
+    const cached = lengthLocals.get(cond.right.localId);
+    if (cached !== undefined && cached.kind === counterKind) {
+      arrayLocalId = cached.arrayLocalId;
+      lengthRef = cond.right;
+      lengthLocalId = cond.right.localId;
+    }
+  }
+  if (arrayLocalId === null) return null;
   const split = splits.get(arrayLocalId);
   if (!split) return null;
   const update = stmt.update;
@@ -94,9 +169,10 @@ function matchIndexedSplitLoop(
   if (
     update.value.kind !== "bin" ||
     update.value.op !== "+" ||
+    update.value.type.kind !== counterKind ||
     !isVarRef(update.value.left, indexLocalId) ||
-    update.value.right.kind !== "numLit" ||
-    update.value.right.value !== 1
+    !exactOneLiteral(update.value.right) ||
+    update.value.right.type.kind !== counterKind
   )
     return null;
   // The piece binding must be the body's first statement: the cursor's
@@ -120,6 +196,8 @@ function matchIndexedSplitLoop(
     stmt,
     arrayRef: read.arrayRef,
     indexRef: read.indexRef,
+    lengthRef,
+    lengthLocalId,
   };
 }
 
@@ -138,6 +216,7 @@ export function findSplitStreams(
     splits: new Map(),
     indexed: new Map(),
     pieceLocals: new Set(),
+    unusedLengthDecls: new Set(),
   };
   if (fn.async || fn.generator) return result;
   const candidates = new Map<string, StringSplit>();
@@ -154,12 +233,45 @@ export function findSplitStreams(
     },
   });
   if (candidates.size === 0) return result;
+  // Immutable single-definition locals caching `a.length` (or `int.f64ToI64(a.length)`).
+  const lengthCandidates = new Map<string, CachedSplitLength>();
+  const lengthDefs = new Map<string, number>();
+  const badLengthLocals = new Set<string>();
+  everyStmtList(fn.body, {
+    expr: (value) => {
+      if (value.kind === "incDec" || value.kind === "assignExpr")
+        badLengthLocals.add(value.localId);
+      return true;
+    },
+    stmt: (stmt) => {
+      if (stmt.kind === "assign") badLengthLocals.add(stmt.localId);
+      if (stmt.kind !== "varDecl" || !stmt.init) return true;
+      const len = splitLengthArrayId(stmt.init);
+      if (len === null || !candidates.has(len.arrayLocalId)) {
+        badLengthLocals.add(stmt.localId);
+        return true;
+      }
+      lengthDefs.set(stmt.localId, (lengthDefs.get(stmt.localId) ?? 0) + 1);
+      const local = fn.locals.find((l) => l.id === stmt.localId);
+      if (local && !local.mutable && !local.boxed && !local.tdz) {
+        lengthCandidates.set(stmt.localId, {
+          arrayLocalId: len.arrayLocalId,
+          decl: stmt,
+          kind: len.kind,
+        });
+      }
+      return true;
+    },
+  });
+  for (const id of [...lengthCandidates.keys()]) {
+    if (lengthDefs.get(id) !== 1 || badLengthLocals.has(id)) lengthCandidates.delete(id);
+  }
   const matched = new Map<IrStmt & { kind: "for" }, IndexedSplitMatch>();
   everyStmtList(fn.body, {
     expr: () => true,
     stmt: (stmt) => {
       if (stmt.kind !== "for") return true;
-      const match = matchIndexedSplitLoop(stmt, candidates, isBoxedUnion);
+      const match = matchIndexedSplitLoop(stmt, candidates, lengthCandidates, isBoxedUnion);
       if (match) matched.set(stmt, match);
       return true;
     },
@@ -277,6 +389,36 @@ export function findSplitStreams(
       continue;
     }
     if (forOfConsumers.get(id) === 1) result.splits.set(id, split);
+  }
+  // Any cached length local whose only references in the function are the
+  // `cond.right` of accepted indexed split loops needs no `@scr_str_split_count`.
+  const acceptedLengthRefs = new Set<IrExpr>();
+  const acceptedLengthLocals = new Set<string>();
+  for (const [stmt, match] of matched) {
+    if (!result.indexed.has(stmt) || match.lengthRef === null || match.lengthLocalId === null)
+      continue;
+    acceptedLengthRefs.add(match.lengthRef);
+    acceptedLengthLocals.add(match.lengthLocalId);
+  }
+  if (acceptedLengthLocals.size > 0) {
+    const readElsewhere = new Set<string>();
+    everyStmtList(fn.body, {
+      expr: (value) => {
+        if (
+          value.kind === "varRef" &&
+          acceptedLengthLocals.has(value.localId) &&
+          !acceptedLengthRefs.has(value)
+        )
+          readElsewhere.add(value.localId);
+        return true;
+      },
+      stmt: () => true,
+    });
+    for (const id of acceptedLengthLocals) {
+      if (captures.has(id) || readElsewhere.has(id)) continue;
+      const entry = lengthCandidates.get(id);
+      if (entry !== undefined) result.unusedLengthDecls.add(entry.decl);
+    }
   }
   return result;
 }

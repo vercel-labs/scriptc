@@ -755,8 +755,19 @@ export function analyzeIntegerRangeFacts(
     let range: IntegerRange | null = null;
     switch (e.kind) {
       case "numLit":
-        if (Number.isSafeInteger(e.value) && !Object.is(e.value, -0))
+        if (e.type.kind === "f64" && Number.isSafeInteger(e.value) && !Object.is(e.value, -0)) {
           range = { min: e.value, max: e.value };
+        } else if (
+          (e.type.kind === "i64" || e.type.kind === "u64") &&
+          e.spelling !== undefined &&
+          /^-?(?:0|[1-9][0-9]*)$/.test(e.spelling)
+        ) {
+          const exact = BigInt(e.spelling);
+          if (exact >= -9007199254740991n && exact <= 9007199254740991n) {
+            const n = Number(exact);
+            if (n === e.value) range = { min: n, max: n };
+          }
+        }
         break;
       case "varRef":
         range = facts.get(e.localId) ?? boxedRange(e.localId);

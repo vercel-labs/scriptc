@@ -883,6 +883,16 @@ struct mbedtls_ssl_handshake_params {
     uint8_t xxdh_psa_privkey_is_external;
     unsigned char xxdh_psa_peerkey[PSA_EXPORT_PUBLIC_KEY_MAX_SIZE];
     size_t xxdh_psa_peerkey_len;
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+    /* scriptc: the ML-KEM half of an X25519MLKEM768 key exchange. A client
+     * keeps the secret key it generated and the ciphertext the server sent;
+     * a server keeps the client's encapsulation key and the secret it
+     * encapsulated to it, computed when it writes its key share. */
+    unsigned char scr_hybrid_mlkem_sk[2400];
+    unsigned char scr_hybrid_mlkem_peer[1184];
+    unsigned char scr_hybrid_mlkem_ss[32];
+    uint8_t scr_hybrid_mlkem_state;
+#endif
 #endif /* MBEDTLS_KEY_EXCHANGE_SOME_XXDH_PSA_ANY_ENABLED */
 
 #if defined(MBEDTLS_KEY_EXCHANGE_ECJPAKE_ENABLED)
@@ -2316,6 +2326,43 @@ int mbedtls_ssl_tls13_generate_and_write_xxdh_key_exchange(
     size_t *out_len);
 #endif /* PSA_WANT_ALG_ECDH || PSA_WANT_ALG_FFDH */
 
+/* scriptc: the X25519MLKEM768 hybrid group (draft-ietf-tls-ecdhe-mlkem).
+ * The ML-KEM-768 half runs in the runtime's scr_tls_hybrid.c over the
+ * vendored mlkem-native core, so this tree carries no ML-KEM header; the
+ * X25519 half uses the PSA path the classical groups do. Each entry point
+ * returns 0 on success and leaves the output untouched on failure. */
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3) && \
+    defined(MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED)
+#define MBEDTLS_SSL_SCR_MLKEM768_EK_LEN 1184
+#define MBEDTLS_SSL_SCR_MLKEM768_CT_LEN 1088
+#define MBEDTLS_SSL_SCR_MLKEM768_SK_LEN 2400
+#define MBEDTLS_SSL_SCR_MLKEM768_SS_LEN 32
+
+int scr_tls_mlkem768_keypair(unsigned char *ek, unsigned char *sk);
+int scr_tls_mlkem768_encaps(unsigned char *ct, unsigned char *ss,
+                            const unsigned char *ek);
+int scr_tls_mlkem768_decaps(unsigned char *ss, const unsigned char *ct,
+                            const unsigned char *sk);
+
+/* What scr_hybrid_mlkem_state tracks. */
+#define MBEDTLS_SSL_SCR_HYBRID_HAS_PEER 0x01
+#define MBEDTLS_SSL_SCR_HYBRID_HAS_SK   0x02
+#define MBEDTLS_SSL_SCR_HYBRID_HAS_SS   0x04
+
+MBEDTLS_CHECK_RETURN_CRITICAL
+int mbedtls_ssl_tls13_generate_and_write_x25519mlkem768_key_exchange(
+    mbedtls_ssl_context *ssl,
+    unsigned char *buf,
+    unsigned char *end,
+    size_t *out_len);
+
+MBEDTLS_CHECK_RETURN_CRITICAL
+int mbedtls_ssl_tls13_read_public_x25519mlkem768_share(
+    mbedtls_ssl_context *ssl,
+    const unsigned char *buf,
+    size_t buf_len);
+#endif /* MBEDTLS_SSL_PROTO_TLS1_3 && ephememal */
+
 #if defined(MBEDTLS_SSL_EARLY_DATA)
 int mbedtls_ssl_tls13_write_early_data_ext(mbedtls_ssl_context *ssl,
                                            int in_new_session_ticket,
@@ -2467,6 +2514,13 @@ static inline int mbedtls_ssl_tls13_named_group_is_ffdh(uint16_t named_group)
            named_group <= MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192;
 }
 
+/* scriptc: the post-quantum hybrids of draft-ietf-tls-ecdhe-mlkem. Only
+ * X25519MLKEM768 is implemented, and only TLS 1.3 negotiates a hybrid. */
+static inline int mbedtls_ssl_tls13_named_group_is_hybrid(uint16_t named_group)
+{
+    return named_group == MBEDTLS_SSL_IANA_TLS_GROUP_X25519MLKEM768;
+}
+
 static inline int mbedtls_ssl_named_group_is_offered(
     const mbedtls_ssl_context *ssl, uint16_t named_group)
 {
@@ -2487,6 +2541,11 @@ static inline int mbedtls_ssl_named_group_is_offered(
 
 static inline int mbedtls_ssl_named_group_is_supported(uint16_t named_group)
 {
+#if defined(MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED)
+    if (mbedtls_ssl_tls13_named_group_is_hybrid(named_group)) {
+        return 1;
+    }
+#endif
 #if defined(PSA_WANT_ALG_ECDH)
     if (mbedtls_ssl_tls13_named_group_is_ecdhe(named_group)) {
         if (mbedtls_ssl_get_ecp_group_id_from_tls_id(named_group) !=

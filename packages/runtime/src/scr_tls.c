@@ -385,6 +385,21 @@ static void scr_tls_chained_copy(mbedtls_x509_crt *out, const mbedtls_x509_crt *
 
 /* ── SecureContext (tls.createSecureContext) ─────────────────────────── */
 
+/* The ecdhCurve option a config was built with: the group ids the caller
+ * asked for (both owned; NULL keeps the library default order) and the
+ * @SECLEVEL in force (-1 for none). scr_tls_groups_parse and
+ * scr_tls_groups_install own the rest of the behavior below. */
+typedef struct ScrTlsGroups {
+  uint16_t *asked;
+  uint16_t *both; /* the level intersection actually installed */
+  int level;
+} ScrTlsGroups;
+
+static void scr_tls_groups_clear(ScrTlsGroups *g);
+/* Install the record's list (or the default order) with the level policy
+ * applied; defined with the group parsing below. */
+static void scr_tls_groups_install(mbedtls_ssl_config *conf, ScrTlsGroups *g);
+
 /* An opaque refcounted parsed cert/key pair — what an SNI callback
  * answers with; the handshake serves it via mbedtls_ssl_set_hs_own_cert. */
 struct ScrSecureCtx {
@@ -401,6 +416,9 @@ struct ScrSecureCtx {
    * with; a socket created from it uses the same range */
   int min_version;
   int max_version;
+  /* createSecureContext's ecdhCurve: the groups a socket built from this
+   * context offers (NULL keeps the library default order) */
+  ScrTlsGroups groups;
 };
 
 #ifdef SCR_RC_AUDIT
@@ -452,6 +470,7 @@ void scr_secure_ctx_release(ScrSecureCtx *c) {
   mbedtls_x509_crt_free(&c->cert);
   mbedtls_x509_crt_free(&c->ca);
   mbedtls_pk_free(&c->pk);
+  scr_tls_groups_clear(&c->groups);
   free(c);
 #ifdef SCR_RC_AUDIT
   scr_live_secure_ctx--;
@@ -682,6 +701,9 @@ typedef struct ScrTlsSrv {
   /* tls.createServer's ALPNProtocols (owned; NULL when none), in the
    * server's preference order. */
   char **alpn;
+  /* tls.createServer's ecdhCurve: the groups this server offers (NULL keeps
+   * the library default order). */
+  ScrTlsGroups groups;
   /* maxVersion TLSv1.2: the ClientHello is pre-parsed so a hello that
    * offers only later versions gets OpenSSL's protocol_version alert. */
   bool max_tls12;
@@ -840,6 +862,10 @@ static ScrTlsSrv *scr_tls_srv_new(const char *cert, size_t cert_len, const char 
     }
   }
   if (alpn_http11) mbedtls_ssl_conf_alpn_protocols(&s->conf, SCR_TLS_ALPN_HTTP11);
+  /* Node's engine default is OpenSSL's group order, the hybrid first; a
+   * server's ecdhCurve replaces it after construction. */
+  s->groups.level = -1;
+  scr_tls_groups_install(&s->conf, &s->groups);
   return s;
 }
 
@@ -863,6 +889,17 @@ static ScrTlsSrv *scr_tls_srv_from_ctx(ScrSecureCtx *ctx /*borrowed*/) {
   (void)scr_tls_conf_versions(&s->conf, ctx->min_version, ctx->max_version);
   s->max_tls12 = ctx->max_version == 12;
   s->ctx = scr_secure_ctx_retain(ctx);
+  /* the context's own group list (its ecdhCurve) is what a socket built from
+   * it offers, as a server built from an OpenSSL context does */
+  s->groups.level = -1;
+  if (ctx->groups.asked != NULL) {
+    size_t n = 0;
+    while (ctx->groups.asked[n] != 0) n++;
+    s->groups.asked = malloc((n + 1) * sizeof *s->groups.asked);
+    if (s->groups.asked == NULL) scr_tls_oom();
+    memcpy(s->groups.asked, ctx->groups.asked, (n + 1) * sizeof *s->groups.asked);
+  }
+  scr_tls_groups_install(&s->conf, &s->groups);
   /* the context's ca completes the chain a socket created from it sends */
   const mbedtls_x509_crt *own = &ctx->cert;
   if (ctx->ca.raw.len > 0) {
@@ -892,6 +929,7 @@ static void scr_tls_srv_release(ScrTlsSrv *s) {
   mbedtls_x509_crt_free(&s->cert);
   mbedtls_x509_crt_free(&s->ca);
   mbedtls_pk_free(&s->pk);
+  scr_tls_groups_clear(&s->groups);
   scr_tls_alpn_free(s->alpn);
   scr_secure_ctx_release(s->ctx);
   for (size_t i = 0; i < s->ncontexts; i++) {
@@ -996,6 +1034,14 @@ typedef struct ScrTlsCli {
   /* The certificate verification profile an @SECLEVEL request installs on
    * the config (the config keeps the pointer). */
   mbedtls_x509_crt_profile cert_profile;
+  /* tls.connect's ecdhCurve: the groups this handshake offers, intersected
+   * with an @SECLEVEL policy (scr_tls_groups_install). */
+  ScrTlsGroups groups;
+  /* The group list leaves no group for the TLS 1.3 handshake (OpenSSL's
+   * ERR_SSL_NO_SUITABLE_GROUPS) or for a TLS 1.2-only one (the peer's
+   * handshake failure alert). */
+  bool no_groups13;
+  bool no_groups12;
   /* No TLS version is in the configured range: the handshake fails as
    * soon as it starts (Node's ERR_SSL_NO_PROTOCOLS_AVAILABLE). */
   bool no_protocols;
@@ -2555,6 +2601,7 @@ static void scr_tls_profile_for_level(int level, mbedtls_x509_crt_profile *profi
  * level 4 and 256-bit at level 5 (None of the finite-field groups meets
  * level 5). */
 static const uint16_t SCR_TLS_GROUPS_L3[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_X25519MLKEM768,
   MBEDTLS_SSL_IANA_TLS_GROUP_X25519,      MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1,
   MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,   MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1,
   MBEDTLS_SSL_IANA_TLS_GROUP_X448,        MBEDTLS_SSL_IANA_TLS_GROUP_BP256R1,
@@ -2564,6 +2611,7 @@ static const uint16_t SCR_TLS_GROUPS_L3[] = {
   0,
 };
 static const uint16_t SCR_TLS_GROUPS_L4[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_X25519MLKEM768,
   MBEDTLS_SSL_IANA_TLS_GROUP_X448,      MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
   MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1, MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1,
   MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,   MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192,
@@ -2574,6 +2622,232 @@ static const uint16_t SCR_TLS_GROUPS_L5[] = {
   MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,
   0,
 };
+
+/* ── ecdhCurve: the named groups a handshake offers ─────────────────────
+ *
+ * Node's ecdhCurve (OpenSSL's group list) is a colon-separated list of group
+ * names, case-insensitive and tolerant of spaces around each name. 'auto'
+ * alone keeps the library defaults, an empty list asks for no group at all,
+ * and a name the engine does not know fails the way OpenSSL's
+ * SSL_CTX_set1_curves_list does: ERR_CRYPTO_OPERATION_FAILED, "Failed to set
+ * ECDH curve". One list feeds both protocol versions: TLS 1.3 offers every
+ * entry, TLS 1.2 the elliptic curves among them, and the engine filters by
+ * version when it writes the ClientHello. */
+
+typedef struct ScrTlsGroupName {
+  const char *name;
+  uint16_t tls_id;
+} ScrTlsGroupName;
+
+/* OpenSSL's spellings and aliases. The hybrid is TLS 1.3 only; the
+ * finite-field groups are TLS 1.3 only here (the engine offers no FFDHE key
+ * exchange in TLS 1.2 either); the rest name both. */
+static const ScrTlsGroupName SCR_TLS_GROUP_NAMES[] = {
+  { "x25519mlkem768", MBEDTLS_SSL_IANA_TLS_GROUP_X25519MLKEM768 },
+  { "x25519", MBEDTLS_SSL_IANA_TLS_GROUP_X25519 },
+  { "x448", MBEDTLS_SSL_IANA_TLS_GROUP_X448 },
+  { "secp256r1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1 },
+  { "prime256v1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1 },
+  { "p-256", MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1 },
+  { "secp384r1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1 },
+  { "p-384", MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1 },
+  { "secp521r1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1 },
+  { "p-521", MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1 },
+  { "secp256k1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP256K1 },
+  { "secp224r1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP224R1 },
+  { "secp224k1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP224K1 },
+  { "secp192r1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP192R1 },
+  { "prime192v1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP192R1 },
+  { "secp192k1", MBEDTLS_SSL_IANA_TLS_GROUP_SECP192K1 },
+  { "brainpoolp256r1", MBEDTLS_SSL_IANA_TLS_GROUP_BP256R1 },
+  { "brainpoolp384r1", MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1 },
+  { "brainpoolp512r1", MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1 },
+  { "ffdhe2048", MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE2048 },
+  { "ffdhe3072", MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE3072 },
+  { "ffdhe4096", MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE4096 },
+  { "ffdhe6144", MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE6144 },
+  { "ffdhe8192", MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192 },
+};
+
+/* OpenSSL 3.5's default group order, which is what Node 24 offers: the
+ * hybrid first, then its X25519 half before the other curves. */
+static const uint16_t SCR_TLS_GROUPS_DEFAULT[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_X25519MLKEM768,
+  MBEDTLS_SSL_IANA_TLS_GROUP_X25519,
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_X448,
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE2048,
+  MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE3072,
+  MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE4096,
+  0,
+};
+
+/* Release a config's group lists (its config must be gone first: the engine
+ * kept the pointers). */
+static void scr_tls_groups_clear(ScrTlsGroups *g) {
+  free(g->asked);
+  free(g->both);
+  g->asked = NULL;
+  g->both = NULL;
+}
+
+/* The group list a level's rules leave, NULL below level 3 (OpenSSL's 128-bit
+ * floor drops none of the groups this engine offers). */
+static const uint16_t *scr_tls_level_group_list(int level) {
+  return level >= 5 ? SCR_TLS_GROUPS_L5 : level == 4 ? SCR_TLS_GROUPS_L4
+         : level == 3 ? SCR_TLS_GROUPS_L3
+                      : NULL;
+}
+
+static bool scr_tls_group_name_eq(const char *text, size_t len, const char *name) {
+  if (strlen(name) != len) return false;
+  for (size_t i = 0; i < len; i++) {
+    char a = text[i], b = name[i];
+    if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+/* The ecdhCurve option's list, parsed into the group ids it names (owned,
+ * 0-terminated). NULL when the option is absent, undefined or 'auto', which
+ * keep the library defaults. False with the exception pending for a name the
+ * engine does not know, or for a value that is not a string (Node validates
+ * ecdhCurve as a string where it lets null mean "unset" for ciphers). */
+static bool scr_tls_groups_parse(const ScrDyn *v, const char *name, uint16_t **out) {
+  *out = NULL;
+  if (v == NULL || v->kind == SCR_DYN_UNDEF) return true;
+  if (v->kind != SCR_DYN_STR) {
+    scr_dyn_prop_type_fail(name, "of type string", v);
+    return false;
+  }
+  const ScrStr *text = v->v.str;
+  if (text->len == 4 && memcmp(text->data, "auto", 4) == 0) return true;
+  uint16_t *list = malloc((text->len / 2 + 2) * sizeof *list);
+  if (list == NULL) scr_tls_oom();
+  size_t n = 0, start = 0;
+  for (size_t i = 0; i <= text->len; i++) {
+    if (i != text->len && text->data[i] != ':') continue;
+    size_t begin = start, end = i;
+    while (begin < end && (text->data[begin] == ' ' || text->data[begin] == '\t')) begin++;
+    while (end > begin && (text->data[end - 1] == ' ' || text->data[end - 1] == '\t')) end--;
+    if (end > begin) {
+      bool found = false;
+      for (size_t k = 0; k < sizeof SCR_TLS_GROUP_NAMES / sizeof SCR_TLS_GROUP_NAMES[0]; k++) {
+        if (!scr_tls_group_name_eq(text->data + begin, end - begin, SCR_TLS_GROUP_NAMES[k].name))
+          continue;
+        bool seen = false;
+        for (size_t m = 0; m < n; m++)
+          if (list[m] == SCR_TLS_GROUP_NAMES[k].tls_id) seen = true;
+        if (!seen) list[n++] = SCR_TLS_GROUP_NAMES[k].tls_id;
+        found = true;
+        break;
+      }
+      if (!found) {
+        free(list);
+        static const char msg[] = "Failed to set ECDH curve";
+        scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1,
+                                 "ERR_CRYPTO_OPERATION_FAILED");
+        return false;
+      }
+    }
+    start = i + 1;
+  }
+  list[n] = 0;
+  *out = list;
+  return true;
+}
+
+/* Install the caller's groups (NULL: the default order) intersected with the
+ * level's policy, keeping the caller's order as OpenSSL's rule engine does.
+ * The intersection is owned by the same record so the config's pointer stays
+ * valid for the config's life. */
+static void scr_tls_groups_install(mbedtls_ssl_config *conf, ScrTlsGroups *g) {
+  const uint16_t *level_list = scr_tls_level_group_list(g->level);
+  if (g->asked == NULL) {
+    mbedtls_ssl_conf_groups(conf, level_list != NULL ? level_list : SCR_TLS_GROUPS_DEFAULT);
+    return;
+  }
+  if (level_list == NULL) {
+    mbedtls_ssl_conf_groups(conf, g->asked);
+    return;
+  }
+  size_t n = 0;
+  while (g->asked[n] != 0) n++;
+  uint16_t *both = malloc((n + 1) * sizeof *both);
+  if (both == NULL) scr_tls_oom();
+  size_t k = 0;
+  for (size_t i = 0; i < n; i++) {
+    for (const uint16_t *l = level_list; *l != 0; l++) {
+      if (*l == g->asked[i]) {
+        both[k++] = g->asked[i];
+        break;
+      }
+    }
+  }
+  both[k] = 0;
+  free(g->both);
+  g->both = both;
+  mbedtls_ssl_conf_groups(conf, both);
+}
+
+/* The group list a config offers after the level policy: the record's
+ * intersection, the caller's list, or one of the fixed lists. */
+static const uint16_t *scr_tls_groups_effective(const ScrTlsGroups *g) {
+  const uint16_t *level_list = scr_tls_level_group_list(g->level);
+  if (g->asked == NULL) return level_list != NULL ? level_list : SCR_TLS_GROUPS_DEFAULT;
+  if (level_list == NULL || g->both == NULL) return g->asked;
+  return g->both;
+}
+
+/* The groups a TLS 1.2 ECDHE handshake can use: the elliptic curves. The
+ * hybrid and the finite-field groups are TLS 1.3 only in this engine. */
+static bool scr_tls_group_offers_tls12(uint16_t id) {
+  switch (id) {
+    case MBEDTLS_SSL_IANA_TLS_GROUP_X25519:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_X448:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP256K1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP224R1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP224K1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP192R1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_SECP192K1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_BP256R1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1:
+    case MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* The groups a TLS 1.3 ClientHello can offer. */
+static bool scr_tls_group_offers_tls13(uint16_t id) {
+  if (id == MBEDTLS_SSL_IANA_TLS_GROUP_X25519MLKEM768) return true;
+  if (id >= MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE2048 && id <= MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192)
+    return true;
+  return scr_tls_group_offers_tls12(id);
+}
+
+/* Record whether the installed list leaves the client a group for the
+ * highest version the range allows. OpenSSL builds no ClientHello without
+ * one: TLS 1.3 answers Node's ERR_SSL_NO_SUITABLE_GROUPS, and a TLS 1.2-only
+ * dial meets the peer's handshake failure alert. */
+static void scr_tls_cli_groups_finish(ScrTlsCli *c, int max_version) {
+  const uint16_t *list = scr_tls_groups_effective(&c->groups);
+  bool any13 = false, any12 = false;
+  for (; *list != 0; list++) {
+    if (scr_tls_group_offers_tls13(*list)) any13 = true;
+    if (scr_tls_group_offers_tls12(*list)) any12 = true;
+  }
+  c->no_groups13 = max_version >= 13 && !any13;
+  c->no_groups12 = max_version <= 12 && !any12;
+}
 
 /* The handshake signature algorithms a level offers, written as the TLS 1.2
  * HashAlgorithm/SignatureAlgorithm pairs (the same codes are the TLS 1.3
@@ -2619,14 +2893,15 @@ static void scr_tls_apply_level(ScrTlsCli *c, int level) {
   scr_tls_profile_for_level(level, &c->cert_profile);
   mbedtls_ssl_conf_cert_profile(&c->conf, &c->cert_profile);
   if (level >= 5) {
-    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L5);
     mbedtls_ssl_conf_sig_algs(&c->conf, SCR_TLS_SIG_ALGS_L5);
   } else if (level == 4) {
-    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L4);
     mbedtls_ssl_conf_sig_algs(&c->conf, SCR_TLS_SIG_ALGS_L4);
-  } else if (level == 3) {
-    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L3);
   }
+  /* The level's group policy intersects the ecdhCurve list (or the default
+   * order), applied here so a level named before or after the option leaves
+   * the same list. */
+  c->groups.level = level;
+  scr_tls_groups_install(&c->conf, &c->groups);
 }
 
 /* tls.connect's `ciphers`: its TLS_ tokens reach the TLS 1.3 setter and the
@@ -2775,6 +3050,10 @@ static ScrTlsCli *scr_tls_cli_new2(ScrStr *host, bool reject_unauthorized, const
     c->hostname = strdup(h);
     if (!c->hostname) scr_tls_oom();
   }
+  /* Node's engine default is OpenSSL's group order, the hybrid first; a
+   * caller's ecdhCurve replaces it later through the same installer. */
+  c->groups.level = -1;
+  scr_tls_groups_install(&c->conf, &c->groups);
   return c;
 }
 
@@ -2806,6 +3085,7 @@ static void scr_tls_cli_free(ScrTlsCli *c) {
   mbedtls_ssl_config_free(&c->conf);
   mbedtls_ssl_session_free(&c->resume);
   scr_tls_alpn_free(c->alpn);
+  scr_tls_groups_clear(&c->groups);
   free(c->ciphers);
   mbedtls_x509_crt_free(&c->ca);
   mbedtls_x509_crl_free(&c->crl);
@@ -2843,6 +3123,18 @@ static bool scr_tls_cli_set_own(ScrTlsCli *c, const ScrBytes *cert, const ScrByt
 
 /* tls.connect's secureContext option: the client serves the context's trust store, identity and version range. */
 static void scr_tls_cli_use_ctx(ScrTlsCli *c, const ScrSecureCtx *ctx) {
+  /* A provided secureContext wins over the record's secure-context options,
+   * ecdhCurve included (Node builds the context from the object only when
+   * none is given), so the context's list replaces this client's. */
+  free(c->groups.asked);
+  c->groups.asked = NULL;
+  if (ctx->groups.asked != NULL) {
+    size_t n = 0;
+    while (ctx->groups.asked[n] != 0) n++;
+    c->groups.asked = malloc((n + 1) * sizeof *c->groups.asked);
+    if (c->groups.asked == NULL) scr_tls_oom();
+    memcpy(c->groups.asked, ctx->groups.asked, (n + 1) * sizeof *c->groups.asked);
+  }
   mbedtls_x509_crt_free(&c->ca);
   mbedtls_x509_crt_init(&c->ca);
   for (const mbedtls_x509_crt *x = &ctx->ca; x != NULL && x->raw.len > 0; x = x->next) {
@@ -4494,6 +4786,23 @@ static int scr_tls_handshake(void *tctx) {
     scr_net_sock_transport_error(t->sock, "error:0A0000BF:SSL routines::no protocols available");
     return -1;
   }
+  if (t->cli != NULL && t->cli->no_groups13) {
+    /* A ClientHello with no group for its highest version: OpenSSL's
+     * supported_groups error, which Node reports as
+     * ERR_SSL_NO_SUITABLE_GROUPS. */
+    scr_net_sock_transport_error_code(
+        t->sock, "error:0A000127:SSL routines:tls_construct_ctos_supported_groups:no suitable groups",
+        "ERR_SSL_NO_SUITABLE_GROUPS");
+    return -1;
+  }
+  if (t->cli != NULL && t->cli->no_groups12) {
+    /* A TLS 1.2-only dial whose list leaves no elliptic curve: the peer
+     * answers the hello with handshake_failure. */
+    scr_net_sock_transport_error_code(
+        t->sock, "error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure",
+        "ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE");
+    return -1;
+  }
   if (t->sni_state == SCR_SNI_COLLECT) {
     t->in_handshake = true;
     int c = scr_tls_sni_collect(t);
@@ -4783,6 +5092,9 @@ static void scr_tls_keylog_cb(void *ctx, mbedtls_ssl_key_export_type type,
                               const unsigned char client_random[32],
                               const unsigned char server_random[32],
                               mbedtls_tls_prf_types tls_prf_type);
+
+/* The ScrTlsSrv behind a tls.Server (defined with the server accessors). */
+static ScrTlsSrv *scr_tls_srv_of_server_or_null(ScrNetServer *server);
 
 /* The server's native-connection hook: one TLS engine per accepted
  * socket; the deferred 'connection' fires from the net pump once the
@@ -5727,7 +6039,7 @@ static bool scr_tls_crl_valid(const ScrBytes *crl) {
  * servername) and a client certificate (cert and key). Other tls.connect
  * options fence when they carry a value. */
 static const char *const SCR_HTTPS_REQ_FENCED_OPTIONS[] = {
-  "checkServerIdentity", "ciphers", "ecdhCurve", "passphrase", "pfx", "secureContext",
+  "checkServerIdentity", "ciphers", "passphrase", "pfx", "secureContext",
   "secureOptions", "secureProtocol", "session", "sigalgs", NULL,
 };
 
@@ -5791,6 +6103,8 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   ScrBytes *crl = NULL;
   ScrTlsCli *cli = NULL;
   ScrStr *key = NULL;
+  /* the ecdhCurve text the option's one read produced, for the pool key */
+  ScrStr *ecdh_key = NULL;
   ScrHttpClientReq *req = NULL;
   if (rec != NULL && rec->kind == SCR_DYN_OBJ) {
     for (size_t i = 0; SCR_HTTPS_REQ_FENCED_OPTIONS[i] != NULL; i++) {
@@ -5869,6 +6183,27 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   }
   cli = scr_tls_cli_new2(o.host, reject, ca_data, ca_len, scr_tls_crl_data(crl),
                          crl != NULL ? crl->len : 0, false);
+  /* ecdhCurve reaches the request's connection as it does tls.connect's
+   * (the option is a secure-context member Node applies to every handshake
+   * it builds from a record). */
+  {
+    /* One ordinary read (scr_dyn_option_read: an accessor runs with the record
+     * as receiver and an inherited member counts), then Node's string
+     * contract and OpenSSL's name parsing. */
+    ScrDyn *ecdh = scr_dyn_option_read(rec, "ecdhCurve", 9);
+    if (ecdh != NULL && ecdh->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(ecdh);
+      ecdh = NULL;
+    }
+    bool parsed = (ecdh != NULL || !scr_exc_pending()) &&
+                  (ecdh == NULL ||
+                   scr_tls_groups_parse(ecdh, "options.ecdhCurve", &cli->groups.asked));
+    if (parsed && ecdh != NULL) ecdh_key = scr_str_retain(ecdh->v.str);
+    scr_dyn_release(ecdh);
+    if (!parsed) goto done;
+  }
+  scr_tls_groups_install(&cli->conf, &cli->groups);
+  scr_tls_cli_groups_finish(cli, max_version);
   if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
   if (alpn != NULL) {
     cli->alpn = alpn;
@@ -5883,6 +6218,25 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   key = scr_tls_key_conn(
       scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername), rec),
       rec);
+  if (key != NULL && ecdh_key != NULL && ecdh_key->len > 0) {
+    /* Node's https.Agent#getName appends the ecdhCurve option, so the pool
+     * key separates requests that ask for different group lists: a request
+     * that asks for the hybrid alone never rides a kept-alive socket that
+     * negotiated a classical group (its handshake would silently keep the
+     * old group instead). The text is the one the option's single read
+     * produced above, which is what Node keys. */
+    ScrJsonBuf kb;
+    scr_jb_init(&kb);
+    scr_jb_putc(&kb, 'e');
+    scr_jb_put_number(&kb, (double)ecdh_key->len);
+    scr_jb_putc(&kb, ':');
+    for (size_t i = 0; i < ecdh_key->len; i++) scr_jb_putc(&kb, ecdh_key->data[i]);
+    ScrStr *suffix = scr_jb_finish(&kb);
+    ScrStr *keyed = scr_str_concat(key, suffix);
+    scr_str_release(suffix);
+    scr_str_release(key);
+    key = keyed;
+  }
   if (own_cert != NULL) {
     /* Node's agent keys pooled sockets by the client certificate too */
     if (!scr_tls_cli_set_own(cli, own_cert, own_key, NULL)) goto done;
@@ -5905,6 +6259,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   if (req != NULL) cli = NULL;
 done:
   scr_str_release(key);
+  scr_str_release(ecdh_key);
   if (cli != NULL) scr_tls_cli_free(cli);
   scr_str_release(servername);
   scr_bytes_release(ca);
@@ -5973,7 +6328,7 @@ ScrBytes *scr_tls_pem_from_dyn(const ScrDyn *v, const char *what) {
  * being dropped without an error. Undocumented keys drop, exactly Node. */
 static const char *const SCR_TLS_SRV_FENCED_OPTIONS[] = {
   "ALPNProtocols", "ALPNCallback", "allowHalfOpen", "certificateCompression", "ciphers",
-  "clientCertEngine", "crl", "dhparam", "ecdhCurve", "enableTrace",
+  "clientCertEngine", "crl", "dhparam", "enableTrace",
   "handshakeTimeout", "highWaterMark", "honorCipherOrder", "keepAlive",
   "keepAliveInitialDelay", "maxVersion", "minVersion", "noDelay",
   "pauseOnConnect", "pfx", "privateKeyEngine",
@@ -6053,7 +6408,9 @@ static bool scr_tls_dhparam_validate(const ScrDyn *opts) {
 
 static bool scr_tls_opts_validate(const ScrDyn *opts) {
   if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true;
-  static const char *const STR_OPTS[] = { "ciphers", "ecdhCurve", "sessionIdContext", NULL };
+  /* ecdhCurve is not here: the group reader validates it on the one read it
+   * makes, as Node's configSecureContext does (a getter therefore runs once). */
+  static const char *const STR_OPTS[] = { "ciphers", "sessionIdContext", NULL };
   for (size_t i = 0; STR_OPTS[i] != NULL; i++) {
     ScrDyn *v = NULL;
     if (!scr_tls_opt_read(opts, STR_OPTS[i], strlen(STR_OPTS[i]), &v)) return false;
@@ -6230,6 +6587,19 @@ static bool scr_tls_srv_opt_member(const ScrDynProp *e, const ScrDyn *v, bool de
     return true; /* without client certificates it has no effect */
   }
   if (server_ok && strcmp(e->key, "ALPNProtocols") == 0) return true;
+  /* ecdhCurve's string is parsed (with OpenSSL's unknown-name error) by the
+   * creator, after the walk's certificate and version work, as Node's
+   * configSecureContext sets the curve after the certificates. The h2 server
+   * builds its TLS config from cert and key alone, so the option keeps its
+   * fence there. */
+  if (strcmp(e->key, "ecdhCurve") == 0) {
+    if (strcmp(api, "http2.createSecureServer") == 0) {
+      scr_tls_opt_fence(api, e->key,
+                        "ecdhCurve lowers on tls.createServer, https.createServer, tls.createSecureContext and tls.connect");
+      return false;
+    }
+    return true;
+  }
   if (versions_ok && (strcmp(e->key, "minVersion") == 0 || strcmp(e->key, "maxVersion") == 0))
     return true;
   /* scr_tls_versions_dyn validated secureProtocol (and its conflict with a
@@ -6256,12 +6626,18 @@ static bool scr_tls_srv_opt_member(const ScrDynProp *e, const ScrDyn *v, bool de
   return true;
 }
 
+/* The walk's typed records: cert, key and passphrase, the client-auth and
+ * version members, and (when the caller asks for it) ecdhCurve, whose one
+ * ordinary read is handed back in `ecdh_curve_out` so the creator applies the
+ * value the walk validated. */
 static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrBytes **cert_out,
                                      ScrBytes **key_out, ScrStr **pass_out, bool server_ok,
-                                     bool versions_ok, ScrTlsClientAuth *auth) {
+                                     bool versions_ok, ScrTlsClientAuth *auth,
+                                     ScrDyn **ecdh_curve_out) {
   *cert_out = NULL;
   *key_out = NULL;
   if (pass_out != NULL) *pass_out = NULL;
+  if (ecdh_curve_out != NULL) *ecdh_curve_out = NULL;
   if (auth != NULL)
     *auth = (ScrTlsClientAuth){.request = false, .reject = true, .reject_seen = false,
                                .reject_truthy = false, .ca = NULL};
@@ -6270,7 +6646,7 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
     ScrDyn *plain = scr_dyn_typed_ref_materialize(opts);
     if (plain == NULL) return false;
     bool ok = scr_tls_srv_opts_walk_ex(plain, api, cert_out, key_out, pass_out, server_ok,
-                                       versions_ok, auth);
+                                       versions_ok, auth, ecdh_curve_out);
     scr_dyn_release(plain);
     return ok;
   }
@@ -6347,6 +6723,25 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
     scr_dyn_release(v);
     if (!member_ok) goto done;
   }
+  if (ecdh_curve_out != NULL) {
+    /* Node's configSecureContext reads ecdhCurve after the certificates and
+     * before it builds the context, with one ordinary property access (an
+     * accessor runs there, and a documented option inherited from the
+     * record's prototype counts), then validates it as a string. */
+    ScrDyn *value = scr_dyn_obj_read(opts, "ecdhCurve", 9);
+    if (value == NULL && scr_exc_pending()) goto done;
+    if (value == NULL) value = scr_dyn_retain(scr_dyn_undefined());
+    if (value->kind != SCR_DYN_UNDEF) {
+      if (value->kind != SCR_DYN_STR) {
+        scr_dyn_prop_type_fail("options.ecdhCurve", "of type string", value);
+        scr_dyn_release(value);
+        goto done;
+      }
+      *ecdh_curve_out = value; /* moves the +1 */
+      value = NULL;
+    }
+    scr_dyn_release(value);
+  }
   /* A getter that deletes one of the certificate members while the walk runs
    * would weaken the server (an unread requestCert reads as absent): refuse
    * the construction instead of quietly changing it. */
@@ -6404,6 +6799,10 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
   }
   ok = true;
 done:
+  if (!ok && ecdh_curve_out != NULL) {
+    scr_dyn_release(*ecdh_curve_out);
+    *ecdh_curve_out = NULL;
+  }
   for (size_t i = 0; i < member_count; i++) free(member_keys[i]);
   free(member_keys);
   free(member_lens);
@@ -6427,7 +6826,24 @@ done:
 
 bool scr_tls_srv_opts_walk(const ScrDyn *opts, const char *api, ScrBytes **cert_out,
                             ScrBytes **key_out, ScrStr **pass_out) {
-  return scr_tls_srv_opts_walk_ex(opts, api, cert_out, key_out, pass_out, false, false, NULL);
+  return scr_tls_srv_opts_walk_ex(opts, api, cert_out, key_out, pass_out, false, false, NULL, NULL);
+}
+
+/* Parse the ecdhCurve value a runtime walk validated (+1, nullable) onto a
+ * server config. False with the exception pending. */
+static bool scr_tls_srv_apply_groups(ScrTlsSrv *srv, const ScrDyn *ecdh) {
+  if (ecdh == NULL) return true;
+  if (!scr_tls_groups_parse(ecdh, "options.ecdhCurve", &srv->groups.asked)) return false;
+  scr_tls_groups_install(&srv->conf, &srv->groups);
+  return true;
+}
+
+/* The same for a created server (the runtime walks of tls.createServer and
+ * https.createServer share this). False with the exception pending. */
+static bool scr_tls_srv_apply_ecdh_curve(ScrNetServer *s, const ScrDyn *ecdh) {
+  ScrTlsSrv *srv = scr_tls_srv_of_server_or_null(s);
+  if (srv == NULL) return true;
+  return scr_tls_srv_apply_groups(srv, ecdh);
 }
 
 /* createSecureContext over a RUNTIME options record: Node's typed
@@ -6444,13 +6860,25 @@ ScrSecureCtx *scr_tls_create_secure_context_dyn(const ScrDyn *opts /*borrowed*/)
   /* requestCert and rejectUnauthorized are no context options: Node's
    * createSecureContext ignores them */
   ScrTlsClientAuth auth;
+  ScrDyn *ecdh = NULL;
   if (!scr_tls_srv_opts_walk_ex(opts, "tls.createSecureContext", &cert, &key, &pass, false, true,
-                                &auth))
+                                &auth, &ecdh))
     return NULL;
   ScrSecureCtx *c = scr_tls_secure_context_new(
       cert != NULL ? (const char *)cert->data : NULL, cert != NULL ? cert->len : 0,
       key != NULL ? (const char *)key->data : NULL, key != NULL ? key->len : 0, pass);
   if (c != NULL) {
+    bool parsed = ecdh == NULL || scr_tls_groups_parse(ecdh, "options.ecdhCurve", &c->groups.asked);
+    scr_dyn_release(ecdh);
+    ecdh = NULL;
+    if (!parsed) {
+      scr_secure_ctx_release(c);
+      scr_str_release(pass);
+      scr_bytes_release(auth.ca);
+      scr_bytes_release(cert);
+      scr_bytes_release(key);
+      return NULL;
+    }
     c->min_version = min_version;
     c->max_version = max_version;
     if (auth.ca != NULL) {
@@ -6470,6 +6898,7 @@ ScrSecureCtx *scr_tls_create_secure_context_dyn(const ScrDyn *opts /*borrowed*/)
       c->has_ca = true;
     }
   }
+  scr_dyn_release(ecdh);
   scr_str_release(pass);
   scr_bytes_release(auth.ca);
   scr_bytes_release(cert);
@@ -6509,8 +6938,10 @@ ScrNetServer *scr_tls_create_server_dyn(const ScrDyn *opts /*borrowed*/,
   ScrTlsClientAuth auth = {0};
   char **alpn = NULL;
   ScrNetServer *s = NULL;
+  ScrDyn *ecdh = NULL;
   if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "tls.createServer")) goto done;
-  if (!scr_tls_srv_opts_walk_ex(opts, "tls.createServer", &cert, &key, NULL, true, true, &auth))
+  if (!scr_tls_srv_opts_walk_ex(opts, "tls.createServer", &cert, &key, NULL, true, true, &auth,
+                                &ecdh))
     goto done;
   /* The Server constructor converts ALPNProtocols after the secure
    * context validates (Node's order). */
@@ -6521,7 +6952,12 @@ ScrNetServer *scr_tls_create_server_dyn(const ScrDyn *opts /*borrowed*/,
                                  min_version, max_version, NULL, NULL, &auth);
   handler = NULL;
   alpn = NULL;
+  if (s != NULL && !scr_tls_srv_apply_ecdh_curve(s, ecdh)) {
+    scr_net_server_release(s);
+    s = NULL;
+  }
 done:
+  scr_dyn_release(ecdh);
   scr_bytes_release(cert);
   scr_bytes_release(key);
   scr_bytes_release(auth.ca);
@@ -6692,6 +7128,7 @@ ScrNetServer *scr_https_create_server_dyn(const ScrDyn *opts /*borrowed*/,
   ScrHttpsHttpOpts http;
   memset(&http, 0, sizeof http);
   ScrNetServer *s = NULL;
+  ScrDyn *ecdh = NULL;
   if (opts != NULL && opts->kind == SCR_DYN_TYPED_REF) {
     plain = scr_dyn_typed_ref_materialize(opts);
     if (plain == NULL) goto done;
@@ -6702,7 +7139,7 @@ ScrNetServer *scr_https_create_server_dyn(const ScrDyn *opts /*borrowed*/,
   int min_version = 12, max_version = 13;
   if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "https.createServer")) goto done;
   if (!scr_tls_srv_opts_walk_ex(opts, "https.createServer", &cert, &key, NULL, false, true,
-                                &auth))
+                                &auth, &ecdh))
     goto done;
   if (!scr_tls_versions_available(min_version, max_version)) {
     scr_tls_opt_fence("https.createServer", "maxVersion",
@@ -6713,8 +7150,13 @@ ScrNetServer *scr_https_create_server_dyn(const ScrDyn *opts /*borrowed*/,
                                     (const char *)key->data, key->len, handler, fn, &auth,
                                     min_version, max_version);
   handler = NULL;
+  if (s != NULL && !scr_tls_srv_apply_ecdh_curve(s, ecdh)) {
+    scr_net_server_release(s);
+    s = NULL;
+  }
   if (s != NULL && has_http) scr_https_apply_http_options(s, &http);
 done:
+  scr_dyn_release(ecdh);
   scr_https_release_http_options(&http);
   scr_dyn_release(plain);
   scr_bytes_release(auth.ca);
@@ -6859,6 +7301,18 @@ void scr_tls_server_set_secure_context(ScrNetServer *server, const ScrDyn *optio
   s->default_ctx = c;
   /* New connections use the replacement context's version bounds. */
   (void)scr_tls_conf_versions(&s->conf, c->min_version, c->max_version);
+  /* Node builds a fresh SSL_CTX from these options, so the group list is the
+   * new context's: its ecdhCurve, or the default order when it carries none. */
+  free(s->groups.asked);
+  s->groups.asked = NULL;
+  if (c->groups.asked != NULL) {
+    size_t n = 0;
+    while (c->groups.asked[n] != 0) n++;
+    s->groups.asked = malloc((n + 1) * sizeof *s->groups.asked);
+    if (s->groups.asked == NULL) scr_tls_oom();
+    memcpy(s->groups.asked, c->groups.asked, (n + 1) * sizeof *s->groups.asked);
+  }
+  scr_tls_groups_install(&s->conf, &s->groups);
   mbedtls_ssl_conf_cert_cb(&s->conf, &scr_tls_f_cert);
 }
 
@@ -6949,6 +7403,7 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
   ScrBytes *cert = NULL, *key = NULL;
   ScrTlsClientAuth auth = {.request = false, .reject = false, .ca = NULL};
   char **alpn = NULL;
+  ScrDyn *ecdh = NULL;
   ScrTlsSrv *srv = NULL;
   ScrNetSocket *t = NULL;
   for (size_t i = 0; record != NULL && i < scr_dyn_obj_count(record); i++) {
@@ -6980,13 +7435,15 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
                       "Node starts no handshake for a client-mode TLSSocket; tls.connect({ socket }) runs the client handshake over an open socket");
     goto done;
   }
+  /* A client-mode socket's options are not read past this point. */
   /* Node serves a secureContext as it is: the record's cert, key and
    * other context options are not read then. The socket's own options
    * still apply, so the ones without a lowering fence either way:
    * requestCert lowers with cert and key, whose ca the walk reads. */
   if (ctx == NULL) {
     if (!scr_tls_versions_dyn(record, &min_version, &max_version, api)) goto done;
-    if (!scr_tls_srv_opts_walk_ex(record, api, &cert, &key, NULL, true, true, &auth)) goto done;
+    if (!scr_tls_srv_opts_walk_ex(record, api, &cert, &key, NULL, true, true, &auth, &ecdh))
+      goto done;
     /* a standalone socket requires a certificate only for a truthy
      * rejectUnauthorized (null, 0, '' and false all allow); tls.Server's
      * true default does not apply. The walk read the member through
@@ -7003,6 +7460,13 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
                                       (const char *)key->data, key->len, false);
   if (srv == NULL) goto done;
   srv->standalone = true;
+  /* a context brought its own list (scr_tls_srv_from_ctx); a record's
+   * ecdhCurve applies to the config this socket builds */
+  if (ctx == NULL && !scr_tls_srv_apply_groups(srv, ecdh)) {
+    scr_tls_srv_release(srv);
+    srv = NULL;
+    goto done;
+  }
   scr_tls_srv_client_auth(srv, ctx == NULL ? &auth : NULL);
   srv->alpn = alpn; /* moves */
   alpn = NULL;
@@ -7045,6 +7509,7 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
   scr_net_sock_set_transport(t, &SCR_TLS_OPS, ts);
   scr_net_sock_adopt_start(t);
 done:
+  scr_dyn_release(ecdh);
   scr_bytes_release(cert);
   scr_bytes_release(key);
   scr_bytes_release(auth.ca);
@@ -7198,7 +7663,7 @@ static bool scr_tls_alpn_dyn(const ScrDyn *v, char ***out) {
 static const char *const SCR_TLS_CONNECT_FENCED_OPTIONS[] = {
   "allowHalfOpen", "autoSelectFamily",
   "autoSelectFamilyAttemptTimeout", "certificateCompression", "checkServerIdentity",
-  "clientCertEngine", "dhparam", "ecdhCurve",
+  "clientCertEngine", "dhparam",
   "enableTrace", "family", "fd", "hints", "highWaterMark",
   "honorCipherOrder", "keepAlive", "keepAliveInitialDelay",
   "localAddress", "localPort", "lookup", "minDHSize", "noDelay", "onread", "pfx",
@@ -7344,6 +7809,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   ScrBytes *session_opt = NULL; /* options.session: the session to resume */
   const ScrStr *servername = NULL;
   const ScrStr *ciphers = NULL; /* options.ciphers: the cipher string Node splits */
+  const ScrDyn *ecdh_curve = NULL; /* options.ecdhCurve: the groups to offer */
   const ScrStr *passphrase = NULL;
   char **alpn = NULL;
   const ScrDyn *alpn_value = NULL;
@@ -7459,6 +7925,13 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         continue;
       }
       if (strcmp(e.key, "minVersion") == 0 || strcmp(e.key, "maxVersion") == 0) continue;
+      if (strcmp(e.key, "ecdhCurve") == 0) {
+        /* Node hands the string to the engine as the context is built; the
+         * parse (with its unknown-name error) runs after this walk, once
+         * every option's own validation has had its say. */
+        ecdh_curve = v;
+        continue;
+      }
       if (strcmp(e.key, "timeout") == 0) {
         /* `if (options.timeout) tlssock.setTimeout(options.timeout)` */
         timeout_value = scr_tls_dyn_truthy(v) ? v : NULL;
@@ -7554,6 +8027,14 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
       !scr_tls_cli_apply_cipher_options(cli, ciphers, min_version, max_version)) {
     goto done;
   }
+  if (ecdh_curve != NULL &&
+      !scr_tls_groups_parse(ecdh_curve, "options.ecdhCurve", &cli->groups.asked)) {
+    goto done;
+  }
+  /* The list is installed once both the level policy and the option are
+   * known, so either order of the two leaves the same handshake. */
+  scr_tls_groups_install(&cli->conf, &cli->groups);
+  scr_tls_cli_groups_finish(cli, max_version);
   if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
   if (session_opt != NULL) scr_tls_cli_set_session(cli, session_opt);
   if ((own_cert != NULL || own_key != NULL) &&

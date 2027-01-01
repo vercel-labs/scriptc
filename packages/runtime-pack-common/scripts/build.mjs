@@ -706,6 +706,10 @@ async function build() {
         ...vendorTarget,
         "-std=c11",
         "-O2",
+        // The runtime draws the coins of the deterministic entry points it
+        // calls, so the randomized wrappers and their randombytes hook stay
+        // out (a TLS program links this archive without the crypto unit).
+        "-DMLK_CONFIG_NO_RANDOMIZED_API",
         "-I",
         mlkem,
         "-I",

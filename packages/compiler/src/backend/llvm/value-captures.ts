@@ -100,6 +100,9 @@ export class ValueCaptures {
       } else if (capture.type.kind === "f64" || capture.type.kind === "procStream") {
         layout.slots.push({ kind: "f64", index: layout.scalars.length });
         layout.scalars.push("double");
+      } else if (capture.type.kind === "i64" || capture.type.kind === "u64") {
+        layout.slots.push({ kind: "i64", index: layout.scalars.length });
+        layout.scalars.push("i64");
       } else {
         layout.slots.push({ kind: "reference", index: layout.references.length });
         layout.references.push(capture.type);
@@ -296,6 +299,7 @@ export type EnvironmentSlot =
   | { kind: "box"; index: number }
   | { kind: "reference"; index: number }
   | { kind: "f64"; index: number }
+  | { kind: "i64"; index: number }
   | { kind: "bool"; index: number };
 
 export interface EnvironmentLayout {
@@ -303,7 +307,7 @@ export interface EnvironmentLayout {
   /** The types of the reference values, in slot order. */
   references: IrLocal["type"][];
   /** The storage types of the scalar values, in slot order. */
-  scalars: ("double" | "i8")[];
+  scalars: ("double" | "i64" | "i8")[];
   /** By capture index. */
   slots: EnvironmentSlot[];
 }

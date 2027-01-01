@@ -1,9 +1,8 @@
 name: Release
 
+# Releases are triggered explicitly via workflow_dispatch from main or a release/X.Y.Z branch so ordinary merges
+# to main do not start release runs.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
     inputs:
       require_green_ci:
@@ -50,12 +49,11 @@ jobs:
 
   check-release:
     name: Check for new version
-    # Releases publish from main only: canary is the integration branch, and a
-    # manual dispatch on canary must not publish. Every later job needs this
-    # job's outputs, so a run on another ref builds and publishes nothing.
+    # Releases publish from main or a release/* branch only: canary and feature branches must not publish. Every
+    # later job needs this job's outputs, so a run on another ref builds and publishes nothing.
     # The private mirror carries this file too; only the public repo
     # publishes (the trusted publisher is pinned to it).
-    if: github.repository == 'vercel-labs/scriptc' && github.ref == 'refs/heads/main'
+    if: github.repository == 'vercel-labs/scriptc' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -148,10 +146,11 @@ jobs:
             'libnode-linux-x64-gnu', 'libnode-linux-arm64-gnu',
             'libnode-darwin-arm64', 'libnode-darwin-x64',
           ]);
-          const runs = api(`repos/${repo}/actions/workflows/release.yml/runs?branch=main&status=completed&per_page=100`).workflow_runs;
+          const branch = process.env.GITHUB_REF_NAME || 'main';
+          const runs = api(`repos/${repo}/actions/workflows/release.yml/runs?branch=${encodeURIComponent(branch)}&status=completed&per_page=100`).workflow_runs;
           let artifactRun;
           for (const run of runs) {
-            if (String(run.id) === process.env.GITHUB_RUN_ID || run.head_branch !== 'main' ||
+            if (String(run.id) === process.env.GITHUB_RUN_ID || run.head_branch !== branch ||
                 run.head_repository?.full_name !== repo || !['push', 'workflow_dispatch'].includes(run.event)) continue;
             // Release orchestration, packaging validation, and their tests do
             // not change the compiled payloads in native build artifacts.
@@ -742,7 +741,8 @@ jobs:
     needs: [check-release, publish]
     if: >-
       !cancelled() && needs.check-release.outputs.should_release == 'true' &&
-      needs.publish.result == 'success' && github.ref == 'refs/heads/main' &&
+      needs.publish.result == 'success' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) &&
       needs.check-release.outputs.go_frontend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -771,7 +771,8 @@ jobs:
     needs: [check-release, publish]
     if: >-
       !cancelled() && needs.check-release.outputs.should_release == 'true' &&
-      needs.publish.result == 'success' && github.ref == 'refs/heads/main' &&
+      needs.publish.result == 'success' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) &&
       needs.check-release.outputs.python_frontend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15

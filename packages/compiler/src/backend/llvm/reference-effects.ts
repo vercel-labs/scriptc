@@ -83,8 +83,10 @@ function expressionPreservesEdges(
     case "nullish":
     case "ternary":
     case "seqExpr":
+      return true;
     case "fieldGet":
     case "recordGet":
+      return e.take !== true;
     case "unionNarrow":
     case "unionIsTag":
     case "unionWrap":

@@ -637,12 +637,6 @@
  },
  {
   "file": "scr_fetch.c",
-  "function": "sf_any_signal_list",
-  "message": "AbortSignal.any over this iterable has no lowering; pass an array",
-  "code": "SC2020"
- },
- {
-  "file": "scr_fetch.c",
   "function": "scr_fetch_stream_new",
   "message": "byte streams are not supported by static ReadableStream",
   "code": "SC2020"
@@ -1520,13 +1514,7 @@
  {
   "file": "scr_net.c",
   "function": "scr_net_dynh_srv_invoke",
-  "message": "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))",
-  "code": "SC2020"
- },
- {
-  "file": "scr_net.c",
-  "function": "scr_net_dynh_srv_invoke",
-  "message": "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))",
+  "message": "'Server.prototype.listen' on a dynamic value with an adopted handle is not supported yet [SC2020]",
   "code": "SC2020"
  },
  {
@@ -2022,12 +2010,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_util_callable.c",
-  "function": "uc_callbackified_call",
-  "message": "util.callbackify callbacks that are Proxy values have no lowering",
-  "code": "SC2020"
- },
- {
   "file": "scr_util_compare.c",
   "function": "util_deep_refused",
   "message": " is not supported yet",
@@ -2043,12 +2025,6 @@
   "file": "scr_util_timing.c",
   "function": "ut_set_ref",
   "message": "util.debounce ref() and unref() after the debounced function is unreachable have no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_util_timing.c",
-  "function": "ut_function_arg",
-  "message": "util.%s over Proxy functions has no lowering",
   "code": "SC2020"
  },
  {
@@ -2140,6 +2116,12 @@
   "function": "scr_gen_delegate_fence",
   "message": "",
   "code": "SC1071"
+ },
+ {
+  "file": "scr_async_dyn.c",
+  "function": "scr_crypto_digest_call",
+  "message": "Unsupported WebCrypto digest algorithm or BufferSource",
+  "code": "SC2020"
  },
  {
   "file": "scr_async_dyn.c",

@@ -187,7 +187,10 @@ export function buildClassGraph(
   };
   for (const meta of metaMap.values()) {
     if (meta.base === null) number(meta, meta);
-    meta.hierarchy = meta.base !== null || meta.children.length > 0;
+    // Runtime-backed classes (ScrError, ScrEmitter, ScrEventTarget, ScrEvent,
+    // and streams) embed the vtable pointer at field 1 in C regardless of
+    // whether any subclass is present in this module.
+    meta.hierarchy = meta.base !== null || meta.children.length > 0 || meta.def.runtime === true;
   }
   // The runtime reads the vtable word of runtime-rooted hierarchies (Error,
   // EventEmitter, EventTarget, Event and the streams) and 32-bit targets

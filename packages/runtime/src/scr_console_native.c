@@ -1602,7 +1602,12 @@ static ScrDyn *scr_table_view(ScrDyn *d) {
 static ScrDyn *scr_table_properties_view(ScrDyn *d) {
   ScrDyn *view = scr_table_view(d);
   while (view != NULL && view->kind == SCR_DYN_PROXY) {
-    ScrDyn *target = scr_dyn_retain(view->v.proxy.target);
+    ScrDyn *target = scr_dyn_proxy_target(view, "IsArray");
+    if (target == NULL) {
+      scr_dyn_release(view);
+      return NULL;
+    }
+    target = scr_dyn_retain(target);
     scr_dyn_release(view);
     view = scr_table_view(target);
     scr_dyn_release(target);
@@ -1838,6 +1843,11 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
                         : scr_console_target_colors_mode(2, scr_process_is_tty(1));
   ScrDyn *data = scr_table_view(data_in);
   ScrDyn *props = properties->kind == SCR_DYN_UNDEF ? NULL : scr_table_properties_view(properties);
+  if (scr_exc_pending()) {
+    scr_dyn_release(props);
+    scr_dyn_release(data);
+    return;
+  }
   if (props != NULL && props->kind != SCR_DYN_ARR) {
     scr_dyn_arg_type_fail("properties", "an instance of Array", props);
     scr_dyn_release(props);

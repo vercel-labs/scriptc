@@ -583,8 +583,13 @@ export class ReferenceWrites {
       case "nullish":
       case "ternary":
       case "seqExpr":
+        return;
       case "fieldGet":
+        if (e.take === true) sink.add(this.fieldKey(e.className, e.field));
+        return;
       case "recordGet":
+        if (e.take === true) sink.add(`r:${e.field}`);
+        return;
       case "unionNarrow":
       case "unionIsTag":
       case "unionWrap":

@@ -2469,9 +2469,12 @@ function lowerNetServerMethodCall(
       );
       for (let i = count - 1; i >= 3; i--)
         fence = afterIgnoredListenArg(lowerer, lowerer.lowerExprExpecting(nodes[i]!, DYN), fence);
+      const argc = numLit(count, loc);
       return listenResult(
         cb === null ? "net.listenDyn" : "net.listenDynCb",
-        cb === null ? [receiver, ...positional, fence] : [receiver, ...positional, cb, fence],
+        cb === null
+          ? [receiver, ...positional, argc, fence]
+          : [receiver, ...positional, argc, cb, fence],
       );
     };
     if (args.length > 4) {
@@ -8666,6 +8669,7 @@ const TLS_SECURE_PROTOCOL_OPTIONS: ReadonlySet<string> = new Set(["secureProtoco
 const TLS_SERVER_RUNTIME_OPTIONS: ReadonlySet<string> = new Set([
   "ALPNCallback",
   "ALPNProtocols",
+  "ecdhCurve",
   "minVersion",
   "maxVersion",
   ...TLS_CLIENT_AUTH_OPTIONS,
@@ -8673,10 +8677,19 @@ const TLS_SERVER_RUNTIME_OPTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** https.createServer literals the runtime walk implements: the client-auth
- * members plus secureProtocol, whose validation and bounds the https
- * runtime server now applies. minVersion/maxVersion keep their static
+ * members, secureProtocol and ecdhCurve, whose validation and bounds the
+ * https runtime server now applies. minVersion/maxVersion keep their static
  * lowering there. */
 const TLS_HTTPS_SERVER_RUNTIME_OPTIONS: ReadonlySet<string> = new Set([
+  "ecdhCurve",
+  ...TLS_CLIENT_AUTH_OPTIONS,
+  ...TLS_SECURE_PROTOCOL_OPTIONS,
+]);
+
+/** tls.createSecureContext options the runtime walk implements: the client
+ * auth members, secureProtocol and the group list. */
+const TLS_SECURE_CONTEXT_RUNTIME_OPTIONS: ReadonlySet<string> = new Set([
+  "ecdhCurve",
   ...TLS_CLIENT_AUTH_OPTIONS,
   ...TLS_SECURE_PROTOCOL_OPTIONS,
 ]);
@@ -9254,7 +9267,7 @@ function lowerTlsModuleCall(
       args[0]!,
       "tls.createSecureContext",
       false,
-      new Set([...TLS_CLIENT_AUTH_OPTIONS, ...TLS_SECURE_PROTOCOL_OPTIONS]),
+      TLS_SECURE_CONTEXT_RUNTIME_OPTIONS,
     );
     if (opts.dyn !== undefined) {
       return {
@@ -10555,6 +10568,10 @@ function runtimeRequestOptions(
         (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) &&
         (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
         (prop.name.text === "socketPath" ||
+          // ecdhCurve: a TLS member the runtime request walk reads and the
+          // static walk has no slot for (it is the group list the request's
+          // connection is built with, and part of the agent's pool key)
+          (secureish && prop.name.text === "ecdhCurve") ||
           // a client certificate: the runtime request walk reads cert and key
           (secureish && (prop.name.text === "cert" || prop.name.text === "key")) ||
           // a scalar option whose value is not the walk's type (an untyped

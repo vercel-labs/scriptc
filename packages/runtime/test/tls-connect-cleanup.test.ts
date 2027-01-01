@@ -31,6 +31,8 @@ const linux = process.platform === "linux";
  * tests/harness/library-multi.test.ts uses for its inspect probe. */
 const omittedSources = new Set([
   "scr_tls.c", // included by test_tls_connect_cleanup.c
+  "scr_dyn_proxy.c", // the Proxy build's alternative to scr_json.c (both define its symbols)
+  "scr_tls_hybrid.c", // the option walks reach no key exchange; the test answers its entry points
   "scr_abort.c", // compiles scr_fetch.c's abort surface with it
   "scr_brotli.c",
   "scr_zstd.c",

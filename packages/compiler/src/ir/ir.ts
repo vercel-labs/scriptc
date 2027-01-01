@@ -1840,6 +1840,10 @@ export interface IrRecordLink {
 
 export interface IrClassDef {
   name: string;
+  /** Single-owner / unique object marker: instances drop their reference-count
+   * word, skip cycle tracing, and tear down their owned subtree iteratively
+   * when released. Verified by `backend/tree-classes.ts` (SC7010 on violation). */
+  singleOwner?: true;
   /** Present for a class evaluated inside a function. Each evaluation owns
    * fresh identity and these shared binding boxes; instance layouts carry a
    * private class-object pointer after their source fields. */
@@ -2668,8 +2672,9 @@ export type IrStmt =
   /** Element write `a[i] = v` — statement-only, like `assign`. Valid indices
    * are canonical array indices; writes beyond length grow the array and
    * leave the intervening positions as holes. Ownership of a refcounted value
-   * MOVES into the array; the replaced element is released. */
-  | { kind: "arraySet"; arr: IrExpr; index: IrExpr; value: IrExpr; loc: SrcLoc }
+   * MOVES into the array; the replaced element is released. `inBounds: true`
+   * asserts `0 <= i < a.filled` (dense, hole-free prefix) under `checked-facts`. */
+  | { kind: "arraySet"; arr: IrExpr; index: IrExpr; value: IrExpr; loc: SrcLoc; inBounds?: true }
   /** Writable `a.length = n`: growth creates holes and truncation releases
    * removed reference elements. Invalid array lengths raise a catchable
    * RangeError from the runtime. `pop` marks the stores that implement
@@ -3592,8 +3597,9 @@ export type IrExpr =
   | { kind: "arrayNewLen"; length: IrExpr; type: IrType; loc: SrcLoc }
   /** Element read `a[i]`. Index is f64; the low-level accessors require a
    * proven present slot and trap on a hole. For refcounted elements the result
-   * is a fresh owned (+1) reference. */
-  | { kind: "arrayGet"; arr: IrExpr; index: IrExpr; type: IrType; loc: SrcLoc }
+   * is a fresh owned (+1) reference. `inBounds: true` asserts
+   * `0 <= i < a.filled` (dense, hole-free prefix) under `checked-facts`. */
+  | { kind: "arrayGet"; arr: IrExpr; index: IrExpr; type: IrType; loc: SrcLoc; inBounds?: true }
   /** Presence query for an array index. Invalid/non-index keys and holes
    * answer false without reading the slot; present undefined answers true.
    * The ordinary-read lowering must use arrayState before selecting its
@@ -4029,8 +4035,18 @@ export type IrExpr =
       loc: SrcLoc;
       targets?: string[];
     }
-  /** Field read `obj.f`. Refcounted fields come out retained (+1). */
-  | { kind: "fieldGet"; obj: IrExpr; className: string; field: string; type: IrType; loc: SrcLoc }
+  /** Field read `obj.f`. Refcounted fields come out retained (+1), unless
+   * `take: true` atomically moves the pointer out and writes NULL back into
+   * the nullable field without touching any reference count. */
+  | {
+      kind: "fieldGet";
+      obj: IrExpr;
+      className: string;
+      field: string;
+      type: IrType;
+      loc: SrcLoc;
+      take?: true;
+    }
   /** Record literal `{ a: 1, b: "x" }`. `type` is the record type; `fields`
    * are in SOURCE order (JS evaluates property values in source order) and
    * cover the shape's fields exactly once each (validated — a source literal
@@ -4066,9 +4082,19 @@ export type IrExpr =
       loc: SrcLoc;
     }
   /** Record field read `r.f` — mirrors `fieldGet`: refcounted fields come
-   * out retained (+1). A field in its ABSENT state (fieldAbsent) reads as
+   * out retained (+1), unless `take: true` atomically moves the pointer out
+   * and writes NULL back into the nullable field without touching any
+   * reference count. A field in its ABSENT state (fieldAbsent) reads as
    * the ordinary undefined arm. */
-  | { kind: "recordGet"; obj: IrExpr; shapeId: string; field: string; type: IrType; loc: SrcLoc }
+  | {
+      kind: "recordGet";
+      obj: IrExpr;
+      shapeId: string;
+      field: string;
+      type: IrType;
+      loc: SrcLoc;
+      take?: true;
+    }
   /** Dynamic-keyed record read `r[k]` (string key, evaluated at runtime).
    * Declared fields are tried FIRST (an emitted string-switch — field
    * access exactness is preserved: a declared name always answers from the
@@ -4519,7 +4545,18 @@ export type IrExpr =
    * type predicate or assertion function), so a wrong proof cannot read the
    * payload as another arm.
    * Refcounted payloads come out retained (+1). */
-  | { kind: "unionNarrow"; unionId: string; tag: number; value: IrExpr; type: IrType; loc: SrcLoc }
+  | {
+      kind: "unionNarrow";
+      unionId: string;
+      tag: number;
+      value: IrExpr;
+      type: IrType;
+      loc: SrcLoc;
+      /** Frontend-asserted tag/non-null fact under `checked-facts`: drops the
+       * runtime tag check in release builds and traps with a checked-fact
+       * violation in debug verify / sanitized builds. */
+      uncheckedTag?: true;
+    }
   /** Discriminant read `r.kind` on a union receiver: every arm is a
    * record/class possessing field `field` with the SAME primitive IR type
    * (f64|string|bool — `type`). Backends switch on the runtime tag and read

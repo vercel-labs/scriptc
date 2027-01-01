@@ -1,4 +1,11 @@
-import type { IrBytesElem, IrExpr, IrFunction, IrLocal, IrStmt } from "./ir.js";
+import {
+  isNativeIntType,
+  type IrBytesElem,
+  type IrExpr,
+  type IrFunction,
+  type IrLocal,
+  type IrStmt,
+} from "./ir.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 import { byteNumberAccess, byteNumberRange } from "./byte-numbers.js";
 import {
@@ -936,7 +943,12 @@ export function analyzeIntegerRangeFacts(
         range = conservative(e, facts);
         break;
     }
-    return remember(e, range);
+    // A native i64/u64 value is a foreign scalar (isNativeIntType): the facts
+    // here are JS Number facts — ToInt32 complements, wrapping sums — and they
+    // do not describe a fixed-width integer. A reader that trusted one as an
+    // array index would skip a bounds or hole check on a value the analysis
+    // never proved, so a native integer records no fact and answers none.
+    return remember(e, isNativeIntType(e.type) ? null : range);
   }
   /** An unknown node: do not assume the traversal order is an evaluation
    * order. Every child gets the same conservative entry state. */

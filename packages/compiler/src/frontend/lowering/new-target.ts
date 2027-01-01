@@ -232,6 +232,282 @@ function select(
   return result;
 }
 
+/** Whether returning the function from its enclosing function counts as an
+ * escape for the new.target scan. Coordinator decision d-1b8b15: a return
+ * into the program's own statically typed native code is a native use, not an
+ * escape (the gateway shape returns its provider function); exports and the
+ * other escapes still refuse. */
+const RETURN_COUNTS_AS_ESCAPE = false;
+
+/** The function-like node whose `new.target` this is (the nearest
+ * non-arrow function or the module). */
+function enclosingPlainFunction(node: ts.Node): ts.FunctionLikeDeclaration | null {
+  for (let p = node.parent; p !== undefined; p = p.parent) {
+    if (ts.isArrowFunction(p)) continue;
+    if (ts.isConstructorDeclaration(p)) return null;
+    if (ts.isFunctionLike(p) && !ts.isArrowFunction(p)) return p as ts.FunctionLikeDeclaration;
+    if (ts.isSourceFile(p)) return null;
+  }
+  return null;
+}
+
+/** The symbols that name `fn` from outside: its declaration name, a named
+ * function expression's own name, and the variable binding it initializes. */
+function functionNameSymbols(lowerer: Lowerer, fn: ts.FunctionLikeDeclaration): ts.Symbol[] {
+  const symbols: ts.Symbol[] = [];
+  const add = (node: ts.Node | undefined): void => {
+    if (node === undefined) return;
+    const symbol = lowerer.checker.getSymbolAtLocation(node);
+    if (symbol !== undefined && !symbols.includes(symbol)) symbols.push(symbol);
+  };
+  if (fn.name !== undefined && ts.isIdentifier(fn.name)) add(fn.name);
+  const parent = fn.parent;
+  if (parent !== undefined && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name))
+    add(parent.name);
+  return symbols;
+}
+
+/** Whether every use of `fn` in the program keeps it a local, directly called
+ * value: a call callee, a member access base, a typeof operand, or its own
+ * declaration. Returns the refusing reason for anything else. */
+function escapeOfFunction(
+  lowerer: Lowerer,
+  fn: ts.FunctionLikeDeclaration,
+  symbols: readonly ts.Symbol[],
+): string | null {
+  const wanted = new Set(symbols);
+  for (const sf of lowerer.moduleOrder) {
+    let reason: string | null = null;
+    ts.walkPreorder(sf, (node) => {
+      if (reason !== null || !ts.isIdentifier(node)) return;
+      const symbol = lowerer.resolveValueSymbol(node);
+      if (symbol === null || !wanted.has(symbol)) return;
+      const parent = node.parent;
+      if (parent === undefined) return;
+      // The `target` name of a `new.target` meta-property is not a reference.
+      if (ts.isMetaProperty(parent)) return;
+      // The declaration itself, or the initializer that names the function.
+      if (ts.isFunctionDeclaration(parent) && parent.name === node) return;
+      if (ts.isVariableDeclaration(parent) && parent.name === node) return;
+      if (ts.isFunctionExpression(parent) && parent.name === node) return;
+      if (ts.isTypeOfExpression(parent)) return;
+      if (ts.isCallExpression(parent) && parent.expression === node) return;
+      // `f.x`, `f.x = v`: members on the function value, not the value itself.
+      // `.prototype` is the exception: its `constructor` is the function
+      // again, so `f.prototype.constructor` could be constructed with new.
+      // `.bind` is the other: a bound copy is constructible as `new (f.bind(x))()`.
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+        if (parent.name.text === "prototype") reason = "its prototype exposes its constructor";
+        else if (parent.name.text === "bind") reason = "a bound copy of it is constructible";
+        return;
+      }
+      if (ts.isNewExpression(parent) && parent.expression === node) {
+        reason = "a 'new' site names it";
+        return;
+      }
+      if (ts.isExportSpecifier(parent)) {
+        reason = "it is exported";
+        return;
+      }
+      if (ts.isReturnStatement(parent)) {
+        if (RETURN_COUNTS_AS_ESCAPE) {
+          reason = "it is returned from its enclosing function";
+          return;
+        }
+        // Returning the function hands it to the enclosing function's
+        // callers, so their uses of the call's result decide: a caller that
+        // only calls it keeps the fold, and one that can construct it
+        // refuses.
+        const owner = enclosingPlainFunction(parent);
+        const escaped =
+          owner === null
+            ? "it is returned from the module's top level"
+            : returnedValueEscapes(lowerer, owner);
+        if (escaped !== null) reason = escaped;
+        return;
+      }
+      if (
+        ts.isBinaryExpression(parent) &&
+        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ) {
+        reason = "it is assigned to another value";
+        return;
+      }
+      reason = `it is handed on ('${parent.getText().slice(0, 40)}')`;
+    });
+    if (reason !== null) return reason;
+  }
+  return null;
+}
+
+/** Whether the function whose `new.target` this scan is deciding escapes when
+ * `owner` returns it. Returning it hands it to every caller of `owner`, so the
+ * callers' uses of the result are followed: a result that is only called (or
+ * read as a member, or stored once and then used so) cannot be constructed,
+ * while a result handed on, cast, stored in a container, returned again, or
+ * named by a `new` site can be. Stored copies count under every name they are
+ * bound to, and `owner.call(...)`/`owner.apply(...)` answer the same result.
+ * Anything the scan cannot follow answers a reason, which keeps the named
+ * refusal. */
+function returnedValueEscapes(lowerer: Lowerer, owner: ts.FunctionLikeDeclaration): string | null {
+  const ownerSymbols = functionNameSymbols(lowerer, owner);
+  if (ownerSymbols.length === 0) return "its enclosing function has no name to follow";
+  /** A call's result is the returned function itself; a stored copy is that
+   * value under another name, so its own uses are the same question. */
+  const queue: { symbols: readonly ts.Symbol[]; callResult: boolean }[] = [
+    { symbols: ownerSymbols, callResult: false },
+  ];
+  const seen = new Set<ts.Symbol>();
+  let reason: string | null = null;
+  /** Follow what the caller does with `invocation`'s value, which is the
+   * returned function: `owner(...)`, `owner.call(...)` and `owner.apply(...)`
+   * all answer it. */
+  const followResult = (invocation: ts.Expression): void => {
+    const use = invocation.parent;
+    if (use === undefined) return;
+    if (ts.isCallExpression(use) && use.expression === invocation) return;
+    if (ts.isTypeOfExpression(use)) return;
+    if (ts.isPropertyAccessExpression(use) && use.expression === invocation) {
+      if (use.name.text === "prototype")
+        reason = "a caller reads the returned function's prototype";
+      return;
+    }
+    if (
+      ts.isVariableDeclaration(use) &&
+      use.initializer === invocation &&
+      ts.isIdentifier(use.name)
+    ) {
+      const stored = lowerer.checker.getSymbolAtLocation(use.name);
+      if (stored !== undefined) queue.push({ symbols: [stored], callResult: true });
+      return;
+    }
+    if (ts.isReturnStatement(use)) {
+      const next = enclosingPlainFunction(use);
+      const nextSymbols = next === null ? [] : functionNameSymbols(lowerer, next);
+      if (nextSymbols.length === 0) {
+        reason = "a caller returns the result again to code this scan cannot follow";
+        return;
+      }
+      queue.push({ symbols: nextSymbols, callResult: false });
+      return;
+    }
+    reason = `a caller uses the returned function ('${use.getText().slice(0, 40)}')`;
+  };
+  /** The call whose callee is `callee`, through parentheses. */
+  const callOfCallee = (callee: ts.Expression): ts.CallExpression | undefined => {
+    let outer = callee;
+    while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+      outer = outer.parent;
+    const parent = outer.parent;
+    return parent !== undefined && ts.isCallExpression(parent) && parent.expression === outer
+      ? parent
+      : undefined;
+  };
+  while (queue.length > 0 && reason === null) {
+    const { symbols, callResult } = queue.shift()!;
+    const fresh = symbols.filter((symbol) => {
+      if (seen.has(symbol)) return false;
+      seen.add(symbol);
+      return true;
+    });
+    if (fresh.length === 0) continue;
+    const wanted = new Set(fresh);
+    for (const sf of lowerer.moduleOrder) {
+      if (reason !== null) break;
+      ts.walkPreorder(sf, (node) => {
+        if (reason !== null || !ts.isIdentifier(node)) return;
+        const symbol = lowerer.resolveValueSymbol(node);
+        if (symbol === null || !wanted.has(symbol)) return;
+        const parent = node.parent;
+        if (parent === undefined) return;
+        if (ts.isFunctionDeclaration(parent) && parent.name === node) return;
+        if (ts.isVariableDeclaration(parent) && parent.name === node) return;
+        if (ts.isFunctionExpression(parent) && parent.name === node) return;
+        if (ts.isTypeOfExpression(parent)) return;
+        if (ts.isNewExpression(parent) && parent.expression === node) {
+          reason = "a caller constructs the returned function";
+          return;
+        }
+        if (ts.isCallExpression(parent) && parent.expression === node) {
+          // `owner(...)` answers the returned function: what the caller does
+          // with it is the next question. Calling the returned function
+          // itself is not.
+          if (!callResult) followResult(parent);
+          return;
+        }
+        if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+          if (parent.name.text === "prototype") {
+            reason = "a caller reads the returned function's prototype";
+            return;
+          }
+          // A bound copy is callable and constructible: `new (f.bind(x))()`
+          // builds a new value from the same function.
+          if (parent.name.text === "bind") {
+            reason = "a caller binds the returned function into a value it can construct";
+            return;
+          }
+          // `owner.call(...)` and `owner.apply(...)` reach the factory without
+          // naming it as the callee, and their value is the returned function
+          // too. Reading those members without calling them is harmless.
+          if (!callResult && (parent.name.text === "call" || parent.name.text === "apply")) {
+            const invocation = callOfCallee(parent);
+            if (invocation !== undefined) followResult(invocation);
+            return;
+          }
+          return;
+        }
+        if (ts.isVariableDeclaration(parent) && parent.initializer === node) {
+          // `const alias = value` is the same value under another name, so
+          // the alias's uses are the same question.
+          const alias = ts.isIdentifier(parent.name)
+            ? lowerer.checker.getSymbolAtLocation(parent.name)
+            : undefined;
+          if (alias === undefined) {
+            reason = `a caller hands the returned function on ('${parent.getText().slice(0, 40)}')`;
+            return;
+          }
+          queue.push({ symbols: [alias], callResult });
+          return;
+        }
+        reason = `a caller hands the returned function on ('${parent.getText().slice(0, 40)}')`;
+      });
+    }
+  }
+  return reason;
+}
+
+/** Whether the plain function whose body contains `expr` provably cannot be
+ * constructed or reached by an unknown caller: no `new` site names it, it is
+ * not exported, not stored or handed on, and it does not escape. */
+function plainFunctionNeverConstructed(lowerer: Lowerer, expr: ts.MetaProperty): boolean {
+  const fn = enclosingPlainFunction(expr);
+  if (fn === null) return false;
+  // Only a function declaration, or a function expression that IS the
+  // initializer of a named variable, is followed through its binding. An
+  // expression stored in a property, an argument, an array or a return value
+  // is reachable through that container, which the scan cannot follow: such a
+  // value could be constructed by whoever holds the container.
+  if (!ts.isFunctionDeclaration(fn)) {
+    const parent = fn.parent;
+    if (parent === undefined || !ts.isVariableDeclaration(parent) || parent.initializer !== fn)
+      return false;
+  }
+  // `export function f`, `export default function f`: an export by modifier.
+  const exported = (node: ts.Node | undefined): boolean => {
+    const modifiers = (
+      node as (ts.Node & { modifiers?: { nodes?: readonly ts.Node[] } }) | undefined
+    )?.modifiers?.nodes;
+    return modifiers !== undefined && modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  };
+  if (exported(fn)) return false;
+  if (fn.parent !== undefined && ts.isVariableDeclarationList(fn.parent)) {
+    if (exported(fn.parent.parent)) return false;
+  }
+  const symbols = functionNameSymbols(lowerer, fn);
+  if (symbols.length === 0) return false;
+  return escapeOfFunction(lowerer, fn, symbols) === null;
+}
+
 function refuseFunction(lowerer: Lowerer, expr: ts.MetaProperty): never {
   return lowerer.unsupported(
     "SC1090",
@@ -250,6 +526,10 @@ export function lowerNewTarget(lowerer: Lowerer, expr: ts.MetaProperty): IrExpr 
     // keeps its refusal. The checker types the meta-property `any` there, and
     // the value is the dynamic undefined Node reads.
     if (lowerer.opinionAt(expr, 17013)) return dynUndefinedExpr(loc);
+    // A plain function the program never constructs and never hands to an
+    // unknown caller: Node reads `new.target` as undefined inside every call
+    // such a program can make.
+    if (plainFunctionNeverConstructed(lowerer, expr)) return dynUndefinedExpr(loc);
     refuseFunction(lowerer, expr);
   }
   const dispatch = dispatchOf(lowerer, expr)!;

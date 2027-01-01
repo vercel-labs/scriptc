@@ -52,7 +52,7 @@ export interface RuntimePackSelection {
   /** The pack's sysroot files, verified like the other artifacts, each named
    * by the role a bundled Linux link gives it. */
   sysroot?: {
-    libc: "glibc" | "musl";
+    libc: "glibc" | "musl" | "darwin" | "ucrt";
     version: string;
     interpreter?: string;
     files: { id: RuntimePackSysrootFileId; path: string }[];

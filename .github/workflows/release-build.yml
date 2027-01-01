@@ -368,7 +368,7 @@ jobs:
           if [ "${{ matrix.use_zig }}" = true ]; then
             CC=zig AR=zig pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           else
-            CC=clang AR=llvm-ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+            SCRIPTC_SYSROOT_ZIG=zig CC=clang AR=llvm-ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           fi
       # PowerShell returns only its last command's exit code, so a helper that
       # failed to link let the runtime pack step report success and shipped a
@@ -378,6 +378,9 @@ jobs:
         if: matrix.platform == 'windows-x64'
         shell: pwsh
         run: |
+          # PowerShell does not stop on a failed native command, and the pack
+          # then builds without the helper: the CLI job fails later with a
+          # missing helper instead of this job failing here.
           pnpm --filter @scriptc/${{ matrix.helper }} build:native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --filter @scriptc/${{ matrix.runtime }} build:native

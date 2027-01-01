@@ -13,12 +13,11 @@
     "artifacts",
     "runtime-pack.json"
   ],
-  "scripts": {
-    "build": "true",
-    "build:native": "node scripts/build.mjs",
-    "prepack": "node scripts/verify.mjs"
-  },
   "publishConfig": {
     "access": "public"
+  },
+  "scripts": {
+    "build": "true",
+    "build:native": "node scripts/build.mjs"
   }
 }

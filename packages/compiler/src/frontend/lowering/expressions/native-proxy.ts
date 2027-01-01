@@ -114,11 +114,13 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
       // The native trap ABI passes the live target, key, value and
       // receiver. Contextual ProxyHandler types describe them statically
       // (a record target, a string|symbol key), and lowering a trap from
-      // those types would copy a record target or box a symbol-key
-      // closure signature; the parameters stay checked-dynamic so the trap
-      // observes and mutates the values Node passes.
+      // those types would copy a record target or box a symbol-key closure
+      // signature; the parameters stay checked-dynamic so the trap observes
+      // and mutates the values Node passes. A write through a typed trap
+      // parameter must reach the object the proxy and the program hold, not
+      // a materialized copy of it.
       for (const param of callback.parameters.nodes) {
-        if (ts.isIdentifier(param.name) && !param.type && !param.dotDotDotToken)
+        if (ts.isIdentifier(param.name) && !param.dotDotDotToken)
           lowerer.checkedCallbackParams.add(param);
       }
     }

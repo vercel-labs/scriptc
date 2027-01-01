@@ -120,14 +120,26 @@ function isDisallowedExprKind(kind: IrExpr["kind"]): boolean {
   );
 }
 
+function isDisallowedStmtKind(kind: IrStmt["kind"]): boolean {
+  return (
+    kind === "tryCatch" ||
+    kind === "while" ||
+    kind === "doWhile" ||
+    kind === "for" ||
+    kind === "forOf" ||
+    kind === "switch"
+  );
+}
+
 /** Match a small synchronous consumer `fn(u)` that only dispatches on `u`'s
- * union tag and projects record fields from narrowed bindings of `u`. */
+ * union tag and projects record fields from narrowed bindings or inline
+ * `recordGet(unionNarrow(u, tag), field)` reads. */
 function matchConsumer(
   fn: IrFunction,
   unions: ReadonlyMap<string, IrUnionDef>,
   shapes: ReadonlyMap<string, IrRecordShape>,
 ): UnionConsumer | null {
-  if (!isEligibleBaseFn(fn) || fn.params.length !== 1) return null;
+  if (!isEligibleBaseFn(fn) || fn.params.length !== 1 || fn.returnType.kind === "void") return null;
   const param = fn.params[0]!;
   if (param.type.kind !== "union") return null;
   const unionId = param.type.unionId;
@@ -161,7 +173,7 @@ function matchConsumer(
       return true;
     },
     stmt: (s) => {
-      if (++size > MAX_FN_NODES || s.kind === "tryCatch") {
+      if (++size > MAX_FN_NODES || isDisallowedStmtKind(s.kind)) {
         valid = false;
         return false;
       }
@@ -189,7 +201,8 @@ function matchConsumer(
     if (count !== 1) return null;
   }
 
-  // Second pass: prove `param` only appears in `unionIsTag` / `unionNarrow`
+  // Second pass: prove `param` only appears in `unionIsTag(param, tag)`,
+  // `varDecl narrow = unionNarrow(param, tag)`, or `recordGet(unionNarrow(param, tag), field)`,
   // and every narrowed local only appears as `recordGet(narrow, field)`.
   const checkExpr = (e: IrExpr): boolean => {
     if (
@@ -199,17 +212,21 @@ function matchConsumer(
       e.value.localId === param.localId
     )
       return true;
-    if (
-      e.kind === "unionNarrow" &&
-      e.unionId === unionId &&
-      e.value.kind === "varRef" &&
-      e.value.localId === param.localId
-    )
-      return true;
-    if (e.kind === "recordGet" && e.obj.kind === "varRef") {
-      const info = narrowed.get(e.obj.localId);
-      if (info !== undefined) {
-        return e.shapeId === info.shapeId;
+    if (e.kind === "recordGet") {
+      if (e.obj.kind === "varRef") {
+        const info = narrowed.get(e.obj.localId);
+        if (info !== undefined) {
+          return e.shapeId === info.shapeId;
+        }
+      }
+      if (
+        e.obj.kind === "unionNarrow" &&
+        e.obj.unionId === unionId &&
+        e.obj.value.kind === "varRef" &&
+        e.obj.value.localId === param.localId
+      ) {
+        const arm = unionDef.arms[e.obj.tag];
+        return arm !== undefined && arm.kind === "record" && arm.shapeId === e.shapeId;
       }
     }
     if (e.kind === "varRef") {
@@ -267,7 +284,7 @@ function matchProducer(
       return true;
     },
     stmt: (s) => {
-      if (++size > MAX_FN_NODES || s.kind === "tryCatch") return false;
+      if (++size > MAX_FN_NODES || isDisallowedStmtKind(s.kind)) return false;
       if (s.kind !== "return") return true;
       returns++;
       return isCompleteUnionRecordWrap(s.value, unionId, unionDef, shapes);
@@ -365,7 +382,9 @@ function rewriteStmtIds(
 
 /** Specialize `consumer` for a concrete arm `tag` whose record fields are
  * already bound to `fieldLocals`, assigning the returned value to `resultId`
- * and breaking to `exitLabel`. */
+ * and breaking to `exitLabel`. Returns null if any reachable narrow targets a
+ * different tag or if any reference to the removed parameter/narrowed locals
+ * would remain. */
 function specializeConsumerArm(
   consumer: UnionConsumer,
   targetTag: number,
@@ -374,13 +393,14 @@ function specializeConsumerArm(
   exitLabel: string,
   fresh: () => string,
   addedLocals: IrLocal[],
-): IrStmt[] {
+): IrStmt[] | null {
   const rename = new Map<string, string>();
+  const pendingLocals: IrLocal[] = [];
   for (const l of consumer.fn.locals) {
     if (l.id === consumer.paramId || consumer.narrowed.has(l.id)) continue;
     const id = fresh();
     rename.set(l.id, id);
-    addedLocals.push({ ...l, id });
+    pendingLocals.push({ ...l, id });
   }
   const labels = new Map<string, string>();
   const labelOf = (name: string): string => {
@@ -391,6 +411,7 @@ function specializeConsumerArm(
     }
     return mapped;
   };
+  let failed = false;
 
   const specExpr = (e: IrExpr): IrExpr =>
     transformExpr(e, {
@@ -409,16 +430,45 @@ function specializeConsumerArm(
             loc: node.loc,
           };
         }
-        if (node.kind === "recordGet" && node.obj.kind === "varRef") {
-          const info = consumer.narrowed.get(node.obj.localId);
-          if (info !== undefined && info.tag === targetTag) {
+        if (node.kind === "recordGet") {
+          if (node.obj.kind === "varRef") {
+            const info = consumer.narrowed.get(node.obj.localId);
+            if (info !== undefined) {
+              if (info.tag !== targetTag) {
+                failed = true;
+                return node;
+              }
+              const fl = fieldLocals.get(node.field);
+              if (fl !== undefined) {
+                return { kind: "varRef", localId: fl, type: node.type, loc: node.loc };
+              }
+              failed = true;
+              return node;
+            }
+          }
+          if (
+            node.obj.kind === "unionNarrow" &&
+            node.obj.unionId === consumer.unionId &&
+            node.obj.value.kind === "varRef" &&
+            node.obj.value.localId === consumer.paramId
+          ) {
+            if (node.obj.tag !== targetTag) {
+              failed = true;
+              return node;
+            }
             const fl = fieldLocals.get(node.field);
             if (fl !== undefined) {
               return { kind: "varRef", localId: fl, type: node.type, loc: node.loc };
             }
+            failed = true;
+            return node;
           }
         }
         if (node.kind === "varRef" || node.kind === "incDec" || node.kind === "assignExpr") {
+          if (node.localId === consumer.paramId || consumer.narrowed.has(node.localId)) {
+            failed = true;
+            return node;
+          }
           const mapped = rename.get(node.localId);
           if (mapped !== undefined) return { ...node, localId: mapped };
         }
@@ -430,7 +480,14 @@ function specializeConsumerArm(
   const specList = (stmts: IrStmt[]): IrStmt[] => {
     const out: IrStmt[] = [];
     for (const s of stmts) {
-      if (s.kind === "varDecl" && consumer.narrowed.has(s.localId)) continue;
+      if (s.kind === "varDecl" && consumer.narrowed.has(s.localId)) {
+        const info = consumer.narrowed.get(s.localId)!;
+        if (info.tag !== targetTag) {
+          failed = true;
+          return out;
+        }
+        continue;
+      }
       if (s.kind === "if") {
         const cond = specExpr(s.cond);
         if (cond.kind === "boolLit") {
@@ -468,22 +525,6 @@ function specializeConsumerArm(
             const mapped = rename.get(node.localId);
             return mapped !== undefined ? { ...node, localId: mapped } : node;
           }
-          if (node.kind === "forOf") {
-            const mapped = rename.get(node.localId);
-            const next = mapped !== undefined ? { ...node, localId: mapped } : node;
-            return next.labels ? { ...next, labels: next.labels.map(labelOf) } : next;
-          }
-          if (node.kind === "break" || node.kind === "continue") {
-            return node.label ? { ...node, label: labelOf(node.label) } : node;
-          }
-          if (
-            node.kind === "while" ||
-            node.kind === "doWhile" ||
-            node.kind === "for" ||
-            node.kind === "switch"
-          ) {
-            return node.labels ? { ...node, labels: node.labels.map(labelOf) } : node;
-          }
           return node;
         },
       });
@@ -492,7 +533,23 @@ function specializeConsumerArm(
     return out;
   };
 
-  return specList(consumer.fn.body);
+  const result = specList(consumer.fn.body);
+  if (failed) return null;
+  // Final fail-closed check: no reference to removed parameter or narrowed locals survives.
+  const clean = everyStmtList(result, {
+    expr: (e) => {
+      if (
+        (e.kind === "varRef" || e.kind === "incDec" || e.kind === "assignExpr") &&
+        (e.localId === consumer.paramId || consumer.narrowed.has(e.localId))
+      )
+        return false;
+      return true;
+    },
+    stmt: () => true,
+  });
+  if (!clean) return null;
+  addedLocals.push(...pendingLocals);
+  return result;
 }
 
 function emitWrapConsumerArm(
@@ -502,13 +559,14 @@ function emitWrapConsumerArm(
   exitLabel: string,
   fresh: () => string,
   addedLocals: IrLocal[],
-): IrStmt {
+): IrStmt | null {
   const fieldLocals = new Map<string, string>();
   const decls: IrStmt[] = [];
+  const pendingLocals: IrLocal[] = [];
   for (const field of wrap.value.fields) {
     const id = fresh();
     fieldLocals.set(field.name, id);
-    addedLocals.push({ id, name: field.name, type: field.value.type, mutable: false });
+    pendingLocals.push({ id, name: field.name, type: field.value.type, mutable: false });
     decls.push({ kind: "varDecl", localId: id, init: field.value, loc: wrap.loc });
   }
   const body = specializeConsumerArm(
@@ -518,8 +576,10 @@ function emitWrapConsumerArm(
     resultId,
     exitLabel,
     fresh,
-    addedLocals,
+    pendingLocals,
   );
+  if (body === null) return null;
+  addedLocals.push(...pendingLocals);
   return { kind: "block", body: [...decls, ...body], loc: wrap.loc };
 }
 
@@ -532,43 +592,42 @@ function emitTernaryFusion(
   exitLabel: string,
   fresh: () => string,
   addedLocals: IrLocal[],
-): IrStmt {
+): IrStmt | null {
   if (isCompleteUnionRecordWrap(expr, consumer.unionId, unionDef, shapes)) {
     return emitWrapConsumerArm(expr, consumer, resultId, exitLabel, fresh, addedLocals);
   }
   if (expr.kind === "ternary") {
+    const thenStmt = emitTernaryFusion(
+      expr.then,
+      consumer,
+      unionDef,
+      shapes,
+      resultId,
+      exitLabel,
+      fresh,
+      addedLocals,
+    );
+    if (thenStmt === null) return null;
+    const elseStmt = emitTernaryFusion(
+      expr.else_,
+      consumer,
+      unionDef,
+      shapes,
+      resultId,
+      exitLabel,
+      fresh,
+      addedLocals,
+    );
+    if (elseStmt === null) return null;
     return {
       kind: "if",
       cond: expr.cond,
-      then: [
-        emitTernaryFusion(
-          expr.then,
-          consumer,
-          unionDef,
-          shapes,
-          resultId,
-          exitLabel,
-          fresh,
-          addedLocals,
-        ),
-      ],
-      else_: [
-        emitTernaryFusion(
-          expr.else_,
-          consumer,
-          unionDef,
-          shapes,
-          resultId,
-          exitLabel,
-          fresh,
-          addedLocals,
-        ),
-      ],
+      then: [thenStmt],
+      else_: [elseStmt],
       loc: expr.loc,
     };
   }
-  // Unreachable because `isWrapTernaryTree` validated every leaf.
-  return { kind: "block", body: [], loc: expr.loc };
+  return null;
 }
 
 /** Find `consumer(u)` when it is the very first expression evaluated by `stmt`
@@ -698,20 +757,34 @@ export function fuseRecordUnionCalls(mod: IrModule): IrModule {
             consumer.unionId === uLocal.type.unionId
           ) {
             const unionDef = unions.get(consumer.unionId)!;
-            const bindResult = (): { resId: string; emitAfter: IrStmt | null } => {
+            const makeResultPlan = (
+              pendingLocals: IrLocal[],
+            ): { resId: string; emitAfter: IrStmt | null; markMutable: string | null } => {
               if (directVarDecl && directResLocal !== undefined) {
-                mutableLocals.add(directResLocal.id);
-                return { resId: directResLocal.id, emitAfter: null };
+                return {
+                  resId: directResLocal.id,
+                  emitAfter: null,
+                  markMutable: directResLocal.id,
+                };
               }
               const resId = fresh();
-              addedLocals.push({ id: resId, name: resId, type: consumerCall.type, mutable: true });
+              pendingLocals.push({
+                id: resId,
+                name: resId,
+                type: consumerCall.type,
+                mutable: true,
+              });
               const resRef: IrExpr = {
                 kind: "varRef",
                 localId: resId,
                 type: consumerCall.type,
                 loc: consumerCall.loc,
               };
-              return { resId, emitAfter: replaceExprIdentity(s1, consumerCall, resRef) };
+              return {
+                resId,
+                emitAfter: replaceExprIdentity(s1, consumerCall, resRef),
+                markMutable: null,
+              };
             };
             // Case 1: producer is a direct call `P(args)`
             if (s0.init.kind === "call") {
@@ -724,17 +797,14 @@ export function fuseRecordUnionCalls(mod: IrModule): IrModule {
                 s0.init.args.length === producer.fn.params.length &&
                 producer.size + consumer.size <= budget
               ) {
-                budget -= producer.size + consumer.size;
-                fnChanged = true;
-                changed = true;
-                removedLocals.add(uLocal.id);
-                const { resId, emitAfter } = bindResult();
+                const pendingLocals: IrLocal[] = [];
+                const { resId, emitAfter, markMutable } = makeResultPlan(pendingLocals);
                 const exitLabel = fresh();
                 const pRename = new Map<string, string>();
                 for (const l of producer.fn.locals) {
                   const id = fresh();
                   pRename.set(l.id, id);
-                  addedLocals.push({ ...l, id });
+                  pendingLocals.push({ ...l, id });
                 }
                 const pLabels = new Map<string, string>();
                 const pLabelOf = (name: string): string => {
@@ -752,6 +822,7 @@ export function fuseRecordUnionCalls(mod: IrModule): IrModule {
                   loc: s0.loc,
                 }));
                 const renamedPBody = rewriteStmtIds(producer.fn.body, pRename, pLabelOf);
+                let armFailed = false;
                 const fusedPBody = transformStmtList(renamedPBody, {
                   expr: (e) => e,
                   stmt: (st) => {
@@ -759,28 +830,41 @@ export function fuseRecordUnionCalls(mod: IrModule): IrModule {
                       st.kind === "return" &&
                       isCompleteUnionRecordWrap(st.value, consumer.unionId, unionDef, shapes)
                     ) {
-                      return emitWrapConsumerArm(
+                      const arm = emitWrapConsumerArm(
                         st.value,
                         consumer,
                         resId,
                         exitLabel,
                         fresh,
-                        addedLocals,
+                        pendingLocals,
                       );
+                      if (arm === null) {
+                        armFailed = true;
+                        return st;
+                      }
+                      return arm;
                     }
                     return st;
                   },
                 });
-                out.push({ kind: "varDecl", localId: resId, init: null, loc: s1.loc });
-                out.push({
-                  kind: "block",
-                  labels: [exitLabel],
-                  body: [...paramDecls, ...fusedPBody],
-                  loc: s0.loc,
-                });
-                if (emitAfter !== null) out.push(rewriteStmt(emitAfter));
-                i++; // consumed s1 too
-                continue;
+                if (!armFailed) {
+                  budget -= producer.size + consumer.size;
+                  fnChanged = true;
+                  changed = true;
+                  removedLocals.add(uLocal.id);
+                  if (markMutable !== null) mutableLocals.add(markMutable);
+                  addedLocals.push(...pendingLocals);
+                  out.push({ kind: "varDecl", localId: resId, init: null, loc: s1.loc });
+                  out.push({
+                    kind: "block",
+                    labels: [exitLabel],
+                    body: [...paramDecls, ...fusedPBody],
+                    loc: s0.loc,
+                  });
+                  if (emitAfter !== null) out.push(rewriteStmt(emitAfter));
+                  i++; // consumed s1 too
+                  continue;
+                }
               }
             }
             // Case 2: producer is a ternary tree or direct unionWrap of recordLit
@@ -788,11 +872,8 @@ export function fuseRecordUnionCalls(mod: IrModule): IrModule {
               isWrapTernaryTree(s0.init, consumer.unionId, unionDef, shapes) &&
               consumer.size * 2 <= budget
             ) {
-              budget -= consumer.size * 2;
-              fnChanged = true;
-              changed = true;
-              removedLocals.add(uLocal.id);
-              const { resId, emitAfter } = bindResult();
+              const pendingLocals: IrLocal[] = [];
+              const { resId, emitAfter, markMutable } = makeResultPlan(pendingLocals);
               const exitLabel = fresh();
               const fused = emitTernaryFusion(
                 s0.init,
@@ -802,18 +883,26 @@ export function fuseRecordUnionCalls(mod: IrModule): IrModule {
                 resId,
                 exitLabel,
                 fresh,
-                addedLocals,
+                pendingLocals,
               );
-              out.push({ kind: "varDecl", localId: resId, init: null, loc: s1.loc });
-              out.push({
-                kind: "block",
-                labels: [exitLabel],
-                body: [fused],
-                loc: s0.loc,
-              });
-              if (emitAfter !== null) out.push(rewriteStmt(emitAfter));
-              i++; // consumed s1 too
-              continue;
+              if (fused !== null) {
+                budget -= consumer.size * 2;
+                fnChanged = true;
+                changed = true;
+                removedLocals.add(uLocal.id);
+                if (markMutable !== null) mutableLocals.add(markMutable);
+                addedLocals.push(...pendingLocals);
+                out.push({ kind: "varDecl", localId: resId, init: null, loc: s1.loc });
+                out.push({
+                  kind: "block",
+                  labels: [exitLabel],
+                  body: [fused],
+                  loc: s0.loc,
+                });
+                if (emitAfter !== null) out.push(rewriteStmt(emitAfter));
+                i++; // consumed s1 too
+                continue;
+              }
             }
           }
         }

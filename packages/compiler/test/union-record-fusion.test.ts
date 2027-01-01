@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -488,6 +488,492 @@ test("record-union producer-consumer fusion eliminates record/union allocations 
     const san = await buildFromIr(text, { outPath: sanPath, outDir: dir, sanitize: true });
     if (!san.ok) throw new Error(JSON.stringify(san.diagnostics, null, 2));
     expect(execFileSync(sanPath, { encoding: "utf8" })).toBe(`acc=${expectedAcc}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("inline recordGet(unionNarrow(param, tag)) fuses cleanly, escaping unionNarrow stays unfused, and unguarded wrong-tag narrow preserves runtime trap under ASan", async () => {
+  const loc = { file: "union-record-fusion-guards.ir.json", start: 0, end: 1 };
+  const addT: IrType = { kind: "record", shapeId: "r_Add" };
+  const tagT: IrType = { kind: "record", shapeId: "r_Tag" };
+  const opT: IrType = { kind: "union", unionId: "u_op" };
+  const ref = (localId: string, type: IrType): IrExpr => ({ kind: "varRef", localId, type, loc });
+  const i64 = (n: number): IrExpr => ({
+    kind: "numLit",
+    value: n,
+    spelling: String(n),
+    type: I64,
+    loc,
+  });
+  const str = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+
+  const makeWrapAdd = (x: IrExpr, y: IrExpr): IrExpr => ({
+    kind: "unionWrap",
+    unionId: "u_op",
+    tag: 0,
+    value: {
+      kind: "recordLit",
+      fields: [
+        { name: "x", value: x },
+        { name: "y", value: y },
+      ],
+      type: addT,
+      loc,
+    },
+    type: opT,
+    loc,
+  });
+  const makeWrapTag = (x: IrExpr): IrExpr => ({
+    kind: "unionWrap",
+    unionId: "u_op",
+    tag: 1,
+    value: {
+      kind: "recordLit",
+      fields: [
+        { name: "label", value: str("ok") },
+        { name: "x", value: x },
+      ],
+      type: tagT,
+      loc,
+    },
+    type: opT,
+    loc,
+  });
+
+  // 1. Inline recordGet(unionNarrow(op, tag), field) + escaping unionNarrow(op, 0) helper call
+  const goodMod: IrModule = {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    records: [
+      {
+        id: "r_Add",
+        fields: [
+          { name: "x", type: I64 },
+          { name: "y", type: I64 },
+        ],
+      },
+      {
+        id: "r_Tag",
+        fields: [
+          { name: "label", type: STRING },
+          { name: "x", type: I64 },
+        ],
+      },
+    ],
+    unions: [{ id: "u_op", arms: [addT, tagT] }],
+    functions: [
+      {
+        name: "readAdd",
+        params: [{ localId: "a", name: "a", type: addT }],
+        returnType: I64,
+        locals: [{ id: "a", name: "a", type: addT, mutable: false }],
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "bin",
+              op: "+",
+              left: {
+                kind: "recordGet",
+                obj: ref("a", addT),
+                shapeId: "r_Add",
+                field: "x",
+                type: I64,
+                loc,
+              },
+              right: {
+                kind: "recordGet",
+                obj: ref("a", addT),
+                shapeId: "r_Add",
+                field: "y",
+                type: I64,
+                loc,
+              },
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "evalInlineNarrow",
+        params: [{ localId: "op", name: "op", type: opT }],
+        returnType: I64,
+        locals: [{ id: "op", name: "op", type: opT, mutable: false }],
+        body: [
+          {
+            kind: "if",
+            cond: {
+              kind: "unionIsTag",
+              unionId: "u_op",
+              tag: 0,
+              negated: false,
+              value: ref("op", opT),
+              type: BOOL,
+              loc,
+            },
+            then: [
+              {
+                kind: "return",
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: {
+                    kind: "recordGet",
+                    obj: {
+                      kind: "unionNarrow",
+                      unionId: "u_op",
+                      tag: 0,
+                      value: ref("op", opT),
+                      type: addT,
+                      loc,
+                    },
+                    shapeId: "r_Add",
+                    field: "x",
+                    type: I64,
+                    loc,
+                  },
+                  right: {
+                    kind: "recordGet",
+                    obj: {
+                      kind: "unionNarrow",
+                      unionId: "u_op",
+                      tag: 0,
+                      value: ref("op", opT),
+                      type: addT,
+                      loc,
+                    },
+                    shapeId: "r_Add",
+                    field: "y",
+                    type: I64,
+                    loc,
+                  },
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            else_: [
+              {
+                kind: "return",
+                value: {
+                  kind: "recordGet",
+                  obj: {
+                    kind: "unionNarrow",
+                    unionId: "u_op",
+                    tag: 1,
+                    value: ref("op", opT),
+                    type: tagT,
+                    loc,
+                  },
+                  shapeId: "r_Tag",
+                  field: "x",
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "evalEscapingNarrow",
+        params: [{ localId: "op", name: "op", type: opT }],
+        returnType: I64,
+        locals: [{ id: "op", name: "op", type: opT, mutable: false }],
+        body: [
+          {
+            kind: "if",
+            cond: {
+              kind: "unionIsTag",
+              unionId: "u_op",
+              tag: 0,
+              negated: false,
+              value: ref("op", opT),
+              type: BOOL,
+              loc,
+            },
+            then: [
+              {
+                kind: "return",
+                value: {
+                  kind: "call",
+                  callee: "readAdd",
+                  args: [
+                    {
+                      kind: "unionNarrow",
+                      unionId: "u_op",
+                      tag: 0,
+                      value: ref("op", opT),
+                      type: addT,
+                      loc,
+                    },
+                  ],
+                  type: I64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            else_: [{ kind: "return", value: i64(0), loc }],
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "runInline",
+        params: [{ localId: "n", name: "n", type: I64 }],
+        returnType: I64,
+        locals: [
+          { id: "n", name: "n", type: I64, mutable: false },
+          { id: "u", name: "u", type: opT, mutable: false },
+          { id: "r", name: "r", type: I64, mutable: false },
+        ],
+        body: [
+          {
+            kind: "varDecl",
+            localId: "u",
+            init: {
+              kind: "ternary",
+              cond: { kind: "bin", op: "===", left: ref("n", I64), right: i64(0), type: BOOL, loc },
+              then: makeWrapAdd(i64(10), i64(25)),
+              else_: makeWrapTag(i64(7)),
+              type: opT,
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "varDecl",
+            localId: "r",
+            init: {
+              kind: "call",
+              callee: "evalInlineNarrow",
+              args: [ref("u", opT)],
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+          { kind: "return", value: ref("r", I64), loc },
+        ],
+        loc,
+      },
+      {
+        name: "main",
+        params: [],
+        returnType: VOID,
+        locals: [
+          { id: "u", name: "u", type: opT, mutable: false },
+          { id: "r", name: "r", type: I64, mutable: false },
+          { id: "sum", name: "sum", type: I64, mutable: false },
+        ],
+        body: [
+          { kind: "varDecl", localId: "u", init: makeWrapAdd(i64(3), i64(4)), loc },
+          {
+            kind: "varDecl",
+            localId: "r",
+            init: {
+              kind: "call",
+              callee: "evalEscapingNarrow",
+              args: [ref("u", opT)],
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "varDecl",
+            localId: "sum",
+            init: {
+              kind: "bin",
+              op: "+",
+              left: {
+                kind: "bin",
+                op: "+",
+                left: { kind: "call", callee: "runInline", args: [i64(0)], type: I64, loc },
+                right: { kind: "call", callee: "runInline", args: [i64(1)], type: I64, loc },
+                type: I64,
+                loc,
+              },
+              right: ref("r", I64),
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              args: [
+                {
+                  kind: "libCall",
+                  fn: "int.i64ToString",
+                  args: [ref("sum", I64), i64(10)],
+                  type: STRING,
+                  loc,
+                },
+              ],
+              type: BOOL,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  };
+
+  const toText = (m: IrModule): string => {
+    const env: IrInputEnvelope = {
+      format: IR_ENVELOPE_FORMAT,
+      formatVersion: IR_ENVELOPE_VERSION,
+      irVersion: m.irVersion,
+      runtimeAbi: { min: 55, max: 55 },
+      capabilities: ["core-static", "ints", "records", "unions"],
+      sources: [{ file: loc.file }],
+      module: m,
+    };
+    const head = JSON.stringify({ ...env, module: null });
+    return `${head.slice(0, head.lastIndexOf('"module":null'))}"module":${serializeModule(m, true)}}`;
+  };
+
+  // 2. Unguarded wrong-tag unionNarrow must NOT fuse and MUST trap at runtime
+  const trapMod: IrModule = {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    records: goodMod.records!,
+    unions: goodMod.unions!,
+    functions: [
+      {
+        name: "badConsumer",
+        params: [{ localId: "op", name: "op", type: opT }],
+        returnType: I64,
+        locals: [
+          { id: "op", name: "op", type: opT, mutable: false },
+          { id: "a", name: "a", type: addT, mutable: false },
+        ],
+        body: [
+          {
+            kind: "varDecl",
+            localId: "a",
+            init: {
+              kind: "unionNarrow",
+              unionId: "u_op",
+              tag: 0,
+              value: ref("op", opT),
+              type: addT,
+              loc,
+            },
+            loc,
+          },
+          {
+            kind: "return",
+            value: {
+              kind: "recordGet",
+              obj: ref("a", addT),
+              shapeId: "r_Add",
+              field: "x",
+              type: I64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        name: "main",
+        params: [],
+        returnType: VOID,
+        locals: [
+          { id: "u", name: "u", type: opT, mutable: false },
+          { id: "r", name: "r", type: I64, mutable: false },
+        ],
+        body: [
+          { kind: "varDecl", localId: "u", init: makeWrapTag(i64(99)), loc },
+          {
+            kind: "varDecl",
+            localId: "r",
+            init: { kind: "call", callee: "badConsumer", args: [ref("u", opT)], type: I64, loc },
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "process.stdoutWrite",
+              args: [
+                {
+                  kind: "libCall",
+                  fn: "int.i64ToString",
+                  args: [ref("r", I64), i64(10)],
+                  type: STRING,
+                  loc,
+                },
+              ],
+              type: BOOL,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-union-fusion-guards-"));
+  try {
+    const relPath = join(dir, "good");
+    const rel = await buildFromIr(toText(goodMod), {
+      outPath: relPath,
+      outDir: dir,
+      optimization: "speed",
+      keepLlvm: true,
+    });
+    if (!rel.ok) throw new Error(JSON.stringify(rel.diagnostics, null, 2));
+    // (10 + 25) + 7 + (3 + 4) = 49
+    expect(execFileSync(relPath, { encoding: "utf8" })).toBe("49");
+
+    const llvm = readFileSync(rel.llvmPath!, "utf8");
+    const runInlineIr = /^define .*@sc_b?f_runInline\([^]*?^}/m.exec(llvm)?.[0] ?? "";
+    expect(runInlineIr).not.toContain("@sc_new_r_Add");
+    expect(runInlineIr).not.toContain("@sc_new_r_Tag");
+    expect(runInlineIr).not.toContain("@sc_f_evalInlineNarrow");
+
+    const sanPath = join(dir, "good-san");
+    const san = await buildFromIr(toText(goodMod), {
+      outPath: sanPath,
+      outDir: dir,
+      sanitize: true,
+    });
+    if (!san.ok) throw new Error(JSON.stringify(san.diagnostics, null, 2));
+    expect(execFileSync(sanPath, { encoding: "utf8" })).toBe("49");
+
+    const trapPath = join(dir, "trap-san");
+    const trap = await buildFromIr(toText(trapMod), {
+      outPath: trapPath,
+      outDir: dir,
+      sanitize: true,
+    });
+    if (!trap.ok) throw new Error(JSON.stringify(trap.diagnostics, null, 2));
+    const trapRun = spawnSync(trapPath, [], { encoding: "utf8" });
+    expect(trapRun.status).not.toBe(0);
+    expect(trapRun.stderr).not.toContain("AddressSanitizer");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

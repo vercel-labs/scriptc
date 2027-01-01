@@ -7900,13 +7900,15 @@ ScrNetSocket *scr_tls_connect_args(const ScrDyn *a0, const ScrDyn *a1, const Scr
       if (second->kind == SCR_DYN_STR) scr_dyn_obj_set(record, "host", 4, scr_dyn_retain((ScrDyn *)second));
     }
   }
-  bool merge_failed = false;
-  if (merge->kind != SCR_DYN_UNDEF) {
+  /* A getter above may have thrown and answered no record: the merge must
+   * not touch it, and the pending exception is what the caller sees. */
+  bool merge_failed = record == NULL || scr_exc_pending();
+  if (!merge_failed && merge->kind != SCR_DYN_UNDEF) {
     ScrDyn *merged = scr_dyn_copy_data_properties(record, merge);
     if (merged != NULL) scr_dyn_release(merged); /* the retained answer */
     merge_failed = scr_exc_pending();
   }
-  if (record == NULL || merge_failed || scr_exc_pending()) {
+  if (record == NULL || merge_failed) {
     scr_dyn_release(record);
     scr_closure_release(cb);
     return NULL;

@@ -273,3 +273,36 @@ export declare function open(config: Level5): boolean;
   expect([...second.fields.keys()]).toEqual(["a"]);
   expect([...field(second, "a").fields.keys()]).toEqual([]);
 });
+
+test("a shared graph deeper than the depth bound stops at the work budget", async () => {
+  // Ten levels with a fan-out of three are 3^10 paths through a graph the
+  // depth bound cuts, so every path above the cut is collected again. The
+  // collection stops spending work at its budget instead.
+  const levels = 10;
+  const fanout = 3;
+  const started = Date.now();
+  const { shapes, expansions } = await collected({
+    "host.mjs": IMPLEMENTATION,
+    "host.d.mts": `${sharedLevels(levels, fanout)}\nexport declare function open(config: Level0): boolean;\n`,
+  });
+  expect(shapes).not.toBeNull();
+  expect(expansions).toBeLessThanOrEqual(8192 + levels);
+  // The budget is a bound on work, not a slow path of its own.
+  expect(Date.now() - started).toBeLessThan(20_000);
+});
+
+test("a field the budget reaches still widens its record", async () => {
+  // `first` spends the collection's budget on a graph deeper than the depth
+  // bound; `second` is walked afterwards, when nothing more is expanded. It
+  // must widen what the implementation holds there, not claim it names no
+  // field at all.
+  const { shapes } = await collected({
+    "host.mjs": IMPLEMENTATION,
+    "host.d.mts": `${sharedLevels(10, 5)}
+interface Plain { p: string }
+export declare function open(config: { first: Level0; second: Plain }): boolean;
+`,
+  });
+  expect(shapes).not.toBeNull();
+  expect(field(shapes![0]!, "second").namesNothing).toBe(true);
+});

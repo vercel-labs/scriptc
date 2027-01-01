@@ -219,6 +219,11 @@ export function findSplitStreams(
     unusedLengthDecls: new Set(),
   };
   if (fn.async || fn.generator) return result;
+  // One index of the function's locals: the matches below ask for a local per
+  // split declaration, per cached length declaration and per matched loop,
+  // and a linear search per ask would make the walk quadratic in the
+  // function's locals.
+  const localsById = new Map(fn.locals.map((local) => [local.id, local]));
   const candidates = new Map<string, StringSplit>();
   everyStmtList(fn.body, {
     expr: () => true,
@@ -226,7 +231,7 @@ export function findSplitStreams(
       if (stmt.kind !== "varDecl" || !stmt.init) return true;
       const split = stringSplit(stmt.init);
       if (!split) return true;
-      const local = fn.locals.find((local) => local.id === stmt.localId);
+      const local = localsById.get(stmt.localId);
       if (local && !local.mutable && !local.boxed && !local.tdz)
         candidates.set(stmt.localId, split);
       return true;
@@ -252,7 +257,7 @@ export function findSplitStreams(
         return true;
       }
       lengthDefs.set(stmt.localId, (lengthDefs.get(stmt.localId) ?? 0) + 1);
-      const local = fn.locals.find((l) => l.id === stmt.localId);
+      const local = localsById.get(stmt.localId);
       if (local && !local.mutable && !local.boxed && !local.tdz) {
         lengthCandidates.set(stmt.localId, {
           arrayLocalId: len.arrayLocalId,
@@ -351,7 +356,7 @@ export function findSplitStreams(
       let valid = true;
       for (const match of matched.values()) {
         if (match.arrayLocalId !== id) continue;
-        const index = fn.locals.find((local) => local.id === match.indexLocalId);
+        const index = localsById.get(match.indexLocalId);
         if (
           badIndexWrites.has(match.indexLocalId) ||
           captures.has(match.indexLocalId) ||
@@ -362,7 +367,7 @@ export function findSplitStreams(
           valid = false;
           break;
         }
-        const piece = fn.locals.find((local) => local.id === match.pieceLocalId);
+        const piece = localsById.get(match.pieceLocalId);
         if (
           !piece ||
           piece.mutable ||

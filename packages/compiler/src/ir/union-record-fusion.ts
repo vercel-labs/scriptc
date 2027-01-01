@@ -53,6 +53,26 @@ interface UnionProducer {
   size: number;
 }
 
+/** Field lookup by name for a record shape. A wrap literal is compared field
+ * by field against its shape, and a linear search per field would be
+ * quadratic in the shape's width — before the producer's node budget has a
+ * chance to reject the function. */
+const shapeFieldIndexes = new WeakMap<
+  IrRecordShape,
+  Map<string, IrRecordShape["fields"][number]>
+>();
+function shapeFieldOf(
+  shape: IrRecordShape,
+  name: string,
+): IrRecordShape["fields"][number] | undefined {
+  let index = shapeFieldIndexes.get(shape);
+  if (index === undefined) {
+    index = new Map(shape.fields.map((field) => [field.name, field]));
+    shapeFieldIndexes.set(shape, index);
+  }
+  return index.get(name);
+}
+
 function isCompleteUnionRecordWrap(
   value: IrExpr | null,
   unionId: string,
@@ -76,7 +96,7 @@ function isCompleteUnionRecordWrap(
   const seen = new Set<string>();
   for (const field of lit.fields) {
     if (field.overflow || field.value.kind === "fieldAbsent" || seen.has(field.name)) return false;
-    const shapeField = shape.fields.find((sf) => sf.name === field.name);
+    const shapeField = shapeFieldOf(shape, field.name);
     if (!shapeField || !typeEquals(field.value.type, shapeField.type)) return false;
     seen.add(field.name);
   }

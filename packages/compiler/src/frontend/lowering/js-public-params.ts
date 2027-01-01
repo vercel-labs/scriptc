@@ -52,6 +52,15 @@ const MAX_VALUE_DEPTH = 4;
  * shapes. Recursive declared types stop at the first repeated type. */
 const MAX_DECLARED_TYPE_DEPTH = 8;
 
+/** The most type expansions one declaration's collection may spend. A shared
+ * type graph reaches a shape once per depth it sits at, but a graph deeper
+ * than the bound that runs out of depth on every path is collected once per
+ * path, and `k` types per level with a fan-out of `n` has `n` to the `k`
+ * paths. Past this budget the collection stops expanding: a type it did not
+ * expand guarantees no field, which is the same answer the depth bound gives
+ * and the conservative one for every caller (js-public-params.test.ts). */
+const MAX_DECLARED_SHAPE_WORK = 8192;
+
 /** The exported name of `export =`: a value a CommonJS importer receives as
  * the module itself. */
 const EXPORT_EQUALS = "export=";
@@ -269,7 +278,12 @@ function publicParameterShapes(
   let typesParameters = false;
   // One collection for the whole declaration: every exported name and
   // overload of it asks about the same shared types.
-  const collection: DeclaredShapeCollection = { finished: new Map(), repeats: 0, depthCuts: 0 };
+  const collection: DeclaredShapeCollection = {
+    finished: new Map(),
+    repeats: 0,
+    depthCuts: 0,
+    work: 0,
+  };
 
   const addSignatures = (name: string, signatures: readonly ts.Signature[]): void => {
     let shapes = byName.get(name);
@@ -349,11 +363,14 @@ function publicParameterShapes(
  * question under any enclosing types, so a shared type graph reaches it once
  * per depth instead of once per path; one collected while a type was under
  * way, or while a deeper type was cut off, depends on the enclosing path and
- * is not kept. */
+ * is not kept. The work counter bounds what that rule's repeated collection
+ * can spend (MAX_DECLARED_SHAPE_WORK). */
 interface DeclaredShapeCollection {
   readonly finished: Map<ts.Type, Map<number, PublicParamShape | null>>;
   repeats: number;
   depthCuts: number;
+  /** The expansions this collection has spent (MAX_DECLARED_SHAPE_WORK). */
+  work: number;
 }
 
 /** The counter behind `takeDeclaredShapeExpansions`. */
@@ -430,6 +447,21 @@ function recordShapeOfDeclaredType(
     collection.repeats += 1;
     return { fields: new Map() };
   }
+  // Past the budget the collection stops expanding. The answer a type of a
+  // kind it would have expanded gets is the one it would give for `any`: it
+  // guarantees no field but admits every shape, which widens whatever the
+  // implementation holds there. Answering null instead would say the type
+  // names no field at all, which suppresses a widening the caller's
+  // declaration requires and makes the budget's effect depend on what an
+  // earlier field spent it on.
+  if (collection.work > MAX_DECLARED_SHAPE_WORK) {
+    return type.isUnionType() ||
+      checker.isArrayType(type) ||
+      checker.isTupleType(type) ||
+      isRecordType(checker, type)
+      ? NAMES_NOTHING_PUBLIC_PARAM_SHAPE
+      : null;
+  }
   const finished = collection.finished.get(type)?.get(depth);
   if (finished !== undefined) return finished;
   // A shape whose collection met no type under way and never ran out of depth
@@ -441,6 +473,7 @@ function recordShapeOfDeclaredType(
   const repeats = collection.repeats;
   const depthCuts = collection.depthCuts;
   shapeExpansions += 1;
+  collection.work += 1;
   const shape = expandDeclaredType(checker, type, depth, seen, collection);
   if (collection.repeats === repeats && collection.depthCuts === depthCuts) {
     let byDepth = collection.finished.get(type);

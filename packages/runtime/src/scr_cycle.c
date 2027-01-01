@@ -304,6 +304,11 @@ static SCR_TL size_t scr_destroy_count, scr_destroy_capacity;
 
 /* Queues a disposal past the depth budget; the outermost disposal runs it. */
 static void scr_rc_destroy_defer(void *obj, void (*destroy)(void *)) {
+  /* The object is dying now, even though its teardown waits in this queue:
+   * a weak reference to it answers nothing before any other finalizer in this
+   * teardown can run, so none of them can revive it and have it destroyed a
+   * second time when the queue drains. */
+  if (scr_napi_weak_clear_hook) scr_napi_weak_clear_hook(obj);
   if (scr_destroy_count == scr_destroy_capacity) {
     size_t capacity = scr_destroy_capacity ? scr_destroy_capacity * 2 : 64;
     if (capacity < scr_destroy_capacity || capacity > SIZE_MAX / sizeof(ScrDestroyEntry))
@@ -1859,6 +1864,11 @@ static void scr_xg_child_visit(void *child, void *ctx) {
 /* One genuine release, generically: the header carries everything needed. */
 static void scr_xg_destroy(void *obj) {
   ScrCycHdr *h = scr_cyc_hdr(obj);
+  /* The children below are destroyed before this object's own teardown, and a
+   * child's finalizer can look up or strengthen a weak reference to this
+   * object. Clear this object's references first, as the white set does, so
+   * no child can revive an object that is already on its way out. */
+  if (scr_napi_weak_clear_hook != NULL) scr_napi_weak_clear_hook(obj);
   scr_cyc_type(h)->trace(obj, scr_xg_child_visit, NULL);
   scr_cyc_type(h)->free_fn(obj);
   scr_xg_freed++;
@@ -2342,6 +2352,15 @@ static SCR_CYC_COMPACT size_t scr_cyc_settle(unsigned gen_limit, bool doomed) {
       void *obj = scr_white.v[i];
       scr_cyc_freed(obj, scr_cyc_type(scr_cyc_hdr(obj)), gen_limit);
     }
+  }
+  /* Every weak reference to every member answers nothing before any member's
+   * teardown runs. A wrap finalizer that runs during the teardown below can
+   * read or strengthen a weak reference to a peer that has not been torn down
+   * yet, and a strengthened one would hold that peer past the set about to
+   * free it. Clearing the whole set first leaves the finalizers nothing to
+   * revive, in this generation and in the ones it holds. */
+  if (scr_napi_weak_clear_hook != NULL) {
+    for (size_t i = 0; i < scr_white.n; i++) scr_napi_weak_clear_hook(scr_white.v[i]);
   }
   for (size_t i = 0; i < scr_white.n; i++) {
     void *obj = scr_white.v[i];

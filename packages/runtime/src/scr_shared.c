@@ -37,6 +37,7 @@ struct ScrSharedBytes {
   uint8_t *data;
   size_t mapped; /* bytes the data holds in a mapping of its own; 0 from the allocator */
   size_t held; /* the owner's count, moved to the shared bytes (scr_array_buffers_share) */
+  bool external; /* aliases foreign memory; release never frees data */
 };
 
 /* A shared buffer of SCR_SHARED_MAP_AFTER bytes or more gets a mapping of its
@@ -94,15 +95,22 @@ ScrSharedBytes *scr_shared_retain(ScrSharedBytes *storage) {
   return storage;
 }
 
+/* Set by the Node-API unit when an external shared buffer registers its
+ * deleter; the store calls it once, when its last reference is released. */
+void (*scr_napi_shared_dispose_hook)(ScrSharedBytes *storage) = NULL;
+
 void scr_shared_release(ScrSharedBytes *storage) {
   if (!storage || atomic_fetch_sub_explicit(&storage->references, 1, memory_order_acq_rel) != 1) return;
+  if (scr_napi_shared_dispose_hook) scr_napi_shared_dispose_hook(storage);
   scr_array_buffers_sub(true, storage->held);
+  if (!storage->external) {
 #if SCR_SHARED_MMAP
-  if (storage->mapped) munmap(storage->data, storage->mapped);
-  else free(storage->data);
+    if (storage->mapped) munmap(storage->data, storage->mapped);
+    else free(storage->data);
 #else
-  free(storage->data);
+    free(storage->data);
 #endif
+  }
   free(storage);
 }
 
@@ -115,9 +123,25 @@ static void scr_bytes_make_shared_with(ScrBytes *bytes, size_t mapped) {
   storage->data = bytes->data;
   storage->mapped = mapped;
   storage->held = scr_bytes_held(bytes);
+  storage->external = false;
   scr_array_buffers_share(storage->held);
   scr_bytes_set_held(bytes, 0);
   bytes->shared = storage;
+}
+
+ScrBytes *scr_bytes_new_external_shared(void *data, size_t length) {
+  ScrBytes *owner = scr_bytes_from_external(data, length);
+  ScrSharedBytes *storage = malloc(sizeof(*storage));
+  if (!storage) scr_trap("scriptc: out of memory\n");
+  atomic_init(&storage->references, 1);
+  storage->length = length;
+  storage->data = owner->data;
+  storage->mapped = 0;
+  storage->held = 0;
+  storage->external = owner->external;
+  owner->external = false;
+  owner->shared = storage;
+  return owner;
 }
 
 void scr_bytes_make_shared(ScrBytes *bytes) { scr_bytes_make_shared_with(bytes, 0); }

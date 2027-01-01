@@ -81,11 +81,47 @@ extern napi_status napi_acquire_threadsafe_function(napi_threadsafe_function fun
 extern napi_status napi_call_threadsafe_function(napi_threadsafe_function func, void *data,
                                                  napi_threadsafe_function_call_mode mode);
 extern napi_status napi_delete_async_work(napi_env env, napi_async_work work);
+extern napi_status napi_create_external_arraybuffer(napi_env env, void *external_data,
+                                                    size_t byte_length,
+                                                    void (*finalize_cb)(napi_env env, void *data,
+                                                                        void *hint),
+                                                    void *finalize_hint, napi_value *result);
+typedef struct napi_handle_scope__ *napi_handle_scope;
+extern napi_status node_api_create_external_sharedarraybuffer(napi_env env, void *external_data,
+                                                               size_t byte_length,
+                                                               void (*finalize_cb)(napi_env env,
+                                                                                   void *data,
+                                                                                   void *hint),
+                                                               void *finalize_hint,
+                                                               napi_value *result);
+extern napi_status napi_open_handle_scope(napi_env env, napi_handle_scope *result);
+extern napi_status napi_close_handle_scope(napi_env env, napi_handle_scope scope);
+extern napi_status napi_set_named_property(napi_env env, napi_value object, const char *utf8name,
+                                           napi_value value);
 extern napi_status napi_add_env_cleanup_hook(napi_env env, void (*fun)(void *arg), void *arg);
 extern napi_status napi_set_instance_data(napi_env env, void *data,
                                           void (*finalize_cb)(napi_env env, void *data,
                                                               void *hint),
                                           void *finalize_hint);
+typedef struct napi_ref__ *napi_ref;
+typedef struct {
+  uint64_t lower;
+  uint64_t upper;
+} napi_type_tag;
+extern napi_status napi_create_object(napi_env env, napi_value *result);
+extern napi_status napi_type_tag_object(napi_env env, napi_value js_object,
+                                        const napi_type_tag *type_tag);
+extern napi_status napi_create_reference(napi_env env, napi_value value, uint32_t initial_refcount,
+                                         napi_ref *result);
+extern napi_status napi_create_arraybuffer(napi_env env, size_t byte_length, void **data,
+                                           napi_value *result);
+extern napi_status napi_wrap(napi_env env, napi_value js_object, void *native_object,
+                             void (*finalize_cb)(napi_env env, void *data, void *hint),
+                             void *finalize_hint, napi_ref *result);
+extern napi_status napi_delete_reference(napi_env env, napi_ref ref);
+extern napi_status napi_add_finalizer(napi_env env, napi_value js_object, void *finalize_data,
+                                      void (*finalize_cb)(napi_env env, void *data, void *hint),
+                                      void *finalize_hint, napi_ref *result);
 
 /* A threadsafe-function producer that the shutdown meets blocked on a full
  * queue: it can only return once the function closes. */
@@ -529,6 +565,256 @@ static void outside_case(napi_env env, napi_value name) {
 }
 #endif
 
+/* A large batch of external shared buffers, all alive at once, then dropped:
+ * each store's deleter must find its own finalizers without walking every
+ * store's, so the batch is linear in its size. */
+static int shared_batch_disposed;
+
+static void wrapper_batch_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+}
+
+static void shared_batch_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  shared_batch_disposed++;
+  free(data);
+}
+
+static void shared_batch_case(napi_env env, napi_value name) {
+  (void)name;
+  enum { COUNT = 20000 };
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+  for (int i = 0; i < COUNT; i++) {
+    void *storage = malloc(4);
+    napi_value sab = NULL;
+    if (storage == NULL ||
+        node_api_create_external_sharedarraybuffer(env, storage, 4, shared_batch_finalize, NULL,
+                                                   &sab) != napi_ok) {
+      free(storage);
+      break;
+    }
+  }
+  struct timespec start, end;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  napi_close_handle_scope(env, scope);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  double elapsed = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+                   (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+  printf("p16 shared disposed=%d elapsed_ms=%.0f\n", shared_batch_disposed, elapsed);
+  fflush(stdout);
+
+  /* The same batch of plain external buffers, whose registry is already keyed
+   * by the wrapper's address. */
+  napi_handle_scope wrappers = NULL;
+  if (napi_open_handle_scope(env, &wrappers) != napi_ok) return;
+  for (int i = 0; i < COUNT; i++) {
+    void *storage = malloc(4);
+    napi_value ab = NULL;
+    if (storage == NULL ||
+        napi_create_external_arraybuffer(env, storage, 4, wrapper_batch_finalize, NULL, &ab) != napi_ok) {
+      free(storage);
+      break;
+    }
+  }
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  napi_close_handle_scope(env, wrappers);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  elapsed = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+            (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+  printf("p16 wrapper disposed=20000 elapsed_ms=%.0f\n", elapsed);
+  fflush(stdout);
+}
+
+/* The identity indexes at size: a batch of tagged and wrapped objects, and a
+ * batch of weak references whose targets all die together. Both are found by
+ * the address the record or reference belongs to, so each batch is linear in
+ * its length; a lookup that walks a registry of every record costs the
+ * batch's length per object, and the weak-clear hook would run over every
+ * reference for every object. */
+static void tagged_batch_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+}
+
+static void tagged_batch_case(napi_env env) {
+  enum { COUNT = 20000 };
+  napi_type_tag tag = { UINT64_C(0x0000000000000001), UINT64_C(0x0000000000000002) };
+  napi_value objects[COUNT];
+  napi_ref refs[COUNT];
+  size_t made = 0;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+  for (; made < COUNT; made++) {
+    if (napi_create_object(env, &objects[made]) != napi_ok) break;
+    if (napi_type_tag_object(env, objects[made], &tag) != napi_ok) break;
+    if (napi_wrap(env, objects[made], NULL, tagged_batch_finalize, NULL, NULL) != napi_ok) break;
+    refs[made] = NULL;
+    if (napi_create_reference(env, objects[made], 0, &refs[made]) != napi_ok) break;
+  }
+  struct timespec start, end;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  napi_close_handle_scope(env, scope);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  double elapsed = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+                   (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+  printf("p18 tagged disposed=%zu elapsed_ms=%.0f\n", made, elapsed);
+  fflush(stdout);
+  /* The weak references answer nothing now: their targets are gone. */
+  for (size_t i = 0; i < made; i++)
+    if (refs[i] != NULL) napi_delete_reference(env, refs[i]);
+}
+
+static void weak_batch_case(napi_env env) {
+  enum { COUNT = 20000 };
+  napi_value objects[COUNT];
+  napi_ref refs[COUNT];
+  size_t made = 0;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+  for (; made < COUNT; made++) {
+    if (napi_create_object(env, &objects[made]) != napi_ok) break;
+    refs[made] = NULL;
+    if (napi_create_reference(env, objects[made], 0, &refs[made]) != napi_ok) break;
+  }
+  struct timespec start, end;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  napi_close_handle_scope(env, scope);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  double elapsed = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+                   (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+  printf("p19 weak cleared=%zu elapsed_ms=%.0f\n", made, elapsed);
+  fflush(stdout);
+  for (size_t i = 0; i < made; i++)
+    if (refs[i] != NULL) napi_delete_reference(env, refs[i]);
+}
+
+/* An external buffer whose storage an environment cleanup hook reads: the
+ * hook runs before the finalizer that frees the storage, as in Node, where the
+ * cleanup hooks run before the remaining handles are collected. */
+static void ext_order_hook(void *arg) {
+  int *value = (int *)arg;
+  printf("p15 hook value=%d\n", *value);
+  fflush(stdout);
+}
+
+static void ext_order_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  int *value = (int *)data;
+  printf("p15 finalize value=%d\n", *value);
+  fflush(stdout);
+  free(value);
+}
+
+static void ext_order_case(napi_env env, napi_value name, napi_value exports) {
+  (void)name;
+  int *storage = (int *)malloc(sizeof *storage);
+  if (storage == NULL) return;
+  *storage = 7;
+  napi_value ext = NULL;
+  if (napi_create_external_arraybuffer(env, storage, sizeof *storage, ext_order_finalize, NULL,
+                                       &ext) != napi_ok ||
+      napi_set_named_property(env, exports, "extbuf", ext) != napi_ok ||
+      napi_add_env_cleanup_hook(env, ext_order_hook, storage) != napi_ok) {
+    free(storage);
+    printf("p15 setup failed\n");
+    fflush(stdout);
+    return;
+  }
+  printf("p15 registered\n");
+  fflush(stdout);
+}
+
+/* Buffer records at teardown: each wrap follows an ArrayBuffer's storage, and
+ * the strong references the addon keeps are the storages' last owners. The
+ * object finalizer below drops them while the teardown is running its object
+ * finalizers, so each storage dies then. Its record must leave the storage's
+ * list as it goes: a record left behind points at freed storage, and the
+ * teardown's drain of the storage list follows it a second time (a double
+ * free the sanitizer lane catches). */
+static int g_buffer_records;
+static int g_buffer_finalizers;
+static napi_ref g_buffer_refs[4];
+
+static void buffer_record_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+  g_buffer_finalizers++;
+}
+
+static void buffer_refs_release(napi_env env, void *data, void *hint) {
+  (void)data;
+  (void)hint;
+  for (size_t i = 0; i < sizeof g_buffer_refs / sizeof g_buffer_refs[0]; i++) {
+    if (g_buffer_refs[i] == NULL) continue;
+    napi_delete_reference(env, g_buffer_refs[i]);
+    g_buffer_refs[i] = NULL;
+  }
+}
+
+/* Runs after the dropper: a storage that dies with its last box runs its
+ * record right there, so every buffer's finalizer has run by now. A storage
+ * hook disabled at that point leaves the record for the teardown's drain, and
+ * this count is 0. */
+static void buffer_report_after_drop(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p17 after-drop buffers=%d\n", g_buffer_finalizers);
+  fflush(stdout);
+}
+
+/* The instance data's finalizer runs last in the teardown, after every record
+ * has had its callback, so it reports what actually ran. */
+static void buffer_report_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p17 records=%d finalizers=%d\n", g_buffer_records, g_buffer_finalizers);
+  fflush(stdout);
+}
+
+static void buffer_record_case(napi_env env, napi_value exports) {
+  napi_value reporter = NULL;
+  napi_value dropper = NULL;
+  /* Filed first, so the dropper (filed second, at the list's head) runs
+   * before it and this one observes what the drop did. */
+  if (napi_create_object(env, &reporter) != napi_ok) return;
+  if (napi_add_finalizer(env, reporter, NULL, buffer_report_after_drop, NULL, NULL) != napi_ok)
+    return;
+  if (napi_set_named_property(env, exports, "bufferReporter", reporter) != napi_ok) return;
+  if (napi_create_object(env, &dropper) != napi_ok) return;
+  for (size_t i = 0; i < sizeof g_buffer_refs / sizeof g_buffer_refs[0]; i++) {
+    int *block = (int *)malloc(sizeof *block);
+    if (block == NULL) return;
+    *block = (int)i;
+    napi_value ab = NULL;
+    if (napi_create_arraybuffer(env, sizeof *block, NULL, &ab) != napi_ok) {
+      free(block);
+      return;
+    }
+    /* The wrap follows the buffer's storage: its callback runs when the last
+     * box and view over that storage are gone. */
+    if (napi_wrap(env, ab, block, buffer_record_finalize, NULL, NULL) != napi_ok) {
+      free(block);
+      return;
+    }
+    if (napi_create_reference(env, ab, 1, &g_buffer_refs[i]) != napi_ok) return;
+    g_buffer_records++;
+  }
+  if (napi_add_finalizer(env, dropper, NULL, buffer_refs_release, NULL, NULL) != napi_ok) return;
+  if (napi_set_named_property(env, exports, "bufferDropper", dropper) != napi_ok) return;
+  if (napi_set_instance_data(env, NULL, buffer_report_finalize, NULL) != napi_ok) return;
+  printf("p17 registered=%d\n", g_buffer_records);
+  fflush(stdout);
+}
+
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 9; }
@@ -555,6 +841,31 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 #ifndef _WIN32
     hook_release_case(env, name);
 #endif
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "shared-batch") == 0) {
+    shared_batch_case(env, name);
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "ext-order") == 0) {
+    ext_order_case(env, name, exports);
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "tagged-batch") == 0) {
+    tagged_batch_case(env);
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "weak-batch") == 0) {
+    weak_batch_case(env);
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "buffer-record") == 0) {
+    buffer_record_case(env, exports);
     return exports;
   }
   if (getenv("NAPI_FIXTURE_MODE") != NULL &&

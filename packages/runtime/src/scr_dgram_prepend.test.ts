@@ -55,6 +55,7 @@ test("a prepended untyped message listener runs before the typed handlers", asyn
   const result = await execFileAsync(bin);
   expect(result.stdout).toBe(
     "the typed handler is the only listener: ok\n" +
+      "prependListener registers: ok\n" +
       "the proxy joins the socket's list: ok\n" +
       "the prepended listener runs before the typed handler: ok\n" +
       "dgram prepend checks passed\n",

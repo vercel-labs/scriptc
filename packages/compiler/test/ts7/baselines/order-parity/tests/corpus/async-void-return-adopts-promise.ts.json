@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/async-void-return-adopts-promise.ts"
+ ],
+ "diags": []
+}

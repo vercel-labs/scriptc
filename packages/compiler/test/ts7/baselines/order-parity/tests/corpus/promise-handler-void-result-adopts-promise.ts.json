@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/promise-handler-void-result-adopts-promise.ts"
+ ],
+ "diags": []
+}

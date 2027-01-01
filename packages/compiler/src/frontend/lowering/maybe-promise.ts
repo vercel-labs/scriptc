@@ -229,8 +229,9 @@ export function maybePromiseAwaitValue(
 /** `return u` of a promise-armed union from an async function (or a then
  * handler's lifted body) whose settled type is `R`: the promise arm is
  * adopted exactly like `return p` (the spec's thenable resolution, with
- * its then-job turn), and the other arms fulfill directly. Null when an
- * arm cannot convert to R. */
+ * its then-job turn), and the other arms fulfill directly. An async generator
+ * awaits the promise arm instead, inside its own handlers. Null when an arm
+ * cannot convert to R. */
 export function maybePromiseReturnStmt(
   lowerer: Lowerer,
   value: IrExpr,
@@ -249,6 +250,7 @@ export function maybePromiseReturnStmt(
     type: mp.promise,
     loc,
   };
+  const settled = lowerer.adoptingReturn(promise, R, coerce);
   let otherwise: IrStmt[];
   if (R.kind === "void") {
     otherwise = [{ kind: "return", value: null, loc }];
@@ -264,7 +266,7 @@ export function maybePromiseReturnStmt(
       {
         kind: "if",
         cond: unionTagTest(mp, ref, mp.promiseTag, loc),
-        then: [lowerer.adoptingReturn(promise, R, coerce)],
+        then: [lowerer.adoptsReturnedPromise() ? settled : { ...settled, awaited: true }],
         else_: otherwise,
         loc,
       },

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/async-void-return-thenable.ts"
+ ],
+ "diags": []
+}

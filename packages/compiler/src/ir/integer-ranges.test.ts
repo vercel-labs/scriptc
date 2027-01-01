@@ -1697,9 +1697,7 @@ test("a native integer's complement carries no number fact", () => {
     operand: { ...num(3), type: I64 },
     type: I64,
   } as IrExpr;
-  const ranges = analyzeIntegerRanges(
-    fn([{ loc, kind: "return", value: bin(",", narrow, wide) }]),
-  );
+  const ranges = analyzeIntegerRanges(fn([{ loc, kind: "return", value: bin("+", narrow, wide) }]));
   // Both spell the same shape, and only the Number one has a Number fact: a
   // fixed-width complement is a foreign scalar, and an array index that read
   // this fact would skip the bounds and hole checks on a value in range.

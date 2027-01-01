@@ -7321,7 +7321,7 @@ ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
   /* the TLS wrap owns the ctx reference (+1 moved in) and dispatches
    * established h2 connections back into scr_h2_on_connection */
   scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
-                          &scr_h2_srv_ctx_free_v, NULL, NULL);
+                          &scr_h2_srv_ctx_free_v, NULL, NULL, NULL);
   return s;
 }
 
@@ -7345,7 +7345,7 @@ ScrNetServer *scr_http2_create_secure_server_allow_http1(
   scr_net_server_set_proto_close(s, &scr_h2_srv_close_sessions);
   if (handler != NULL) scr_h2_request_hook(ctx, handler, (void *)fn, false);
   scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
-                          &scr_h2_srv_ctx_free_v, sni_cb, sni_answer_fn);
+                          &scr_h2_srv_ctx_free_v, NULL, sni_cb, sni_answer_fn);
   return s;
 }
 

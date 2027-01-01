@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/tls-duplex-backpressure.ts"
+ ],
+ "diags": []
+}

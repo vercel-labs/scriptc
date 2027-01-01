@@ -3789,6 +3789,12 @@ static int scr_tls_flush_held(ScrTlsSock *t) {
  * uses) until 'drain' flushes it. The socket closes by destroying the
  * stream it wrapped, as Node's TLSSocket does, and 'close' on the inner
  * stream reaches the engine as EOF so pending plaintext still delivers. */
+/* The ciphertext the inner stream may run ahead of the engine by: past the
+ * high mark the stream is paused, and it resumes once the engine has drained
+ * back under the low mark. */
+#define SCR_TLS_DUPLEX_HWM (64u * 1024u)
+#define SCR_TLS_DUPLEX_LWM (16u * 1024u)
+
 typedef struct ScrTlsDuplex {
   size_t rc;
   ScrStream *stream;  /* +1: the inner Duplex */
@@ -3798,6 +3804,7 @@ typedef struct ScrTlsDuplex {
   bool eof;      /* the inner stream ended: the bio answers EOF when drained */
   bool blocked;  /* the stream took no more: held ciphertext waits for drain */
   bool closed;   /* the socket closed: the stream was destroyed */
+  bool stream_paused; /* flow control paused the inner stream */
   /* The registered listener function values (+1 each), kept for removal. */
   ScrDyn *l_data, *l_end, *l_error, *l_close, *l_drain;
 } ScrTlsDuplex;
@@ -3848,7 +3855,16 @@ static ScrDyn *scr_tls_duplex_on_data(ScrClosure *env, ScrDyn *const *args, size
       bytes = (const unsigned char *)scr_str_utf8(v->v.str, &owned);
       n = v->v.str->len;
     }
-    if (bytes != NULL) scr_tls_duplex_queue(d, bytes, n);
+    if (bytes != NULL) {
+      scr_tls_duplex_queue(d, bytes, n);
+      /* The peer is outrunning the engine: stop reading the stream rather
+       * than queue without a bound (Node stops at its high-water mark). */
+      if (!d->stream_paused && !d->closed && d->in_len - d->in_off > SCR_TLS_DUPLEX_HWM) {
+        d->stream_paused = true;
+        ScrStream *kept = scr_stream_pause(d->stream);
+        if (kept != NULL) scr_stream_release(kept);
+      }
+    }
     if (owned != NULL) scr_str_utf8_end(owned);
     if (n > 0 && d->sock != NULL && !scr_exc_pending()) scr_net_sock_link_schedule(d->sock);
   }
@@ -3923,14 +3939,19 @@ static void scr_tls_duplex_listen(ScrTlsDuplex *d, const char *event, ScrDyn **s
                                   ScrDynThunk thunk, const char *sig) {
   *slot = scr_tls_duplex_listener(d, thunk, sig, event);
   ScrStr *name = scr_str_new(event, strlen(event));
-  scr_stream_on_dyn(d->stream, name, *slot, false, false);
+  /* the registration hands back a retained stream: the listener keeps the
+   * stream alive on its own, so this reference is dropped at once rather
+   * than held until the connection closes */
+  ScrStream *kept = scr_stream_on_dyn(d->stream, name, *slot, false, false);
+  if (kept != NULL) scr_stream_release(kept);
   scr_str_release(name);
 }
 
 static void scr_tls_duplex_unlisten(ScrTlsDuplex *d, const char *event, ScrDyn **slot) {
   if (*slot == NULL) return;
   ScrStr *name = scr_str_new(event, strlen(event));
-  scr_emitter_off_dyn((ScrEmitter *)d->stream, name, *slot);
+  ScrEmitter *kept = scr_emitter_off_dyn((ScrEmitter *)d->stream, name, *slot);
+  if (kept != NULL) scr_emitter_release(kept);
   scr_str_release(name);
   scr_dyn_release(*slot);
   *slot = NULL;
@@ -3971,7 +3992,10 @@ static void scr_tls_duplex_close(ScrTlsDuplex *d) {
   /* Node's TLSSocket destroys the stream it wrapped. A stream that already
    * ended is left to finish on its own: destroying it would turn the peer's
    * dying words (a close_notify already in flight) into an error there. */
-  if (!d->eof) scr_stream_destroy(d->stream, NULL);
+  if (!d->eof) {
+    ScrStream *kept = scr_stream_destroy(d->stream, NULL);
+    if (kept != NULL) scr_stream_release(kept);
+  }
 }
 
 static void *scr_tls_duplex_retain_v(void *p) {
@@ -4085,6 +4109,13 @@ static int scr_tls_bio_recv(void *ctx, unsigned char *buf, size_t len) {
     memcpy(buf, d->in + d->in_off, take);
     d->in_off += take;
     if (d->in_off == d->in_len) d->in_off = d->in_len = 0;
+    /* the engine caught up: let the stream deliver again */
+    if (d->stream_paused && !d->closed && !d->eof &&
+        d->in_len - d->in_off <= SCR_TLS_DUPLEX_LWM) {
+      d->stream_paused = false;
+      ScrStream *kept = scr_stream_resume(d->stream);
+      if (kept != NULL) scr_stream_release(kept);
+    }
     scr_tls_note_head(t, buf, take);
     return (int)take;
   }
@@ -5205,8 +5236,25 @@ static void scr_tls_settle(void *tctx) {
   }
 }
 
+/* The socket's pause()/resume() reaches the inner Duplex: a paused TLS
+ * socket stops reading the stream, so peer bytes stop arriving and the
+ * ciphertext queue stops growing (Node's readable high-water contract). */
+static void scr_tls_duplex_flow(ScrTlsSock *t, bool paused) {
+  ScrTlsDuplex *d = t->dup;
+  if (d == NULL || d->closed || d->eof || d->stream_paused == paused) return;
+  d->stream_paused = paused;
+  ScrStream *kept = paused ? scr_stream_pause(d->stream) : scr_stream_resume(d->stream);
+  if (kept != NULL) scr_stream_release(kept);
+  if (!paused && t->sock != NULL) scr_net_sock_link_kick(t->sock);
+}
+
+static void scr_tls_flow(void *tctx, bool paused) {
+  scr_tls_duplex_flow((ScrTlsSock *)tctx, paused);
+}
+
 static const ScrNetTransportOps SCR_TLS_OPS = {
   .xread = scr_tls_xread,
+  .flow = scr_tls_flow,
   .xwrite = scr_tls_xwrite,
   .handshake = scr_tls_handshake,
   .on_established = scr_tls_on_established,
@@ -6870,9 +6918,10 @@ done:
   return ok;
 }
 
+/* scr_http2.h's declaration: the certificate members only. */
 bool scr_tls_srv_opts_walk(const ScrDyn *opts, const char *api, ScrBytes **cert_out,
-                            ScrBytes **key_out, ScrStr **pass_out) {
-  return scr_tls_srv_opts_walk_ex(opts, api, cert_out, key_out, pass_out, false, false, NULL);
+                           ScrBytes **key_out) {
+  return scr_tls_srv_opts_walk_ex(opts, api, cert_out, key_out, NULL, false, false, NULL);
 }
 
 /* createSecureContext over a RUNTIME options record: Node's typed
@@ -7736,9 +7785,12 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host, const ScrD
 /* The one spread Node reads tls.connect's options through. */
 static ScrDyn *scr_tls_options_spread(const ScrDyn *opts) {
   ScrDyn *copy = scr_dyn_new_obj();
-  if (scr_dyn_copy_own_enumerable(copy, opts)) return copy;
-  scr_dyn_release(copy);
-  return NULL;
+  (void)scr_dyn_copy_data_properties(copy, opts);
+  if (scr_exc_pending()) {
+    scr_dyn_release(copy);
+    return NULL;
+  }
+  return copy;
 }
 
 /* Every tls.connect form's options ride this: a typed record (an options
@@ -7844,7 +7896,8 @@ ScrNetSocket *scr_tls_connect_args(const ScrDyn *a0, const ScrDyn *a1, const Scr
     }
   }
   if (record == NULL ||
-      (merge->kind != SCR_DYN_UNDEF && !scr_dyn_copy_own_enumerable(record, merge)) ||
+      (merge->kind != SCR_DYN_UNDEF &&
+       (scr_dyn_copy_data_properties(record, merge), scr_exc_pending())) ||
       scr_exc_pending()) {
     scr_dyn_release(record);
     scr_closure_release(cb);

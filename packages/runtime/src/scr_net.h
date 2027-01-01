@@ -674,6 +674,11 @@ typedef struct ScrNetTransportOps {
    * writes what it holds back (TLS holds its final handshake flight) */
   void (*drain)(void *tctx);
   ScrStr *(*servername)(void *tctx);
+  /* A linked transport's ciphertext source follows the socket's own flow
+   * control: pause() stops reading the inner stream (Node stops reading
+   * when the readable buffer passes its high-water mark), resume() starts
+   * it again. NULL for descriptor transports. */
+  void (*flow)(void *tctx, bool paused);
 } ScrNetTransportOps;
 void scr_net_sock_set_transport(ScrNetSocket *s, const ScrNetTransportOps *ops, void *tctx);
 /* new tls.TLSSocket(socket) and tls.connect({ socket }): a fresh socket

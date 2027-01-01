@@ -1156,24 +1156,53 @@ static const char *const scr_net_dc_names[SCR_NET_DC_CHANNELS] = {
   "tracing:net.server.listen:error",
 };
 
-static SCR_TL ScrDcHandleCache scr_net_dc_cache[SCR_NET_DC_CHANNELS];
+/* The channels these events publish to, resolved once: scr_dc keeps the
+ * registry and answers a handle per name, so the cache holds the handle
+ * rather than a second registry of its own. */
+static SCR_TL bool scr_net_dc_resolved[SCR_NET_DC_CHANNELS];
+static SCR_TL double scr_net_dc_handles[SCR_NET_DC_CHANNELS];
+
+/* node:diagnostics_channel is an optional unit: a program that never opens a
+ * channel does not link it, so these entry points are weak and the net
+ * channels stay silent there. */
+#pragma weak scr_dc_channel
+#pragma weak scr_dc_has_subscribers
+#pragma weak scr_dc_publish
+
+/* The name as the dyn string scr_dc's entry points take (+1). */
+static ScrDyn *scr_net_dc_name(int index) {
+  const char *text = scr_net_dc_names[index];
+  return scr_dyn_new_str(scr_str_new(text, strlen(text)));
+}
 
 static double scr_net_dc_handle(int index) {
-  return scr_dc_channel_handle(&scr_net_dc_cache[index], scr_net_dc_names[index]);
+  if ((void *)scr_dc_channel == NULL) return NAN;
+  if (!scr_net_dc_resolved[index]) {
+    ScrDyn *name = scr_net_dc_name(index);
+    scr_net_dc_handles[index] = scr_dc_channel(name);
+    scr_dyn_release(name);
+    scr_net_dc_resolved[index] = true;
+  }
+  return scr_net_dc_handles[index];
 }
 
 static bool scr_net_dc_active(int index) {
-  return scr_dc_channel_active(&scr_net_dc_cache[index], scr_net_dc_names[index]);
+  if ((void *)scr_dc_has_subscribers == NULL) return false;
+  ScrDyn *name = scr_net_dc_name(index);
+  bool active = scr_dc_has_subscribers(name);
+  scr_dyn_release(name);
+  return active;
 }
 
 static void scr_net_dc_publish(int index, ScrDyn *message) {
-  scr_dc_channel_publish(&scr_net_dc_cache[index], scr_net_dc_names[index], message);
+  if ((void *)scr_dc_publish == NULL) return;
+  scr_dc_publish(scr_net_dc_handle(index), message);
 }
 
 /* The socket a channel message carries: the program's own handle. Answers
  * whether a subscriber ran. */
 static bool scr_net_dc_socket(int index, ScrNetSocket *s) {
-  if (!scr_net_dc_active(index) || !scr_dyn_handle_installed(SCR_DYNH_NET_SOCKET)) return false;
+  if (!scr_net_dc_active(index)) return false;
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "socket", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SOCKET));
   scr_net_dc_publish(index, message);
@@ -1197,7 +1226,7 @@ static void scr_net_dc_server_socket(ScrNetSocket *sock) {
  * the object form, Node's synthesized record for the positional ones. */
 static void scr_net_dc_listen_start(ScrNetServer *s, const ScrDyn *options) {
   if (!scr_net_dc_active(SCR_NET_DC_LISTEN_START) ||
-      !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+      false)
     return;
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "server", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SERVER));
@@ -1227,7 +1256,7 @@ static void scr_net_dc_listen_start_path(ScrNetServer *s, ScrStr *path, bool num
 
 /* The handle listens: ahead of the deferred 'listening' emit. */
 static void scr_net_dc_listen_end(ScrNetServer *s) {
-  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_END) || !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_END))
     return;
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "server", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SERVER));
@@ -1238,7 +1267,7 @@ static void scr_net_dc_listen_end(ScrNetServer *s) {
  * the deferred 'error' event so both see the same object. */
 static void scr_net_dc_listen_error(ScrNetServer *s, ScrStr *msg) {
   if (!scr_net_dc_active(SCR_NET_DC_LISTEN_ERROR) ||
-      !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+      false)
     return;
   ScrError *err = scr_net_system_error(msg);
   if (err == NULL) return;
@@ -7339,6 +7368,7 @@ void scr_net_sock_end_bytes_encoded(ScrNetSocket *s, ScrBytes *data /*borrowed*/
  * socket (+1) — Node's chaining. */
 ScrNetSocket *scr_net_sock_pause(ScrNetSocket *s) {
   s->user_paused = true;
+  if (s->tops != NULL && s->tops->flow != NULL) s->tops->flow(s->tctx, true);
   scr_net_sock_update_read(s);
   return scr_net_sock_retain(s);
 }
@@ -7360,6 +7390,10 @@ void scr_net_sock_hold(ScrNetSocket *s, bool hold) {
 ScrNetSocket *scr_net_sock_resume(ScrNetSocket *s) {
   s->user_paused = false;
   s->flowing = true;
+  /* a linked socket has no descriptor readiness to wake it: the buffered
+   * plaintext and the inner stream's queue deliver from a fresh pass */
+  if (s->linked) scr_net_sock_link_schedule(s);
+  if (s->tops != NULL && s->tops->flow != NULL) s->tops->flow(s->tctx, false);
   scr_net_sock_update_read(s);
   return scr_net_sock_retain(s);
 }
@@ -11045,11 +11079,6 @@ static void scr_net_sweep(void) {
       ScrAlsCtx *prev = scr_als_dispatch_enter(srv->listen_ctx);
       scr_net_fire0_this(&srv->listening_cbs, srv, SCR_DYNH_NET_SERVER);
       scr_als_dispatch_leave(prev);
-      if (scr_cluster_listening_hook != NULL && srv->unix_path == NULL && !srv->exclusive &&
-          !srv->reuse_port && !srv->adopted && srv->listening && !scr_exc_pending())
-        scr_cluster_listening_hook(
-            srv->bound_host != NULL ? srv->bound_host->data : NULL, (double)srv->port, false,
-            srv->bound_host != NULL && strchr(srv->bound_host->data, ':') != NULL, NAN);
       if (scr_exc_pending()) {
         scr_net_server_release(srv);
         return;

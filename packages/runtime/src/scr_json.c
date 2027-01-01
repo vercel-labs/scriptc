@@ -14066,37 +14066,55 @@ static void scr_brief_elem(ScrJsonBuf *b, const ScrBytes *bytes, size_t index) {
 /* The "Received" tail's rendering of one value, flat, as util.inspect lays it
  * out at its default depth. Strings go through the string layout above, so
  * quoting, escaping and the 10000-unit cap are the ones errors.js applies. */
+static void scr_brief_into(ScrJsonBuf *b, const ScrDyn *v, int depth);
+
 /* A value's [util.inspect.custom] answer, when it has one: printing the
  * enumerable fields of an object a program redacts there would leak exactly
- * what the program hides. The inspector's string result is its rendering, as
- * util.inspect lays it out; any other result leaves the caller to render the
- * value as before. */
-static bool scr_brief_custom_into(ScrJsonBuf *b, ScrDyn *v, int depth) {
-  if (v->kind != SCR_DYN_OBJ && v->kind != SCR_DYN_ARR && v->kind != SCR_DYN_FUNC) return false;
+ * what the program hides. The inspector runs as util.inspect runs it — with
+ * the value as its receiver and with the depth REMAINING (2 at the root of a
+ * default inspection, one less per level), not with the level reached. Its
+ * answer is rendered as util.inspect renders it: a string verbatim, any
+ * other value through the same layout at the next level. An inspector that
+ * throws ends the rendering with its own exception pending (-1), so the
+ * caller reports that exception rather than an argument error carrying the
+ * value's fields. Returns 1 when it rendered, 0 when the value has no
+ * inspector. */
+static int scr_brief_custom_into(ScrJsonBuf *b, ScrDyn *v, int depth) {
+  if (v->kind != SCR_DYN_OBJ && v->kind != SCR_DYN_ARR && v->kind != SCR_DYN_FUNC) return 0;
   ScrDyn *key = scr_dyn_inspect_custom_symbol();
-  if (key == NULL) return false;
+  if (key == NULL) return 0;
   ScrDyn *fn = scr_dyn_reflect_get(v, key, v);
-  if (fn == NULL) return false;
-  bool printed = false;
+  if (fn == NULL) return scr_exc_pending() ? -1 : 0;
+  int answer = 0;
   if (fn->kind == SCR_DYN_FUNC) {
-    ScrDyn *args[1] = {scr_dyn_new_num((double)depth)};
+    int remaining = 2 - depth;
+    if (remaining < 0) remaining = 0;
+    ScrDyn *args[1] = {scr_dyn_new_num((double)remaining)};
+    scr_dyn_this_push_dyn(v);
     ScrDyn *result = scr_dyn_call(fn, args, 1, "inspect");
+    scr_dyn_this_pop();
     scr_dyn_release(args[0]);
-    if (result != NULL) {
+    if (result == NULL) {
+      answer = scr_exc_pending() ? -1 : 0;
+    } else {
       if (result->kind == SCR_DYN_STR) {
         scr_brief_put(b, result->v.str->data, result->v.str->len);
-        printed = true;
+      } else {
+        scr_brief_into(b, result, depth + 1);
       }
       scr_dyn_release(result);
+      answer = scr_exc_pending() ? -1 : 1;
     }
   }
   scr_dyn_release(fn);
-  return printed;
+  return answer;
 }
 
 static void scr_brief_into(ScrJsonBuf *b, const ScrDyn *v, int depth) {
   if (scr_brief_full(b)) return;
-  if (scr_brief_custom_into(b, (ScrDyn *)v, depth)) return;
+  if (scr_exc_pending()) return;
+  int custom = scr_brief_custom_into(b, (ScrDyn *)v, depth);
+  if (custom != 0) return;
   switch (v->kind) {
   case SCR_DYN_NULL: scr_jb_puts(b, "null"); return;
   case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); return;
@@ -14225,6 +14243,14 @@ void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *
   ScrJsonBuf tail;
   scr_jb_init(&tail);
   scr_brief_into(&tail, got, 0);
+  if (scr_exc_pending()) {
+    /* the value's own inspector threw: its exception is the error, and the
+     * message that would carry the value's fields is never built */
+    ScrStr *dropped = scr_jb_finish(&tail);
+    if (dropped != NULL) scr_str_release(dropped);
+    scr_dyn_release(held);
+    return;
+  }
   ScrStr *shown = scr_inspect_cut128(scr_jb_finish(&tail));
   ScrJsonBuf b;
   scr_jb_init(&b);

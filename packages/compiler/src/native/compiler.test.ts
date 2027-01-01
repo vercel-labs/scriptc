@@ -432,6 +432,96 @@ test.skipIf(process.platform === "win32").each([false, true])(
 );
 
 test.skipIf(process.platform === "win32")(
+  "a link Zig rejects for the host triple runs again without -target",
+  async () => {
+    const directory = mkdtempSync(join("/tmp", "scriptc-native-zig-"));
+    directories.push(directory);
+    const entry = join(directory, "entry.ts");
+    const output = join(directory, "program");
+    const module: IrModule = {
+      irVersion: 17,
+      sourceFile: entry,
+      entry: "%main",
+      functions: [
+        {
+          name: "%main",
+          params: [],
+          locals: [],
+          body: [],
+          returnType: VOID,
+          loc: { file: entry, start: 0, end: 0 },
+        },
+      ],
+    };
+    vi.mocked(runNativeFrontend).mockReturnValue({
+      preflight: [],
+      entryText: () => "",
+      entryExports: () => new Map(),
+      entryContract: () => {
+        throw new Error("unexpected contract request");
+      },
+      sourceTexts: () => new Map(),
+      npmStatic: [],
+      npmImportSites: new Map(),
+      dispose: () => {},
+      lower: () => ({
+        module,
+        diagnostics: [],
+        runtimeFences: [],
+        stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+      }),
+    });
+    vi.mocked(emitNativeObject).mockImplementation((options) => {
+      writeFileSync(options.outputPath, "object");
+      return { outputs: [options.outputPath], profileMatch: null };
+    });
+    vi.mocked(openNativeExecutableCache).mockReturnValue(null);
+    const target = LINUX_X64_GNU_TARGET;
+    const links: string[][] = [];
+    vi.mocked(execFileSync).mockImplementation((_command, args) => {
+      const list = args as string[];
+      // The helper-feature probe has no output path; only a link writes one.
+      if (!list.includes("-o")) return "";
+      links.push(list);
+      if (list.includes("-target"))
+        throw new Error(
+          `Command failed: zigcc\nerror: unable to parse target query '${target.linkerTargetTriple}': UnknownOperatingSystem\n`,
+        );
+      writeFileSync(list[list.indexOf("-o") + 1]!, "executable");
+      return "";
+    });
+    vi.stubEnv("SCRIPTC_LINKER", "zigcc");
+    const compiler = new NativeCompiler({
+      compilerVersion: "0.0.0",
+      target,
+      helper: target.helper,
+      ts7Executable: "unused",
+      helperExecutable: "unused",
+      helperPackageRoot: "unused",
+      runtimePackRoot: "unused",
+      linker: "zigcc",
+      linkerArgs: [],
+      dsymutil: "unused",
+    });
+    const result = await compiler.compile(entry, {
+      outDir: directory,
+      outPath: output,
+      backend: "llvm",
+      optimization: "release",
+      strip: true,
+    });
+    vi.unstubAllEnvs();
+    expect(result).toMatchObject({ ok: true, binaryPath: output });
+    expect(links.length).toBe(2);
+    expect(links[1]).toEqual([
+      "-mcpu=baseline",
+      "-pie",
+      ...links[0]!.filter((arg) => arg !== "-target" && arg !== target.linkerTargetTriple),
+    ]);
+  },
+);
+
+test.skipIf(process.platform === "win32")(
   "a --profile-use executable reports the helper's profile match",
   async () => {
     const directory = mkdtempSync(join("/tmp", "scriptc-native-profile-"));

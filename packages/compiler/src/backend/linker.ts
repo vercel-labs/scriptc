@@ -60,7 +60,12 @@ import {
 } from "./bundled-link.js";
 import { resolveNativeHelperExecutable } from "./native-codegen.js";
 import { hugeTextLinkerArgs, rewriteHugeTextExecutable } from "./huge-text.js";
-import { systemLibraryLinkerArgs } from "./link-plan-core.js";
+import {
+  driverArgsWithoutTarget,
+  hostTripleRejectedByZig,
+  systemLibraryLinkerArgs,
+  zigHostDriverArgs,
+} from "./link-plan-core.js";
 import { wrapWasiComponent } from "./wasi-component.js";
 import {
   createDarwinDebugSymbols,
@@ -258,25 +263,6 @@ export function selectPlatformLinker(
     return { linker: candidate, nativeHostDriver };
   }
   return { linker: target.defaultLinker, nativeHostDriver: false };
-}
-
-/** A link line without the clang-only `-target <triple>` pairs. A host C
- * compiler links its own target and has no such option, so the pair is
- * dropped rather than passed on. */
-export function driverArgsWithoutTarget(args: readonly string[]): string[] {
-  const kept: string[] = [];
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === undefined) return kept;
-    if (arg === "-target" || arg === "--target") {
-      // The triple that follows is the option's value.
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("-target=") || arg.startsWith("--target=")) continue;
-    kept.push(arg);
-  }
-  return kept;
 }
 
 /** A linker spelling resolved the way process spawning resolves it, with the
@@ -893,6 +879,7 @@ export async function linkNativeExecutable(
   // The host C compiler links its own target, so the target-only `-target`
   // pair leaves the link line it gets.
   const nativeHostDriver = fallback?.nativeHostDriver === true;
+  let zigRejectedTriple = false;
   // ld64 derives an ad-hoc signature identifier from the output basename.
   // Keep that basename caller-visible while a private sibling directory gives
   // the link its own inode and preserves an atomic same-filesystem install.
@@ -951,7 +938,11 @@ export async function linkNativeExecutable(
             ]
           : []),
         ...hugeTextLinkerArgs(plan.hugeText === true, (withLld && lld.length !== 0) || zig),
-        ...(nativeHostDriver ? driverArgsWithoutTarget(plan.driverFlags) : plan.driverFlags),
+        ...(zigRejectedTriple
+          ? zigHostDriverArgs(plan.driverFlags)
+          : nativeHostDriver
+            ? driverArgsWithoutTarget(plan.driverFlags)
+            : plan.driverFlags),
         // The map is beside the output for the same reason the output moves:
         // both describe one link, and this call reads the map it wrote.
         ...staticLinkMapArgs(plan.target, plan.staticLink === true, map),
@@ -1026,7 +1017,12 @@ export async function linkNativeExecutable(
         : await probeDependencies().catch(() => null);
     const link = async (withLld: boolean): Promise<void> => {
       try {
-        await runLinker(linker, linkArgs(withLld));
+        await runLinker(linker, linkArgs(withLld)).catch(async (error: unknown) => {
+          const detail = subprocessFailureDetail(error);
+          if (!hostTripleRejectedByZig(detail, plan.target.linkerTargetTriple)) throw error;
+          zigRejectedTriple = true;
+          await runLinker(linker, linkArgs(withLld));
+        });
       } catch (error) {
         // Only the link invocation itself can report a driver the host lacks.
         // Everything after it fails with its own tool, whose name the message

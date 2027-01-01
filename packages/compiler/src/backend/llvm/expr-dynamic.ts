@@ -471,13 +471,13 @@ export function emitDynamicExpr(
         // the arm itself: transfer frame ownership when e.value was moved, and
         // preserve a borrow without registering it in the frame when borrowed.
         const u = host.emitExpr(e.value);
-        emitUnionNarrowGuard(host, u.name, e.unionId, e.tag);
+        emitUnionNarrowGuard(host, u.name, e.unionId, e.tag, e.uncheckedTag === true);
         if (!host.ownsSnapshot(u.name)) return { name: u.name, type: arm };
         host.toFrame(u);
         return host.own({ name: u.name, type: arm });
       }
       const u = host.emitUnionProjection(e.value);
-      emitUnionNarrowGuard(host, u.name, e.unionId, e.tag);
+      emitUnionNarrowGuard(host, u.name, e.unionId, e.tag, e.uncheckedTag === true);
       const v = host.unionExtract(u.name, e.unionId, arm);
       return host.own({ name: v, type: arm });
     }

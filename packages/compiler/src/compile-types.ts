@@ -28,6 +28,10 @@ export interface CompileBaseOptions {
    * The CLI's deprecated --emit-ir flag supplies this option. */
   emitIr?: boolean;
   sanitize?: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time with explicit trap assertions instead of eliding checks. Always
+   * active when `sanitize` is enabled. */
+  verifyCheckedFacts?: boolean;
   /** LLVM is the production code generator. */
   backend?: "llvm";
   /** Native optimization posture. Release is the shipped -O2 default; dev

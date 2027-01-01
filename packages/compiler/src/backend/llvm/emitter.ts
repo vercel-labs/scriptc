@@ -633,6 +633,9 @@ export interface LlvmTargetOptions {
    * (what the emitter tests read bodies from) sets it so a test sees the body
    * it asked for; every real build folds. */
   noBodyFold?: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time with explicit trap assertions instead of eliding checks. */
+  verifyCheckedFacts?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
   /** The target's LLVM data layout, which the module header names so a
@@ -1861,6 +1864,9 @@ export class LlEmitter {
   readonly targetTriple: string;
   /** Emitted functions carry `sanitize_address` (LlvmTargetOptions). */
   readonly sanitizeAttributes: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time instead of eliding checks. */
+  readonly verifyCheckedFacts: boolean;
   /** LlvmTargetOptions.cpuDispatch, where it applies. */
   readonly cpuDispatch: boolean;
   /** LlvmTargetOptions.cpuCopyFunctions. */
@@ -2896,6 +2902,7 @@ export class LlEmitter {
     this.targetCpu = options.targetCpu;
     this.targetTriple = options.targetTriple ?? "";
     this.sanitizeAttributes = options.sanitizeAttributes !== false;
+    this.verifyCheckedFacts = options.verifyCheckedFacts === true;
     const copyable =
       !this.wasi &&
       mod.lib === undefined &&

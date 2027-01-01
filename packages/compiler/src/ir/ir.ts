@@ -2672,8 +2672,9 @@ export type IrStmt =
   /** Element write `a[i] = v` — statement-only, like `assign`. Valid indices
    * are canonical array indices; writes beyond length grow the array and
    * leave the intervening positions as holes. Ownership of a refcounted value
-   * MOVES into the array; the replaced element is released. */
-  | { kind: "arraySet"; arr: IrExpr; index: IrExpr; value: IrExpr; loc: SrcLoc }
+   * MOVES into the array; the replaced element is released. `inBounds: true`
+   * asserts `0 <= i < a.filled` (dense, hole-free prefix) under `checked-facts`. */
+  | { kind: "arraySet"; arr: IrExpr; index: IrExpr; value: IrExpr; loc: SrcLoc; inBounds?: true }
   /** Writable `a.length = n`: growth creates holes and truncation releases
    * removed reference elements. Invalid array lengths raise a catchable
    * RangeError from the runtime. `pop` marks the stores that implement
@@ -3596,8 +3597,9 @@ export type IrExpr =
   | { kind: "arrayNewLen"; length: IrExpr; type: IrType; loc: SrcLoc }
   /** Element read `a[i]`. Index is f64; the low-level accessors require a
    * proven present slot and trap on a hole. For refcounted elements the result
-   * is a fresh owned (+1) reference. */
-  | { kind: "arrayGet"; arr: IrExpr; index: IrExpr; type: IrType; loc: SrcLoc }
+   * is a fresh owned (+1) reference. `inBounds: true` asserts
+   * `0 <= i < a.filled` (dense, hole-free prefix) under `checked-facts`. */
+  | { kind: "arrayGet"; arr: IrExpr; index: IrExpr; type: IrType; loc: SrcLoc; inBounds?: true }
   /** Presence query for an array index. Invalid/non-index keys and holes
    * answer false without reading the slot; present undefined answers true.
    * The ordinary-read lowering must use arrayState before selecting its
@@ -4543,7 +4545,18 @@ export type IrExpr =
    * type predicate or assertion function), so a wrong proof cannot read the
    * payload as another arm.
    * Refcounted payloads come out retained (+1). */
-  | { kind: "unionNarrow"; unionId: string; tag: number; value: IrExpr; type: IrType; loc: SrcLoc }
+  | {
+      kind: "unionNarrow";
+      unionId: string;
+      tag: number;
+      value: IrExpr;
+      type: IrType;
+      loc: SrcLoc;
+      /** Frontend-asserted tag/non-null fact under `checked-facts`: drops the
+       * runtime tag check in release builds and traps with a checked-fact
+       * violation in debug verify / sanitized builds. */
+      uncheckedTag?: true;
+    }
   /** Discriminant read `r.kind` on a union receiver: every arm is a
    * record/class possessing field `field` with the SAME primitive IR type
    * (f64|string|bool — `type`). Backends switch on the runtime tag and read

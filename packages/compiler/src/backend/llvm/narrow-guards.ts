@@ -1,4 +1,4 @@
-import { llvmCommentText } from "./common.js";
+import { llvmCommentText, SCR_ARR_FIELD } from "./common.js";
 /* Runtime guards for checker-proven narrowings.
  *
  * `unionNarrow`, `downcast` and `caughtNarrow` extract a payload whose arm,
@@ -17,7 +17,9 @@ import { llvmCommentText } from "./common.js";
 import { InternalCompilerError } from "../../errors.js";
 import type { BlockBuilder } from "./blocks.js";
 import { classMembershipIntervals, type LlClassMeta } from "./classes.js";
-import type { LlvmEmitterContext } from "./expr-context.js";
+import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
+import type { IrExpr } from "../../ir/ir.js";
+import { indexInteger } from "./integer-values.js";
 import { vAdapters } from "./shapes.js";
 
 const NARROW_GUARD_HINT = " (a type predicate or assertion may be wrong)\n";
@@ -31,6 +33,10 @@ export const NARROW_GUARD_MESSAGES = {
   element:
     "scriptc: an array element read through a narrower view of the array holds a value of another type " +
     "(it was stored through a wider view of the same array)\n",
+  checkedFactUnion:
+    "scriptc: checked-fact violation: narrowed union does not match the asserted tag\n",
+  checkedFactBounds:
+    "scriptc: checked-fact violation: array index is outside the dense hole-free prefix\n",
 } as const;
 
 /** Continues in a fresh block where `ok` holds; otherwise traps with the
@@ -64,13 +70,63 @@ export function emitUnionNarrowGuard(
   unionName: string,
   unionId: string,
   tag: number,
+  uncheckedTag = false,
 ): void {
+  if (uncheckedTag && !host.verifyCheckedFacts) return;
   const ok = host.B.tmp();
   const actual = host.unionTag(unionName, unionId);
   if (host.unionsById.get(unionId)?.arms.length === 2)
     host.B.line(`${ok} = icmp ne i32 ${actual}, ${1 - tag}`);
   else host.B.line(`${ok} = icmp eq i32 ${actual}, ${tag}`);
-  emitNarrowGuard(host, ok, "union");
+  emitNarrowGuard(host, ok, uncheckedTag ? "checkedFactUnion" : "union");
+}
+
+/** Verifies a frontend-asserted `inBounds: true` fact in debug/sanitized mode:
+ * checks that `index` is a canonical non-negative integer strictly below the
+ * array's dense hole-free prefix bound (`filled`), trapping otherwise. */
+export function emitDenseBoundsFactGuard(
+  host: LlvmEmitterContext,
+  array: string,
+  index: LlValue,
+  indexExpr?: IrExpr,
+): void {
+  const B = host.B;
+  let wide: string;
+  let integral: string | null = null;
+  if (index.type.kind === "i64" || index.type.kind === "u64") {
+    wide = index.name;
+  } else {
+    const known = indexInteger(host, index, indexExpr);
+    if (known !== null) {
+      wide = known;
+    } else {
+      const raw = B.tmp(),
+        back = B.tmp();
+      wide = B.tmp();
+      integral = B.tmp();
+      B.line(`${raw} = fptosi double ${index.name} to i64`);
+      B.line(`${wide} = freeze i64 ${raw}`);
+      B.line(`${back} = sitofp i64 ${wide} to double`);
+      B.line(`${integral} = fcmp oeq double ${back}, ${index.name}`);
+    }
+  }
+  const filledPtr = B.tmp(),
+    filled = B.tmp(),
+    filledWide = B.tmp(),
+    below = B.tmp();
+  B.line(
+    `${filledPtr} = getelementptr inbounds %ScrArr, ptr ${array}, i32 0, i32 ${SCR_ARR_FIELD.filled}`,
+  );
+  host.markMemoryPointer(filledPtr, "array:header");
+  B.line(`${filled} = load i32, ptr ${filledPtr}${host.fieldAliasAttachment(filledPtr)}`);
+  B.line(`${filledWide} = zext i32 ${filled} to i64`);
+  B.line(`${below} = icmp ult i64 ${wide}, ${filledWide}`);
+  let ok = below;
+  if (integral !== null) {
+    ok = B.tmp();
+    B.line(`${ok} = and i1 ${integral}, ${below}`);
+  }
+  emitNarrowGuard(host, ok, "checkedFactBounds");
 }
 
 /** The i1 `instanceof` test of the borrowed object `objName`, statically a

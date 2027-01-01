@@ -50,6 +50,7 @@ export const IR_CAPABILITIES = [
    * runtime ABI: the unit is optional and links only when used. */
   "ints",
   "single-owner",
+  "checked-facts",
   "key-order-variants",
   "workers",
   "ffi",

@@ -312,6 +312,9 @@ export interface EarlyExecutableCacheOptions {
    * (CompileOptions.fromModule); omitted for every other build. */
   moduleDigest?: string;
   sanitize: boolean;
+  /** Omitted preserves historical cache keys; set when checked facts are
+   * actively verified at run time. */
+  verifyCheckedFacts?: true;
   backend: "llvm";
   /** Omitted is the historical release posture and preserves v1 keys. */
   optimization?: "dev" | "speed";
@@ -552,6 +555,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     options.emitIr ? "emit-ir" : "no-ir",
     ...(options.moduleDigest === undefined ? [] : [`module:${options.moduleDigest}`]),
     options.sanitize ? "sanitize" : "plain",
+    ...(options.verifyCheckedFacts ? ["verify-checked-facts"] : []),
     "static",
     options.backend,
     ...optimizationKeyParts(options.optimization),
@@ -611,13 +615,9 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
     .update(options.emitIr ? "emit-ir" : "no-ir")
     .update("\0");
   if (options.moduleDigest !== undefined) hash.update(`module:${options.moduleDigest}\0`);
-  hash
-    .update(options.sanitize ? "sanitize" : "plain")
-    .update("\0")
-    .update("static")
-    .update("\0")
-    .update(options.backend)
-    .update("\0");
+  hash.update(options.sanitize ? "sanitize" : "plain").update("\0");
+  if (options.verifyCheckedFacts) hash.update("verify-checked-facts\0");
+  hash.update("static").update("\0").update(options.backend).update("\0");
   for (const part of optimizationKeyParts(options.optimization)) hash.update(`${part}\0`);
   if (options.debugInfo !== undefined) hash.update(`debug-info:${options.debugInfo}\0`);
   if (options.strip) hash.update("strip\0");

@@ -13,7 +13,9 @@
       "manifestId": "node-builtin.crypto.setFips",
       "binding": {
         "module": "node:crypto",
-        "path": ["setFips"],
+        "path": [
+          "setFips"
+        ],
         "access": "call"
       }
     },

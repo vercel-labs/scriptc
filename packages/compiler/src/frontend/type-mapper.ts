@@ -8827,6 +8827,17 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         if (unions.recursivePending(widened)) return null;
         return arms[0]!;
       }
+      // An ASYNC ITERABLE has no union tag: no runtime test tells a compiled
+      // generator from its sibling arms, and the checked-dynamic tree is
+      // where such a value is held faithfully (boxing keeps the suspended
+      // fiber and its channels, calls on it are generated from the capsule
+      // key). A union holding one therefore rides the checked-dynamic
+      // representation wholesale, exactly as the `string | object` family
+      // does, instead of refusing the program: undici's `RequestBody` is
+      // `string | ArrayBuffer | … | AsyncIterable<Uint8Array>`.
+      if (arms.some((a) => a.kind === "generator") && !unions.recursivePending(widened)) {
+        return DYN;
+      }
       // The `string | object`-family COLLAPSE (world unification lane 3):
       // a union with an 'object'/'unknown'/`{}`-flavored arm (dyn) beside
       // arms the checked-dynamic representation FAITHFULLY holds maps to

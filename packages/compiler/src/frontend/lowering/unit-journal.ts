@@ -117,6 +117,12 @@ export interface UnitRecord {
    * before it, by table name, each with a digest of its content. Applying
    * the record needs each to be held with the same content. */
   readonly reads: Readonly<Record<string, readonly (readonly [string, string])[]>>;
+  /** Whether the program wrote or deleted an environment variable through a
+   * name that is not a literal when the unit lowered. A condition `--define`
+   * fixes folds only when it did not, so a record is applied only to a
+   * program whose answer is the same: a build that gains such a write
+   * anywhere stops every record that folded against the old answer. */
+  readonly census: boolean;
 }
 
 /** A table a unit's lowering can grow. An appendable table only adds
@@ -299,6 +305,9 @@ export class UnitEvents {
 /** The lowerer's side of a recorded wave (Lowerer.emitReachable). */
 export interface WaveHost {
   readonly tables: readonly JournalTable[];
+  /** The program's answer to changesEnvironmentByComputedName, settled
+   * before the wave so every record carries the answer it lowered with. */
+  readonly computedEnvironmentWrite: () => boolean;
   readonly scalars: readonly JournalScalar[];
   /** Lowers `name` as reachable emit does, with `events` recording: the
    * function, or null, and whether the unit poisoned. Throws what lowering
@@ -534,7 +543,15 @@ export function recordUnit(
     });
   if (reasons.length > 0) return { record: null, reasons, fn, before, lowerMs, files: null };
   return {
-    record: { name, fn: encoded?.fn ?? null, poisoned, events, tables: added, reads },
+    record: {
+      name,
+      fn: encoded?.fn ?? null,
+      poisoned,
+      events,
+      tables: added,
+      reads,
+      census: host.computedEnvironmentWrite(),
+    },
     reasons,
     fn,
     before,

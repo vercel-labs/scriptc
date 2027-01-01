@@ -562,7 +562,7 @@ test("an import of an anonymous default export lowers again when its signature c
   }
 }, 300_000);
 
-test("a stored unit holds no condition --define decided, so a computed write added elsewhere finds it right", async () => {
+test("a stored unit folds a condition --define decided, and a computed write added elsewhere stops it", async () => {
   // `mode` spells DEV and nothing of the environment, so its stored record
   // applies after `setup` gains a write through a computed name. A build
   // that reuses units therefore leaves the condition to the run: the record
@@ -600,13 +600,18 @@ test("a stored unit holds no condition --define decided, so a computed write add
     await workspace.both();
     const before = await workspace.both();
     expect(has(before.applied, "mode")).toBe(true);
-    expect(before.reused).toContain(development);
+    // The stored unit folds the condition, as the build without reuse does:
+    // its record carries the writer census it was lowered with, so reuse
+    // keeps the fold instead of leaving it to the run.
+    expect(before.reused).not.toContain(development);
     expect(before.plain).not.toContain(development);
     await workspace.edit("setup.ts", "console.log(name);", 'process.env[name] = "development";');
     // build() holds the IR with reuse to the IR without it, which now
-    // evaluates the condition too.
+    // evaluates the condition too: the write the edit adds can change the
+    // variable the condition names, so the record that folded it stops
+    // applying and its unit lowers again, as setup's does.
     const applied = await workspace.build();
-    expect(has(applied, "mode")).toBe(true);
+    expect(has(applied, "mode")).toBe(false);
     expect(has(applied, "setup")).toBe(false);
   } finally {
     await workspace.dispose();

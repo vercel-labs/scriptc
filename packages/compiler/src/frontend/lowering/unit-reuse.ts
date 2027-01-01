@@ -148,7 +148,7 @@ export function unitReuseVerify(): boolean {
 
 /** The first line of a program entry and of a file entry. */
 const PROGRAM_MAGIC = "scriptc-units-program-2";
-const FILE_MAGIC = "scriptc-units-file-4";
+const FILE_MAGIC = "scriptc-units-file-5";
 
 /** A unit's record as an entry holds it, with the files other than the
  * unit's own whose source positions the record holds. The function is in
@@ -928,6 +928,7 @@ export class UnitReuse {
     file: string,
     source: ts.Node | null,
     owners: readonly ts.Node[],
+    census: boolean,
   ): StoredRecord | null {
     if (this.previous === null || source === null) return null;
     const before = this.previous.get(file);
@@ -948,6 +949,11 @@ export class UnitReuse {
     }
     const stored = units?.get(name);
     if (stored === undefined) return null;
+    // A record that folded a condition `--define` fixed is only right in a
+    // program whose writer census answers as it did then: a computed
+    // `process.env[name] = v` anywhere turns every such condition back into
+    // a run-time read.
+    if (stored.record.census !== census) return null;
     this.stats.candidates++;
     for (const other of stored.files) {
       const then = this.previous.get(other);

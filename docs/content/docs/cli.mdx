@@ -86,6 +86,12 @@ Different output kinds accumulate in `.scriptc/`; rebuilding a kind updates its 
 
 `scriptc build --lib --profile <profile.json>` compiles the entry module named in a library profile into a static archive (`<name>.lib.a`) that a host application links, or into a Wasm reactor (`<name>.wasm`) on `wasm32-wasi`; `wasm32-wasip2` does not support library mode. The profile declares the exported functions and their symbols. Library builds take no input file and don't accept `--emit`, `--optimization`, `--strip`, `--ffi`, `--npm-static`, or `--define`; the profile controls emission and optimization. Add `--print=diagnostics` to write the [JSON diagnostics envelope](/docs/coverage#machine-readable-diagnostics) to stdout instead of the archive paths. The envelope names the profile as `entry`, keeps each diagnostic at its original source span, and reports the archive as `artifact` and, when the profile declares one, the contract sidecar as `sidecar`. See [WebAssembly Modules](/docs/wasm) for a complete profile and [iOS and Android](/docs/platforms#ios-and-android-arm64-library-mode) for mobile targets.
 
+For Windows targets, link the host application with `advapi32`, `iphlpapi`, and `ws2_32`. The runtime code in the archive can reference functions such as `GetAdaptersAddresses` even if your program doesn't use networking. This example links `host.c` with `demo.lib.a` on Windows using `zig cc`.
+
+```console
+$ zig cc host.c demo.lib.a -ladvapi32 -liphlpapi -lws2_32 -o host.exe
+```
+
 ## scriptc run
 
 Builds the program, then runs it with stdio inherited. For <code>wasm32-wasi</code>, it runs the module with Node.js's WASI Preview 1 implementation, makes the current working directory available as <code>/</code>, and maps the host's temporary directory to <code>/tmp</code>. For <code>wasm32-wasip2</code>, it runs the component with wasmtime (50.0.0 or later) on <code>PATH</code>, with the same guest paths and environment.

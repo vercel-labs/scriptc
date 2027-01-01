@@ -4128,8 +4128,19 @@ function classChainOf(lowerer: Lowerer, className: string): ClassInfo[] {
  * exposes (classDynViewSupported). A runtime-provided class has no ClassInfo
  * here; its view is the runtime's own. */
 function classViewAvailable(lowerer: Lowerer, type: IrType & { kind: "object" }): boolean {
-  const info = classChainOf(lowerer, type.className)[0];
+  const chain = classChainOf(lowerer, type.className);
+  const info = chain[0];
   if (!info) return true;
+  // An error view keeps a declared `message` non-enumerable (unlike `name`,
+  // its write does not mark it) and holds `stack` as an accessor, which the
+  // field cannot be written into.
+  if (
+    lowerer.isSubclassOf(type.className, "%Error") &&
+    chain.some((link) =>
+      link.fieldOrder.some((field) => field.name === "message" || field.name === "stack"),
+    )
+  )
+    return false;
   return classDynViewSupported(
     [...info.fields].map(([name, fieldType]) => ({ name, type: fieldType })),
     (id) => lowerer.shapes.get(id),

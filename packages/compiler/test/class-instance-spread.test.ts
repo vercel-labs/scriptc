@@ -121,6 +121,20 @@ copyOf(a);
   ]);
 });
 
+test("an error subclass that declares message or stack keeps its refusal", async () => {
+  const source = (field: string) => `
+class E extends Error { ${field} }
+const e = new E("boom");
+const copy = { ...e, name: e.name, message: e.message };
+console.log(copy.message);
+`;
+  expect(diagnostics(await compileSource(source('name = "E";')))).toEqual([]);
+  for (const field of ['message = "override";', 'stack = "custom";'])
+    expect(diagnostics(await compileSource(source(field)))).toContainEqual(
+      expect.stringMatching(/^SC1090: object spread of 'E' sources/),
+    );
+});
+
 test("Object.keys of an error compiles", async () => {
   const result = await compileSource(`
 const err = new Error("boom");

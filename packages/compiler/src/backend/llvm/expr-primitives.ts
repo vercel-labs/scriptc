@@ -34,6 +34,7 @@ import { CHECKED_INT32_MIN_LENGTH } from "../../ir/int32-arrays.js";
 import { emitStringInputs } from "./string-lifetimes.js";
 import {
   emitIntFitsExactF64,
+  emitSmallIntStringTable,
   emitStringParts,
   numberPart,
   stringParts,
@@ -955,8 +956,12 @@ export function emitStringExpr(
       }
       // Concat may append to a uniquely owned left temporary. A retained
       // read protects an existing binding from that in-place operation.
-      const l = host.emitExpr(e.left);
       const number = numberPart(e.right);
+      if (number !== null && e.left.kind === "strLit") {
+        const pooled = emitSmallIntStringTable(host, e.left.value, number);
+        if (pooled !== null) return pooled;
+      }
+      const l = host.emitExpr(e.left);
       if (number !== null) {
         // The number is formatted into the result, not a temporary string.
         const x = host.emitExpr(number);
@@ -1061,6 +1066,10 @@ export function emitStringExpr(
       return { name: t, type: e.type };
     }
     case "toString": {
+      if (e.operand.type.kind === "f64") {
+        const pooled = emitSmallIntStringTable(host, "", e.operand);
+        if (pooled !== null) return pooled;
+      }
       const v =
         e.operand.type.kind === "union"
           ? host.emitReadReceiver(e.operand)

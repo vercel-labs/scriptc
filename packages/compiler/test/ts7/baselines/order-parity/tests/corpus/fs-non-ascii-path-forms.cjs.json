@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fs-non-ascii-path-forms.cjs"
+ ],
+ "diags": []
+}

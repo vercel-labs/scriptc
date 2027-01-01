@@ -11,6 +11,7 @@ import {
 import {
   BOOL,
   F64,
+  I64,
   STRING,
   type IrExpr,
   type IrFunction,
@@ -1685,4 +1686,21 @@ test("a seeded loop range narrows to a fact the function already proved", () => 
   expect(
     analyzeLoopSubtreeRanges(loop, entry, new Set(), locals, { proven }).get(increment),
   ).toEqual({ min: -2147483647, max: 2147483647 });
+});
+
+test("a native integer's complement carries no number fact", () => {
+  const narrow = { loc, kind: "unary", op: "~", operand: num(3), type: F64 } as IrExpr;
+  const wide = {
+    loc,
+    kind: "unary",
+    op: "~",
+    operand: { ...num(3), type: I64 },
+    type: I64,
+  } as IrExpr;
+  const ranges = analyzeIntegerRanges(fn([{ loc, kind: "return", value: bin("+", narrow, wide) }]));
+  // Both spell the same shape, and only the Number one has a Number fact: a
+  // fixed-width complement is a foreign scalar, and an array index that read
+  // this fact would skip the bounds and hole checks on a value in range.
+  expect(ranges.get(narrow)).toEqual({ min: -4, max: -4 });
+  expect(ranges.get(wide) ?? null).toBeNull();
 });

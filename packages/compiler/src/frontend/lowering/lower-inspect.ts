@@ -2119,12 +2119,37 @@ function customInspectMethodOf(lowerer: Lowerer, className: string) {
   return info ? (lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER) ?? null) : null;
 }
 
+/** Visits of the custom-inspect subclass walk, for the test that pins it as
+ * one answer per class rather than one walk per query
+ * (lower-inspect.test.ts). */
+let customInspectSubclassVisits = 0;
+
+/** The counter behind `takeCustomInspectSubclassVisits`. */
+export function takeCustomInspectSubclassVisits(): number {
+  const visits = customInspectSubclassVisits;
+  customInspectSubclassVisits = 0;
+  return visits;
+}
+
+/** Whether the subclass tree below `info` declares the custom inspect member.
+ * Memoized per class: the tree and its methods do not change while the
+ * program is lowered, so a class's answer is its answer, and asking a deep
+ * hierarchy once per rendered value would re-walk the same subclasses. */
+const customInspectBelowAnswers = new WeakMap<ClassInfo, boolean>();
+
 function customInspectBelow(lowerer: Lowerer, className: string): boolean {
   const info = lowerer.classes.get(className);
   if (!info) return false;
-  const below = (c: ClassInfo): boolean =>
-    c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s)) ||
-    (c.decl !== null && localOverrideBelow(lowerer, c.decl, INSPECT_CUSTOM_MEMBER));
+  const below = (c: ClassInfo): boolean => {
+    const answered = customInspectBelowAnswers.get(c);
+    if (answered !== undefined) return answered;
+    customInspectSubclassVisits += 1;
+    const answer =
+      c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s)) ||
+      (c.decl !== null && localOverrideBelow(lowerer, c.decl, INSPECT_CUSTOM_MEMBER));
+    customInspectBelowAnswers.set(c, answer);
+    return answer;
+  };
   return below(info);
 }
 

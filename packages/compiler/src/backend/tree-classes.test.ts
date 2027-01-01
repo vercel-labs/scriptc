@@ -10,6 +10,7 @@ import {
   type IrStmt,
   type IrType,
 } from "../ir/ir.js";
+import { IR_VERSION } from "../ir/serialize.js";
 import { planTreeClasses } from "./tree-classes.js";
 
 const loc = { file: "tree.ts", start: 0, end: 1 };
@@ -662,7 +663,7 @@ test("a cloned record shape keeps the node it holds in the counted layout", () =
     },
   ]);
   const mod: IrModule = {
-    irVersion: 1,
+    irVersion: IR_VERSION,
     sourceFile: loc.file,
     entry: "build",
     records: [{ id: "r_root", fields: [{ name: "node", type: NODE }] }],

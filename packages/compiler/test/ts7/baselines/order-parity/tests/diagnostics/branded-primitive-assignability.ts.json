@@ -1,0 +1,61 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/branded-primitive-assignability.ts"
+ ],
+ "diags": [
+  {
+   "code": "SC0001",
+   "message": "Argument of type 'string' is not assignable to parameter of type 'UserId'.\n  Type 'string' is not assignable to type '{ brand: \"UserId\"; }'.",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/branded-primitive-assignability.ts",
+    "start": 808,
+    "end": 813
+   }
+  },
+  {
+   "code": "SC0001",
+   "message": "Argument of type 'Email' is not assignable to parameter of type 'UserId'.\n  Type 'Email' is not assignable to type '{ brand: \"UserId\"; }'.\n    Types of property 'brand' are incompatible.\n      Type '\"Email\"' is not assignable to type '\"UserId\"'.",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/branded-primitive-assignability.ts",
+    "start": 834,
+    "end": 848
+   }
+  },
+  {
+   "code": "SC0001",
+   "message": "Argument of type 'Title' is not assignable to parameter of type 'UserId'.\n  Type 'Title' is not assignable to type '{ brand: \"UserId\"; }'.\n    Property 'brand' is missing in type 'String & { title?: string | undefined; }' but required in type '{ brand: \"UserId\"; }'.",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/branded-primitive-assignability.ts",
+    "start": 869,
+    "end": 874
+   }
+  },
+  {
+   "code": "SC0001",
+   "message": "Argument of type 'string' is not assignable to parameter of type 'UserId'.\n  Type 'string' is not assignable to type '{ brand: \"UserId\"; }'.",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/branded-primitive-assignability.ts",
+    "start": 898,
+    "end": 903
+   }
+  },
+  {
+   "code": "SC0001",
+   "message": "Type 'number' is not assignable to type 'Meters'.\n  Type 'number' is not assignable to type '{ unit: string; }'.",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/branded-primitive-assignability.ts",
+    "start": 913,
+    "end": 918
+   }
+  },
+  {
+   "code": "SC0001",
+   "message": "Argument of type 'OrderId' is not assignable to parameter of type 'AccountId'.\n  Type 'OrderId' is not assignable to type 'AccountBrand'.\n    Property 'account' is missing in type 'String & OrderBrand' but required in type 'AccountBrand'.",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/branded-primitive-assignability.ts",
+    "start": 970,
+    "end": 988
+   }
+  }
+ ]
+}

@@ -1,0 +1,51 @@
+branded-primitive-assignability.ts:27:18 - error SC0001: Argument of type 'string' is not assignable to parameter of type 'UserId'.
+  Type 'string' is not assignable to type '{ brand: "UserId"; }'.
+
+  26 | 
+  27 | console.log(open("ada"));
+     |                  ^~~~~
+  28 | console.log(open("ada" as Email));
+
+branded-primitive-assignability.ts:28:18 - error SC0001: Argument of type 'Email' is not assignable to parameter of type 'UserId'.
+  Type 'Email' is not assignable to type '{ brand: "UserId"; }'.
+    Types of property 'brand' are incompatible.
+      Type '"Email"' is not assignable to type '"UserId"'.
+
+  27 | console.log(open("ada"));
+  28 | console.log(open("ada" as Email));
+     |                  ^~~~~~~~~~~~~~
+  29 | console.log(open(title));
+
+branded-primitive-assignability.ts:29:18 - error SC0001: Argument of type 'Title' is not assignable to parameter of type 'UserId'.
+  Type 'Title' is not assignable to type '{ brand: "UserId"; }'.
+    Property 'brand' is missing in type 'String & { title?: string | undefined; }' but required in type '{ brand: "UserId"; }'.
+
+  28 | console.log(open("ada" as Email));
+  29 | console.log(open(title));
+     |                  ^~~~~
+  30 | console.log(ids.has("ada"));
+
+branded-primitive-assignability.ts:30:21 - error SC0001: Argument of type 'string' is not assignable to parameter of type 'UserId'.
+  Type 'string' is not assignable to type '{ brand: "UserId"; }'.
+
+  29 | console.log(open(title));
+  30 | console.log(ids.has("ada"));
+     |                     ^~~~~
+  31 | const width: Meters = 2;
+
+branded-primitive-assignability.ts:31:7 - error SC0001: Type 'number' is not assignable to type 'Meters'.
+  Type 'number' is not assignable to type '{ unit: string; }'.
+
+  30 | console.log(ids.has("ada"));
+  31 | const width: Meters = 2;
+     |       ^~~~~
+  32 | console.log(width);
+
+branded-primitive-assignability.ts:33:19 - error SC0001: Argument of type 'OrderId' is not assignable to parameter of type 'AccountId'.
+  Type 'OrderId' is not assignable to type 'AccountBrand'.
+    Property 'account' is missing in type 'String & OrderBrand' but required in type 'AccountBrand'.
+
+  32 | console.log(width);
+  33 | console.log(close("ord-1" as OrderId));
+     |                   ^~~~~~~~~~~~~~~~~~
+  34 | // The cast admits the value, and these report nothing.

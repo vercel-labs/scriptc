@@ -211,6 +211,65 @@ export function completeArgs(
    * coercion an ordinary argument gets (coerceInto against its shape,
    * DYN conversion in a dyn rest, element coercion in a typed rest). */
   leading?: readonly IrExpr[],
+  /** Collects the evaluation of effectful surplus arguments (JS evaluates
+   * every argument in order and drops the ones past the declared
+   * parameters). A caller that supplies a list sequences them around the
+   * call it builds; a caller without one keeps the refusal below. */
+  surplusPrelude?: IrStmt[],
+): IrExpr[] {
+  return completeArgsInto(lowerer, argNodes, shapes, loc, blame, leading, null, surplusPrelude ?? null);
+}
+
+/** A completed argument list plus the surplus evaluation it owes past its
+ * last argument. `trailing` is non-empty only when the callee names no
+ * parameter at all, so no argument position exists to run a surplus
+ * operand's effects from: the call site runs them after the (empty) argument
+ * list and before the invocation (withTrailingEffects). */
+export interface CompletedCallArgs {
+  args: IrExpr[];
+  trailing: IrStmt[];
+}
+
+/** completeArgs for a call site that can run trailing surplus effects
+ * between argument evaluation and invocation: a callee with no evaluated
+ * receiver (a named function, a class constructor), so nothing is evaluated
+ * between the arguments and the call itself. */
+export function completeCallArgs(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  shapes: readonly ParamShape[],
+  loc: SrcLoc,
+  blame: ts.Node,
+  leading?: readonly IrExpr[],
+): CompletedCallArgs {
+  const trailing: IrStmt[] = [];
+  const args = completeArgsInto(lowerer, argNodes, shapes, loc, blame, leading, trailing, null);
+  return { args, trailing };
+}
+
+/** `call` preceded by the surplus effects its completion carried. Only
+ * sound when `call` evaluates nothing of its own before invoking, which
+ * completeCallArgs' callers guarantee. */
+export function withTrailingEffects(call: IrExpr, trailing: readonly IrStmt[]): IrExpr {
+  if (trailing.length === 0) return call;
+  return { kind: "seqExpr", stmts: [...trailing], result: call, type: call.type, loc: call.loc };
+}
+
+function completeArgsInto(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  shapes: readonly ParamShape[],
+  loc: SrcLoc,
+  blame: ts.Node,
+  leading: readonly IrExpr[] | undefined,
+  /** Where surplus effects go when no argument position can carry them;
+   * null makes that case fence. */
+  trailing: IrStmt[] | null,
+  /** Where the evaluation of an effectful surplus source argument goes, when
+   * the caller has a place to sequence it (the object-method lane needs one
+   * because only the fully dynamic call lowers a surplus argument itself);
+   * null keeps the refusal for the callers that have none. */
+  surplusPrelude: IrStmt[] | null,
 ): IrExpr[] {
   return completeArgsInto(lowerer, argNodes, shapes, loc, blame, leading, null);
 }
@@ -727,13 +786,15 @@ function completeArgsInto(
         );
       }
       const v = lowerer.lowerExpr(a);
-      if (!isSafeToDiscard(v)) {
+      if (isSafeToDiscard(v)) continue;
+      if (surplusPrelude === null) {
         lowerer.unsupported(
           "SC1090",
           a,
           "surplus arguments with side effects (JS evaluates surplus arguments to a function without a rest parameter, then drops them; only effect-free surplus arguments compile)",
         );
       }
+      surplusPrelude.push({ kind: "exprStmt", expr: v, loc: v.loc });
     }
     if (effects.length > 0) runSurplusEffects(lowerer, out, effects, blame, trailing);
   }

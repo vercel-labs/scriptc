@@ -118,8 +118,8 @@ const darwinLine =
 const effectPath = /^tests\/(harness\/effect|fixtures\/effect)/;
 // What compiles and runs the Effect fixtures: compiler and runtime sources and the LLVM helper.
 const effectSamplePath = /^packages\/(compiler|runtime)\/src\/|^native\//;
-// The Effect job's shards (SCRIPTC_TEST_SHARD i/16 in .github/workflows/ci.yml).
-export const effectShardCount = 16;
+// The Effect job's shards (SCRIPTC_TEST_SHARD i/32 in .github/workflows/ci.yml).
+export const effectShardCount = 32;
 const bootstrapPath =
   /^scripts\/(bootstrap-seed|ci-native-bootstrap|build-native-cli)|^packages\/cli-[^/]+\/|^tests\/harness\/(self-hosting|bootstrap-seed|ci-native-bootstrap|native-cli-packaging)/;
 // The native compiler's own functions: its sources, the code generation they
@@ -228,6 +228,16 @@ export function effectShardList(effectShards, pr) {
   ]);
 }
 
+/** The denominator a shard list runs with: a list naming every shard is the full count of the selector that
+ * produced it (an older base selector names fewer), while a single sampled shard runs against the workflow's full
+ * count. Without this, an old base selector's sixteen shards run with a /32 denominator and skip half the fixtures. */
+export function effectShardTotal(list, fullCount = effectShardCount) {
+  const shards = typeof list === "string" ? JSON.parse(list) : list;
+  if (!Array.isArray(shards) || shards.length === 0)
+    throw new Error("effect shard list must be a non-empty array");
+  return shards.length > 1 ? shards.length : fullCount;
+}
+
 /** Added and removed lines of the C, header and TypeScript sources below packages/{runtime,compiler,cli}. */
 function changedLinesOf(base, head) {
   const out = git(
@@ -250,6 +260,11 @@ function changedLinesOf(base, head) {
 }
 
 function main() {
+  if (process.argv.includes("--effect-total")) {
+    const at = process.argv.indexOf("--effect-total");
+    console.log(effectShardTotal(process.argv[at + 1] ?? "[]"));
+    return;
+  }
   const args = process.argv.slice(2);
   const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
   const base = option("--base");

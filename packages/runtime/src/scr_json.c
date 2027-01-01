@@ -8002,8 +8002,16 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
     }
     return;
   }
+  /* The target is held across the trap: the trap can revoke the proxy, which
+   * releases it, and the argument vector and the invariant checks below still
+   * read it. */
+  ScrDyn *target = proxy->v.proxy.target != NULL ? scr_dyn_retain(proxy->v.proxy.target) : NULL;
+  if (target == NULL) {
+    scr_dyn_proxy_revoked("set");
+    return;
+  }
   ScrDyn *property = scr_dyn_new_str(key);
-  ScrDyn *args[] = { proxy->v.proxy.target, property, value, proxy };
+  ScrDyn *args[] = { target, property, value, proxy };
 #ifdef SCR_NATIVE_PROXY
   ScrDyn *result = scr_dyn_proxy_call(proxy, trap, args, 4, "set");
 #else
@@ -8022,10 +8030,17 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
     scr_dyn_assign_failure_note();
     scr_dyn_release(result);
+    scr_dyn_release(target);
     return;
   }
 #ifdef SCR_NATIVE_PROXY
-  if (proxy->v.proxy.target == NULL) { scr_dyn_release(result); return; }
+  /* The trap revoked the proxy: the write it made stands and there is no
+   * target left to check the invariants against. */
+  if (proxy->v.proxy.target == NULL) {
+    scr_dyn_release(result);
+    scr_dyn_release(target);
+    return;
+  }
   ScrDyn *descriptor = scr_dyn_proxy_target_descriptor(proxy, key);
   if (!scr_exc_pending() && descriptor->kind == SCR_DYN_OBJ &&
       !scr_dyn_proxy_descriptor_flag(descriptor, "configurable", 12)) {
@@ -8041,18 +8056,22 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
     if (bad) {
       scr_dyn_release(descriptor);
       scr_dyn_release(result);
+      scr_dyn_release(target);
       scr_dyn_proxy_invariant();
       return;
     }
   }
   scr_dyn_release(descriptor);
 #else
-  ScrDynEntry *entry = scr_dyn_entry(proxy->v.proxy.target, key);
+  /* The trap may have revoked the proxy; the checked target is the one held
+   * above, which outlives the revocation. */
+  ScrDynEntry *entry = scr_dyn_entry(target, key);
   if (!scr_exc_pending() && entry && !entry->configurable &&
       ((entry->accessor && !entry->setter) ||
        (!entry->accessor && !entry->writable && !scr_dyn_property_same_value(entry->value, value)))) scr_dyn_proxy_invariant();
 #endif
   scr_dyn_release(result);
+  scr_dyn_release(target);
 }
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
@@ -28757,10 +28776,16 @@ static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *va
   } else if (target->kind == SCR_DYN_PROXY) {
     ScrDyn *held = scr_dyn_retain(target); /* see scr_dyn_proxy_get_receiver */
     ScrDyn *trap = scr_dyn_proxy_trap(held, "set");
-    if (!scr_exc_pending() && !trap)
-      ok = scr_dyn_reflect_set_impl(held->v.proxy.target, key, value, receiver, refusal);
+    /* The target is held across the trap: the trap can revoke the proxy, which
+     * releases it, and the argument vector and the invariant check below still
+     * read it. */
+    ScrDyn *ptarget = held->v.proxy.target != NULL ? scr_dyn_retain(held->v.proxy.target) : NULL;
+    if (!scr_exc_pending() && !trap && ptarget != NULL)
+      ok = scr_dyn_reflect_set_impl(ptarget, key, value, receiver, refusal);
+    else if (!scr_exc_pending() && !trap)
+      scr_dyn_proxy_revoked("set");
     else if (trap) {
-      ScrDyn *args[] = {held->v.proxy.target, key, value, receiver};
+      ScrDyn *args[] = {ptarget, key, value, receiver};
 #ifdef SCR_NATIVE_PROXY
       ScrDyn *result = scr_dyn_proxy_call(held, trap, args, 4, "set");
 #else
@@ -28768,10 +28793,14 @@ static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *va
 #endif
       ok = result && scr_dyn_truthy(result);
       scr_dyn_release(result);
-      ScrDynEntry *entry = key->kind == SCR_DYN_STR ? scr_dyn_entry(held->v.proxy.target, key->v.str)
-        : key->kind == SCR_DYN_SYMBOL ? scr_dyn_symbol_entry(held->v.proxy.target, key, true) : NULL;
+      /* After a revocation there is no target left to check the invariants
+       * against; the write the trap made stands. */
+      ScrDynEntry *entry = ptarget == NULL ? NULL
+        : key->kind == SCR_DYN_STR ? scr_dyn_entry(ptarget, key->v.str)
+        : key->kind == SCR_DYN_SYMBOL ? scr_dyn_symbol_entry(ptarget, key, true) : NULL;
       if (ok && entry && !entry->configurable && ((entry->accessor && !entry->setter) || (!entry->accessor && !entry->writable && !scr_dyn_property_same_value(entry->value, value)))) scr_dyn_proxy_invariant();
     }
+    scr_dyn_release(ptarget);
     scr_dyn_release(held);
   } else if (target->kind == SCR_DYN_FUNC) {
     ScrDyn *table = scr_dyn_fn_properties(target);

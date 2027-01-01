@@ -115,6 +115,14 @@ test("a trap getter that revokes reports the revocation", async () => {
   );
 });
 
+test("a set trap that revokes keeps its target alive for the operation", async () => {
+  const { stdout, stderr } = await runCase("set-revoke");
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe(
+    [`Uncaught TypeError: Cannot perform 'get' on a proxy that has been revoked`, ``].join("\n"),
+  );
+});
+
 test("a numeric definition key reaches the trap as its string", async () => {
   const { stdout, stderr } = await runCase("numeric-key");
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);

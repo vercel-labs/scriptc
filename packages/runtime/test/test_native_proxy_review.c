@@ -246,6 +246,49 @@ static void revoke_in_trap_getter_test(void) {
   review_pair = NULL;
 }
 
+/* ── the set trap revoking the Proxy it runs for ──────────────────────── */
+
+/* The trap revokes the pair, then reads the target it was handed: the target
+ * is the operation's first argument, so the read has to find a live object.
+ * Node answers the trap's result and leaves the proxy revoked. */
+static ScrDyn *trap_set_revokes(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  revoke_running_pair();
+  if (argc >= 1 && args[0] != NULL) {
+    ScrStr *text = scr_dyn_to_string(args[0], NULL);
+    check(text != NULL && !scr_exc_pending(), "the revoked operation's target still reads");
+    scr_str_release(text);
+  }
+  return scr_dyn_new_bool(true);
+}
+
+static void set_trap_revoke_test(void) {
+  ScrDyn *target = make_obj();
+  ScrDyn *handler = handler_with("set", trap_set_revokes, 4);
+  review_pair = scr_dyn_proxy_revocable(target, handler);
+  scr_dyn_release(handler);
+  scr_dyn_release(target);
+  ScrDyn *proxy = running_proxy();
+  ScrStr *key = S("k");
+  ScrDyn *value = scr_dyn_new_num(7);
+  bool assigned = scr_dyn_reflect_set(proxy, scr_dyn_new_str(key), value, proxy);
+  check(!scr_exc_pending(), "Reflect.set through a revoking trap does not throw");
+  check(assigned, "Reflect.set answers the trap's result");
+  check(proxy->v.proxy.target == NULL, "the proxy is revoked");
+  if (scr_exc_pending()) scr_exc_clear();
+  /* Every later operation on the revoked proxy reports Node's TypeError. */
+  ScrDyn *late = scr_dyn_proxy_get(proxy, key);
+  check(late == NULL && scr_exc_pending(), "a later read reports the revocation");
+  scr_dyn_release(late);
+  scr_exc_print_uncaught();
+  scr_exc_clear();
+  scr_str_release(key);
+  scr_dyn_release(value);
+  scr_dyn_release(proxy);
+  scr_dyn_release(review_pair);
+  review_pair = NULL;
+}
+
 /* ── (9) isPrototypeOf's walk across a handler accessor that revokes ──── */
 
 /* The walk reads the handler's getPrototypeOf member to decide whether the
@@ -424,6 +467,7 @@ int main(int argc, char **argv) {
     {"get-prototype", get_prototype_across_trap_test},
     {"prototype-revoke", is_prototype_of_across_trap_getter_test},
     {"trap-getter", revoke_in_trap_getter_test},
+    {"set-revoke", set_trap_revoke_test},
     {"numeric-key", numeric_definition_key_test},
     {"symbol-descriptor", nested_symbol_descriptor_test},
     {"callback-kind", nested_revoked_callback_test},

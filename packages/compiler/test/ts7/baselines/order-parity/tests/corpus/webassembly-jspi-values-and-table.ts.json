@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/webassembly-jspi-values-and-table.ts"
+ ],
+ "diags": []
+}

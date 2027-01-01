@@ -418,17 +418,7 @@ typedef struct ScrRegexInput {
 } ScrRegexInput;
 
 static bool scr_text_ascii(const ScrStr *s) {
-  if (scr_str_known_ascii(s)) return true;
-  size_t i = 0;
-  for (; s->len - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
-    uint64_t word;
-    memcpy(&word, s->data + i, sizeof word);
-    if (word & UINT64_C(0x8080808080808080)) return false;
-  }
-  for (; i < s->len; i++) {
-    if ((unsigned char)s->data[i] >= 0x80) return false;
-  }
-  return true;
+  return scr_str_known_ascii(s) || scr_bytes_all_ascii(s->data, s->len);
 }
 
 /* Whether a subject is ASCII. A string that was built ASCII says so in its
@@ -3582,6 +3572,13 @@ static ScrDyn *scr_native_regex_get(void *ptr, const char *key, size_t len) {
   static const char *const methods[] = {"test", "exec", "toString", "compile"};
   for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++) {
     if (strlen(methods[i]) == len && memcmp(key, methods[i], len) == 0) {
+      /* The interned RegExp.prototype value, when the program links the unit
+       * that owns them (a dynamic read naming one of these members selects
+       * it); a read of `compile` gets no value there either. */
+      if (scr_dyn_regexp_method_hook) {
+        ScrDyn *method = scr_dyn_regexp_method_hook(key, len); /* +1 */
+        if (method) return method;
+      }
       static const char message[] = "Native RegExp method values have no lowering";
       scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
       break;

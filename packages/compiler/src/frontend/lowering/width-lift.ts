@@ -99,6 +99,8 @@ export const COPY_HELPERS = {
   arr: "%arr.width",
   /** A tuple into an array. */
   tupleArr: "%tup.arr",
+  /** A builtin handle projected into a record of its members. */
+  builtinMembers: "%builtin.members",
 } as const;
 
 /** Helpers that route their argument to copy helpers by a union tag, a

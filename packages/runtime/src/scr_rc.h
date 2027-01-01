@@ -1012,6 +1012,11 @@ void scr_pub_str_fn(void *v, ScrPub *ctx);
 void scr_pub_leaf_fn(void *v, ScrPub *ctx);
 void scr_pub_dyn_fn(void *v, ScrPub *ctx);
 void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem);
+/* Whether this walk already validated this array's slots against the element
+ * type whose checked walker is `validator` (scr_publish.c): the emitted
+ * checked array walker scans an array that many references share once per
+ * walk, and a later walk scans again. */
+bool scr_pub_arr_validated(ScrPub *ctx, void *v, const void *validator);
 void scr_pub_map(void *v, ScrPub *ctx, ScrPubFn key, ScrPubFn val);
 void scr_publish_refuse(const char *message);
 /* Writes into published or frozen objects (emitted guards): Node's

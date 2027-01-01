@@ -504,11 +504,7 @@ static void uc_last_argument_fail(const ScrDyn *got) {
 
 static ScrDyn *uc_callbackified_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   ScrDyn *maybe_cb = argc ? args[argc - 1] : scr_dyn_undefined();
-  if (maybe_cb->kind == SCR_DYN_PROXY && scr_dyn_is_callable(maybe_cb)) {
-    uc_fence("util.callbackify callbacks that are Proxy values have no lowering");
-    return NULL;
-  }
-  if (maybe_cb->kind != SCR_DYN_FUNC) {
+  if (!scr_dyn_is_callable(maybe_cb)) {
     uc_last_argument_fail(maybe_cb);
     return NULL;
   }
@@ -569,25 +565,36 @@ ScrDyn *scr_util_callbackify(ScrDyn *original) {
     scr_dyn_new_func(closure, uc_callbackified_call, 0, "native:util.callbackify", "callbackified");
   /* original's own descriptors, with a numeric length one longer and a
    * string name suffixed "Callbackified". */
-  ScrDyn *descriptors = scr_dyn_get_own_property_descriptors(original);
+  ScrDyn *descriptors = scr_dyn_get_own_property_descriptors_traps(original);
   if (!descriptors) {
     scr_dyn_release(callbackified);
     return NULL;
   }
   if (descriptors->kind == SCR_DYN_OBJ) {
     ScrDyn *length = scr_dyn_obj_get(descriptors, "length", 6);
-    const ScrDyn *length_value = length && length->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(length, "value", 5) : NULL;
-    if (length_value && length_value->kind == SCR_DYN_NUM)
-      scr_dyn_obj_set(length, "value", 5, scr_dyn_new_num(length_value->v.num + 1));
-    ScrDyn *name = scr_dyn_obj_get(descriptors, "name", 4);
-    const ScrDyn *name_value = name && name->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(name, "value", 5) : NULL;
-    if (name_value && name_value->kind == SCR_DYN_STR) {
-      ScrStr *suffix = scr_str_new("Callbackified", 13);
-      ScrStr *joined = scr_str_concat(name_value->v.str, suffix);
-      scr_str_release(suffix);
-      scr_dyn_obj_set(name, "value", 5, scr_dyn_new_str(joined));
-      scr_str_release(joined);
+    if (!length) uc_type_error("Cannot read properties of undefined (reading 'value')");
+    else {
+      const ScrDyn *length_value = length->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(length, "value", 5) : NULL;
+      if (length_value && length_value->kind == SCR_DYN_NUM)
+        scr_dyn_obj_set(length, "value", 5, scr_dyn_new_num(length_value->v.num + 1));
+      ScrDyn *name = scr_dyn_obj_get(descriptors, "name", 4);
+      if (!name) uc_type_error("Cannot read properties of undefined (reading 'value')");
+      else {
+        const ScrDyn *name_value = name->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(name, "value", 5) : NULL;
+        if (name_value && name_value->kind == SCR_DYN_STR) {
+          ScrStr *suffix = scr_str_new("Callbackified", 13);
+          ScrStr *joined = scr_str_concat(name_value->v.str, suffix);
+          scr_str_release(suffix);
+          scr_dyn_obj_set(name, "value", 5, scr_dyn_new_str(joined));
+          scr_str_release(joined);
+        }
+      }
     }
+  }
+  if (scr_exc_pending()) {
+    scr_dyn_release(descriptors);
+    scr_dyn_release(callbackified);
+    return NULL;
   }
   ScrDyn *defined = scr_dyn_define_props(callbackified, descriptors);
   scr_dyn_release(descriptors);

@@ -58,7 +58,7 @@ describe("the link features of a program", () => {
       // itself calls scr_assert.c's assert.rejects helpers, so the assert
       // unit comes with it.
       expect(moduleRuntimeFeatures(mod).http).toBe(false);
-      expect(on(mod)).toEqual(["assert", "dynAsync", "net", "http", "http2", "perfLoop"]);
+      expect(on(mod)).toEqual(["assert", "dynAsync", "symbol", "net", "http", "http2", "perfLoop"]);
     },
   );
 

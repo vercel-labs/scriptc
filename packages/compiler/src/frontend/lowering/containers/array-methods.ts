@@ -19,6 +19,7 @@ import {
   DYN,
   F64,
   type IrExpr,
+  type IrLocal,
   type IrStmt,
   type IrType,
   STRING,
@@ -27,6 +28,7 @@ import {
   arrayOf,
   canDynCheckTo,
   isRefCounted,
+  isSupportedArrayElem,
   isUnitType,
   sortArms,
   typeEquals,
@@ -1861,13 +1863,16 @@ function lowerArrayFlatCall(
   if (call.arguments.nodes.length > 1 || call.arguments.nodes.some(ts.isSpreadElement)) {
     lowerer.noLowering(`.flat with ${call.arguments.nodes.length} arguments`, call);
   }
+  const isTupleElem = (t: IrType): boolean =>
+    t.kind === "record" && lowerer.shapes.get(t.shapeId)?.tuple === true;
   const elemCouldNest = (elem: IrType): boolean =>
     elem.kind === "array" ||
     elem.kind === "dyn" ||
+    isTupleElem(elem) ||
     (elem.kind === "union" &&
       (lowerer.unions
         .get(elem.unionId)
-        ?.arms.some((arm) => arm.kind === "array" || arm.kind === "dyn") ??
+        ?.arms.some((arm) => arm.kind === "array" || arm.kind === "dyn" || isTupleElem(arm)) ??
         true));
   if (!elemCouldNest(receiverType.elem) && call.arguments.nodes[0]) {
     const receiver = lowerer.lowerExpr(access.expression);
@@ -1908,11 +1913,18 @@ function lowerArrayFlatCall(
   while (remaining > 0) {
     const elem = currentType.elem;
     if (elem.kind !== "array" && elemCouldNest(elem)) {
-      // `(T | T[])[]`: one level decides each element by its arm, and the
-      // T[] it leaves has nothing further to flatten.
-      const mixed = flatValueOrArrayElements(lowerer, call, result, elem);
-      if (mixed !== null) return mixed;
-      lowerer.noLowering(".flat over elements with runtime-dependent array shape", call);
+      // `(T | T[])[]`: one level decides each element by its arm. The
+      // result's element type can still hold arrays (`(T | T[])[]` inside a
+      // union arm), so a further depth keeps flattening that result.
+      const mixed = flatValueOrArrayElements(lowerer, call, result, elem, remaining - 1 === 0);
+      if (mixed === null)
+        lowerer.noLowering(".flat over elements with runtime-dependent array shape", call);
+      if (mixed.type.kind !== "array") return mixed;
+      result = mixed;
+      currentType = mixed.type;
+      remaining--;
+      flattened = true;
+      continue;
     }
     if (elem.kind !== "array") break;
     result = {
@@ -1940,43 +1952,114 @@ function lowerArrayFlatCall(
   return result;
 }
 
-/** `.flat()` over an array whose elements are each a T or a T[]
- * (`(string | string[])[]`): the result is the T[] holding, in order, each
- * T element and each element of each T[] element. Holes of the receiver and
- * of the inner arrays are skipped, as Array.prototype.flat skips them. Null
- * for any other element union, or when the checker's result is not that
- * T[]. */
+/** `.flat()` over an array whose elements are each a value or an array
+ * (`(string | string[])[]`): the result holds, in order, each value element
+ * and each element of each array-like element. Holes of the receiver and of
+ * the inner arrays are skipped, as Array.prototype.flat skips them; a
+ * PRESENT undefined is a value and keeps its place. An ARRAY and a TUPLE are
+ * both arrays at run time, so both are spread: the element union may carry
+ * unit arms, several array-like arms, and array arms whose own element type
+ * is a union (nested value-or-array slots). Every value arm, every element a
+ * spread array contributes, and every field a spread tuple contributes
+ * becomes an arm of the result's element type.
+ *
+ * The result's union is interned ONCE and the helper is keyed by it, so the
+ * helper's stores, reads and declared return type always name the same
+ * identity — a helper reused for a different result representation is the
+ * SC9001 this lowering must not produce. Null when the element union does
+ * not fit this shape. */
 function flatValueOrArrayElements(
   lowerer: Lowerer,
   call: ts.CallExpression,
   receiver: IrExpr,
   elem: IrType,
+  finalLevel: boolean,
 ): IrExpr | null {
-  if (elem.kind !== "union" || receiver.type.kind !== "array") return null;
-  const arms = lowerer.unions.get(elem.unionId)?.arms;
-  if (arms?.length !== 2) return null;
-  const arrayArm = arms.find((arm) => arm.kind === "array");
-  const valueArm = arms.find((arm) => arm.kind !== "array");
-  if (
-    arrayArm?.kind !== "array" ||
-    valueArm === undefined ||
-    valueArm.kind === "dyn" ||
-    valueArm.kind === "void" ||
-    isUnitType(valueArm) ||
-    !typeEquals(arrayArm.elem, valueArm)
-  )
+  if (receiver.type.kind !== "array") return null;
+  const isTuple = (t: IrType): t is IrType & { kind: "record" } =>
+    t.kind === "record" && lowerer.shapes.get(t.shapeId)?.tuple === true;
+  let arms: readonly IrType[];
+  if (elem.kind === "union") {
+    const def = lowerer.unions.get(elem.unionId)?.arms;
+    if (!def || def.length < 2) return null;
+    arms = def;
+  } else if (isTuple(elem)) {
+    arms = [elem];
+  } else {
     return null;
-  const outT = arrayOf(valueArm);
-  const resultT = lowerer.mapTypeOf(lowerer.typeOf(call));
-  if (resultT === null || !typeEquals(resultT, outT)) return null;
+  }
+  const spreadArms = arms.filter((arm) => arm.kind === "array" || isTuple(arm));
+  if (spreadArms.length === 0) return null;
+  const valueArms = arms.filter((arm) => arm.kind !== "array" && !isTuple(arm));
+  if (valueArms.some((arm) => arm.kind === "dyn" || arm.kind === "void")) return null;
+  // The result's element type: every value arm plus every element each
+  // array-like arm contributes (a tuple contributes its fields, in order).
+  const contributed: IrType[] = [];
+  const addElem = (t: IrType): boolean => {
+    if (t.kind === "dyn" || t.kind === "void") return false;
+    if (t.kind === "union") {
+      const def = lowerer.unions.get(t.unionId)?.arms;
+      return def !== undefined && def.every(addElem);
+    }
+    if (!contributed.some((existing) => typeEquals(existing, t))) contributed.push(t);
+    return true;
+  };
+  for (const arm of valueArms) if (!addElem(arm)) return null;
+  for (const arm of spreadArms) {
+    if (arm.kind === "array") {
+      if (!addElem(arm.elem)) return null;
+      continue;
+    }
+    const shape = lowerer.shapes.get(arm.shapeId);
+    if (!shape || !shape.fields.every((field) => addElem(field.type))) return null;
+  }
+  // An intermediate level of a deeper flatten derives the result from the
+  // contributed arms, interned once so every store below targets the one
+  // identity the helper declares. The final level uses the checker's own
+  // result type instead, the declared T[] a caller reads — including its
+  // `(T | undefined)[]` primitive-optional representation.
+  let outElem: IrType;
+  let outT: IrType & { kind: "array" };
+  if (finalLevel) {
+    const resultT = lowerer.mapTypeOf(lowerer.typeOf(call));
+    if (resultT?.kind !== "array") return null;
+    outT = resultT;
+    outElem = resultT.elem;
+  } else {
+    sortArms(contributed);
+    outElem =
+      contributed.length === 1
+        ? contributed[0]!
+        : { kind: "union", unionId: lowerer.unions.intern(contributed) };
+    if (!isSupportedArrayElem(outElem)) return null;
+    outT = { kind: "array", elem: outElem };
+  }
+  // Every contributed element must fit the result's element slot: exactly,
+  // through the primitive present-undefined representation, or as an arm of
+  // its union. Anything else is a result type this lowering cannot honor.
+  const fits = (arm: IrType): boolean => {
+    if (typeEquals(arm, outElem)) return true;
+    if (outT.optionalElements === true)
+      return arm.kind === "undefinedT" || typeEquals(arm, outElem);
+    if (outElem.kind === "union") return lowerer.armTag(outElem.unionId, arm) >= 0;
+    return false;
+  };
+  if (!contributed.every(fits)) return null;
   const loc = locOf(call);
   const arrT = receiver.type;
   const readT = arrayValueType(lowerer, elem);
   if (readT.kind !== "union") return null;
-  const arrayTag = lowerer.armTag(readT.unionId, arrayArm);
-  const valueTag = lowerer.armTag(readT.unionId, valueArm);
-  if (arrayTag < 0 || valueTag < 0) return null;
-  const key = `flatValueOrArray:${typeKey(arrT)}`;
+  const spreadTags = spreadArms.map((arm) => lowerer.armTag(readT.unionId, arm));
+  const valueTags = valueArms.map((arm) => lowerer.armTag(readT.unionId, arm));
+  // A present undefined the element type omits (an optional element read)
+  // is a value Node's flat keeps; the read type carries its unit arm.
+  const undefinedTag = lowerer.armTag(readT.unionId, UNDEFINED_T);
+  if (spreadTags.some((tag) => tag < 0) || valueTags.some((tag) => tag < 0)) return null;
+  // The key names the result representation as well as the receiver:
+  // flattening the same receiver at another depth can answer a different
+  // element representation (a primitive `(T | undefined)[]` against the
+  // union form), and one helper cannot serve both.
+  const key = `flatValueOrArray:${typeKey(arrT)}:${typeKey(outT)}${outT.optionalElements === true ? ":opt" : ""}`;
   let helper = lowerer.arrHofHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, "%arr.flatValueOrArray", key);
@@ -1984,8 +2067,6 @@ function flatValueOrArrayElements(
     const a = varRef("a.0", arrT, loc);
     const out = varRef("out.0", outT, loc);
     const v = varRef("v.0", readT, loc);
-    const inner = varRef("in.0", arrayArm, loc);
-    const j = varRef("j.0", F64, loc);
     const lengthOf = (arr: IrExpr): IrExpr => ({
       kind: "arrIntrinsic",
       method: "length",
@@ -1994,6 +2075,173 @@ function flatValueOrArrayElements(
       type: F64,
       loc,
     });
+    const isTag = (tag: number): IrExpr => ({
+      kind: "unionIsTag",
+      unionId: readT.unionId,
+      tag,
+      negated: false,
+      value: v,
+      type: BOOL,
+      loc,
+    });
+    const locals: IrLocal[] = [
+      { id: "a.0", name: "a", type: arrT, mutable: false },
+      { id: "out.0", name: "out", type: outT, mutable: false },
+      { id: "i.0", name: "i", type: F64, mutable: true },
+      { id: "v.0", name: "v", type: readT, mutable: false },
+    ];
+    const branches: IrStmt[] = [];
+    for (let k = 0; k < spreadArms.length; k++) {
+      const arm = spreadArms[k]!;
+      const tag = spreadTags[k]!;
+      if (arm.kind === "array") {
+        const innerId = `in.${k}`;
+        const indexId = `j.${k}`;
+        const itemId = `w.${k}`;
+        const itemT = arrayValueType(lowerer, arm.elem);
+        const inner = varRef(innerId, arm, loc);
+        const index = varRef(indexId, F64, loc);
+        locals.push(
+          { id: innerId, name: `in${k}`, type: arm, mutable: false },
+          { id: indexId, name: `j${k}`, type: F64, mutable: true },
+          { id: itemId, name: `w${k}`, type: itemT, mutable: false },
+        );
+        branches.push({
+          kind: "if",
+          cond: isTag(tag),
+          then: [
+            {
+              kind: "varDecl",
+              localId: innerId,
+              init: {
+                kind: "unionNarrow",
+                unionId: readT.unionId,
+                tag,
+                value: v,
+                type: arm,
+                loc,
+              },
+              loc,
+            },
+            {
+              kind: "for",
+              init: { kind: "varDecl", localId: indexId, init: numLit(0, loc), loc },
+              cond: { kind: "bin", op: "<", left: index, right: lengthOf(inner), type: BOOL, loc },
+              update: {
+                kind: "assign",
+                localId: indexId,
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: index,
+                  right: numLit(1, loc),
+                  type: F64,
+                  loc,
+                },
+                loc,
+              },
+              body: [
+                {
+                  kind: "if",
+                  cond: arrayIndexPresent(inner, index, loc),
+                  then: [
+                    {
+                      kind: "varDecl",
+                      localId: itemId,
+                      init: arrayValueRead(lowerer, inner, index, arm.elem, loc),
+                      loc,
+                    },
+                    arrayValueStore(
+                      lowerer,
+                      out,
+                      lengthOf(out),
+                      varRef(itemId, itemT, loc),
+                      outElem,
+                      loc,
+                      locals,
+                    ),
+                  ],
+                  else_: null,
+                  loc,
+                },
+              ],
+              loc,
+            },
+          ],
+          else_: null,
+          loc,
+        });
+        continue;
+      }
+      // A tuple is a fixed array: its fields append in index order.
+      const tupleId = `t.${k}`;
+      const shape = lowerer.shapes.get(arm.shapeId)!;
+      const fields = [...shape.fields].sort((x, y) => Number(x.name) - Number(y.name));
+      const tupleRef = varRef(tupleId, arm, loc);
+      locals.push({ id: tupleId, name: `t${k}`, type: arm, mutable: false });
+      branches.push({
+        kind: "if",
+        cond: isTag(tag),
+        then: [
+          {
+            kind: "varDecl",
+            localId: tupleId,
+            init: {
+              kind: "unionNarrow",
+              unionId: readT.unionId,
+              tag,
+              value: v,
+              type: arm,
+              loc,
+            },
+            loc,
+          },
+          ...fields.map((field) =>
+            arrayValueStore(
+              lowerer,
+              out,
+              lengthOf(out),
+              {
+                kind: "recordGet",
+                obj: tupleRef,
+                shapeId: arm.shapeId,
+                field: field.name,
+                type: field.type,
+                loc,
+              },
+              outElem,
+              loc,
+              locals,
+            ),
+          ),
+        ],
+        else_: null,
+        loc,
+      });
+    }
+    for (let k = 0; k < valueArms.length; k++) {
+      const arm = valueArms[k]!;
+      const tag = valueTags[k]!;
+      const value: IrExpr = isUnitType(arm)
+        ? { kind: "unitLit", unit: arm.kind === "nullT" ? "null" : "undefined", type: arm, loc }
+        : { kind: "unionNarrow", unionId: readT.unionId, tag, value: v, type: arm, loc };
+      branches.push({
+        kind: "if",
+        cond: isTag(tag),
+        then: [arrayValueStore(lowerer, out, lengthOf(out), value, outElem, loc)],
+        else_: null,
+        loc,
+      });
+    }
+    if (undefinedTag >= 0 && !valueArms.some((arm) => typeEquals(arm, UNDEFINED_T))) {
+      branches.push({
+        kind: "if",
+        cond: isTag(undefinedTag),
+        then: [{ kind: "arraySetUndefined", arr: out, index: lengthOf(out), loc }],
+        else_: null,
+        loc,
+      });
+    }
     const body: IrStmt[] = [
       {
         kind: "varDecl",
@@ -2012,103 +2260,7 @@ function flatValueOrArrayElements(
               init: arrayValueRead(lowerer, a, i, elem, loc),
               loc,
             },
-            {
-              kind: "if",
-              cond: {
-                kind: "unionIsTag",
-                unionId: readT.unionId,
-                tag: arrayTag,
-                negated: false,
-                value: v,
-                type: BOOL,
-                loc,
-              },
-              then: [
-                {
-                  kind: "varDecl",
-                  localId: "in.0",
-                  init: {
-                    kind: "unionNarrow",
-                    unionId: readT.unionId,
-                    tag: arrayTag,
-                    value: v,
-                    type: arrayArm,
-                    loc,
-                  },
-                  loc,
-                },
-                {
-                  kind: "for",
-                  init: { kind: "varDecl", localId: "j.0", init: numLit(0, loc), loc },
-                  cond: { kind: "bin", op: "<", left: j, right: lengthOf(inner), type: BOOL, loc },
-                  update: {
-                    kind: "assign",
-                    localId: "j.0",
-                    value: { kind: "bin", op: "+", left: j, right: numLit(1, loc), type: F64, loc },
-                    loc,
-                  },
-                  body: [
-                    {
-                      kind: "if",
-                      cond: arrayIndexPresent(inner, j, loc),
-                      then: [
-                        {
-                          kind: "varDecl",
-                          localId: "w.0",
-                          init: arrayValueRead(lowerer, inner, j, valueArm, loc),
-                          loc,
-                        },
-                        arrayValueStore(
-                          lowerer,
-                          out,
-                          lengthOf(out),
-                          varRef("w.0", arrayValueType(lowerer, valueArm), loc),
-                          valueArm,
-                          loc,
-                        ),
-                      ],
-                      else_: null,
-                      loc,
-                    },
-                  ],
-                  loc,
-                },
-              ],
-              else_: [
-                {
-                  kind: "if",
-                  cond: {
-                    kind: "unionIsTag",
-                    unionId: readT.unionId,
-                    tag: valueTag,
-                    negated: false,
-                    value: v,
-                    type: BOOL,
-                    loc,
-                  },
-                  then: [
-                    arrayValueStore(
-                      lowerer,
-                      out,
-                      lengthOf(out),
-                      {
-                        kind: "unionNarrow",
-                        unionId: readT.unionId,
-                        tag: valueTag,
-                        value: v,
-                        type: valueArm,
-                        loc,
-                      },
-                      valueArm,
-                      loc,
-                    ),
-                  ],
-                  else_: null,
-                  loc,
-                },
-              ],
-              loc,
-            },
+            ...branches,
           ],
           else_: null,
           loc,
@@ -2120,15 +2272,7 @@ function flatValueOrArrayElements(
       name: helper,
       params: [{ localId: "a.0", name: "a", type: arrT }],
       returnType: outT,
-      locals: [
-        { id: "a.0", name: "a", type: arrT, mutable: false },
-        { id: "out.0", name: "out", type: outT, mutable: false },
-        { id: "i.0", name: "i", type: F64, mutable: true },
-        { id: "j.0", name: "j", type: F64, mutable: true },
-        { id: "v.0", name: "v", type: readT, mutable: false },
-        { id: "in.0", name: "in", type: arrayArm, mutable: false },
-        { id: "w.0", name: "w", type: arrayValueType(lowerer, valueArm), mutable: false },
-      ],
+      locals,
       body,
       loc,
     });

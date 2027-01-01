@@ -46,6 +46,7 @@ import {
 import { lowerWebAssemblyInstanceof, refuseWebAssemblyUse } from "../builtins/webassembly.js";
 import { lowerSocketInstanceOf, lowerTlsServerInstanceOf } from "../lower-server.js";
 import { lowerDgramSocketInstanceOf } from "../lower-dgram.js";
+import { lowerFsStatsInstanceOf } from "../builtins/filesystem.js";
 import { lowerDnsResolverInstanceOf } from "../lower-dgram.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { lowerZlibInstanceOf } from "../builtins/compression.js";
@@ -652,6 +653,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // h2 compat 'connect' narrowing (lower-server.ts): a union tag test.
   const sockTest = lowerSocketInstanceOf(lowerer, expr, loc);
   if (sockTest !== null) return sockTest;
+  const statsTest = lowerFsStatsInstanceOf(lowerer, expr, loc);
+  if (statsTest !== null) return statsTest;
   // `x instanceof dgram.Socket`: the native socket handle (an always-true
   // answer for a statically-typed socket, the handle tag for an untyped
   // value).
@@ -1404,6 +1407,22 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
+    // A class value the checker types `any` (`{} instanceof (A as any)`):
+    // Node tests the run-time constructor, and the class value boxes to
+    // the checked-dynamic one the same test reads.
+    if (
+      constructor?.type.kind === "classval" &&
+      (lowerer.typeOf(expr.right).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+    ) {
+      const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
+      return checkedClassInstanceOf(
+        lowerer,
+        value,
+        lowerer.coerceToExpected(constructor, DYN),
+        dynInstanceOfRefusal(lowerer, expr),
+        loc,
+      );
+    }
     // `value instanceof F` for a function value (a typed function
     // declaration or expression included): Node's OrdinaryHasInstance over
     // the function's CURRENT `prototype` — a writable slot a program may
@@ -1457,6 +1476,20 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const builtinClass =
       stdlibGlobalNameOf(lowerer, expr.right) ??
       (rhsBuiltin ? `${rhsBuiltin.module}.${rhsBuiltin.member}` : null);
+    if (builtinClass === "Array") {
+      // A checked-dynamic value's `instanceof Array` is OrdinaryHasInstance
+      // over the real prototype chain (a Proxy answers its getPrototypeOf
+      // trap), not IsArray.
+      const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
+      const callee: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.arrayConstructor",
+        args: [],
+        type: DYN,
+        loc,
+      };
+      return checkedClassInstanceOf(lowerer, value, callee, "", loc);
+    }
     if (builtinClass !== null) {
       lowerer.unsupported(
         "SC1090",

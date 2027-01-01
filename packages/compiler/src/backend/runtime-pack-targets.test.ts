@@ -12,6 +12,7 @@ import {
   LINUX_X64_MUSL_TARGET,
   MACOS_X64_TARGET,
   WASM32_WASI_TARGET,
+  WASM32_WASIP2_TARGET,
   WINDOWS_X64_MSVC_TARGET,
   type NativeTargetSpec,
 } from "./targets.js";
@@ -47,7 +48,7 @@ async function fixture(target: NativeTargetSpec, workers = false) {
     package: target.runtimePackPackage,
     version: compilerReleaseVersion(),
     target: {
-      name: target.name,
+      name: target.runtimePackTargetName ?? target.name,
       llvm_triple: target.llvmTriple,
       architecture: target.architecture,
       object_format: target.objectFormat,
@@ -100,6 +101,7 @@ test.each([
   LINUX_X64_MUSL_TARGET,
   LINUX_ARM64_MUSL_TARGET,
   WASM32_WASI_TARGET,
+  WASM32_WASIP2_TARGET,
 ])("runtime-pack validation selects the exact $name package", async (target) => {
   const pack = await fixture(target);
   const result = await loadRuntimePack({
@@ -110,7 +112,7 @@ test.each([
   });
   expect(result.manifest.package).toBe(target.runtimePackPackage);
   expect(result.manifest.target).toMatchObject({
-    name: target.name,
+    name: target.runtimePackTargetName ?? target.name,
     architecture: target.architecture,
     object_format: target.objectFormat,
   });

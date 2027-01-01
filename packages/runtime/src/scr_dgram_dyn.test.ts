@@ -12,7 +12,13 @@ const sanitize = process.env["SCRIPTC_SAN"] === "1";
 // The fixture includes scr_dgram_dyn.c itself and links scr_dgram.c beside
 // it, plus the checked-dynamic value units its lookups reach and the poller
 // backends the dgram unit's loop hooks need.
-const GATED_SOURCES = ["scr_dgram.c", "scr_js_value.c", "scr_js_object.c", "scr_dyn_handle.c"];
+const GATED_SOURCES = [
+  "scr_dgram.c",
+  "scr_js_value.c",
+  "scr_js_object.c",
+  "scr_dyn_handle.c",
+  "scr_events_emitter.c",
+];
 const POLLER_BACKENDS = ["scr_loop_kqueue.c", "scr_loop_epoll.c", "scr_loop_wsapoll.c"];
 
 let dir = "";

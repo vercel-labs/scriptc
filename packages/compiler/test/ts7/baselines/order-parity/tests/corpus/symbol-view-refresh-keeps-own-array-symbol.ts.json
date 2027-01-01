@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/symbol-view-refresh-keeps-own-array-symbol.ts"
+ ],
+ "diags": []
+}

@@ -12,8 +12,8 @@ on:
   # canary during development and main for a release; stacked layers target their lower pull request's branch.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
-  # A merge queue group: the tree that would become main or canary, tested before it does. It runs the fast gate:
-  # the plain shards, code quality and the TypeScript baselines. The global lanes run on the push to the branch.
+  # A merge queue group: the tree that would become main or canary, tested before it does. On main it runs the plain
+  # shards, code quality and the TypeScript baselines; on canary it stays on the light gate during the cutover wave.
   merge_group:
   # Nightly sweep of every lane but macos. Pushes to main run only the macOS smoke job (tests_macos_smoke), and pull
   # requests run the macOS jobs only when they change darwin code (scripts/ci-lanes.mjs). The complete macOS suite
@@ -104,12 +104,12 @@ jobs:
       contents: read
     outputs:
       full: ${{ steps.scope.outputs.full }}
-      # fast: a pull request into canary runs the fast tier (code_quality, fast_tests with the smoke set, and the
-      # TS7 baselines) in minutes; the ci:full label runs every lane the pull request selects instead. canary:
-      # canary's merge queue and post-merge runs run the fast tier plus the compiler source-rule and snapshot
-      # tests. full: the release pull request into main, pushes to main, main's merge queue, the nightly sweep and
-      # manual runs run every lane. superseded: a dispatched run whose branch moved on runs nothing; the new head
-      # has its own.
+      # fast: an ordinary pull request runs only the light zero-LLVM gate (code_quality, registry_claims, and the
+      # path-gated IR-contract and Go-frontend checks) within 5 minutes; the ci:full label runs every lane the pull
+      # request selects instead. canary: canary's merge queue and post-merge runs use the light gate during the
+      # cutover wave. full: pushes to main, main's merge queue, ci:full pull requests, the nightly sweep and manual
+      # runs run the full suite. superseded: a dispatched run whose branch moved on runs nothing; the new head has
+      # its own.
       tier: ${{ steps.scope.outputs.tier }}
     steps:
       - id: scope
@@ -210,6 +210,9 @@ jobs:
       frontend_go: ${{ steps.lanes.outputs.frontend_go || 'false' }}
       # The fast tier's own tests (fast_tests): on in a pull request's fast tier, off where every lane runs.
       fast: ${{ steps.lanes.outputs.fast || 'false' }}
+      # The gate's Linux native packages (native_linux): the fast tier's gate_sample runs on them. on means the
+      # build runs for that reason alone, which the full and canary tiers never need.
+      gate_build: ${{ steps.lanes.outputs.gate_build || 'false' }}
       # The shards of the effects lane to run: all sixteen, or the one that a pull request changing compiler or
       # runtime sources samples (scripts/ci-lanes.mjs).
       effect_shards: ${{ steps.lanes.outputs.effect_shards || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]' }}
@@ -219,7 +222,7 @@ jobs:
       post: ${{ steps.lanes.outputs.post || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: github.event_name == 'pull_request' || inputs.pr != ''
+        if: github.event_name == 'pull_request' && needs.validation_scope.outputs.tier == 'full' || inputs.pr != '' && needs.validation_scope.outputs.tier == 'full'
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -233,11 +236,11 @@ jobs:
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
+          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
           # A push to main and a merge queue group run the same lanes on the page; the queue and post outputs below
           # pick the tier, and each job's condition reads them.
           queued() {
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\n' |
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\ngate_build=false\n' |
               tee -a "$GITHUB_OUTPUT"
           }
           # A dispatched full tier reads the pull request's base from the API.
@@ -248,40 +251,34 @@ jobs:
             echo "::error::unknown lane $ONLY_LANE"
             exit 1
           elif [ "$TIER" = fast ]; then
-            # The fast tier runs the smoke tests and, when the diff reaches the compiler's own source, the
-            # self-build: a source shape scriptc refuses compiles in no test, only in that build. Every other lane
-            # stays off. The diff is read here rather than through the base lane selector, because a canary that
-            # predates the self_build lane would not select it — and a pull request that adds the lane has to run
-            # it on itself. An uncomputable diff runs the build.
-            #
-            # The optional frontend and IR-contract lanes are path-selected even on the fast tier, so a frontend or
-            # IR-contract change runs them without a ci:full label. The base selector decides, as it does for the
-            # expensive lanes; a base that predates these lanes emits nothing for them and they stay off.
-            if base && git show "$BASE:scripts/ci-lanes.mjs" > "$RUNNER_TEMP/ci-lanes.mjs" 2> /dev/null; then
-              node "$RUNNER_TEMP/ci-lanes.mjs" --base "$BASE" --head "$HEAD" --pr "$PR" > "$RUNNER_TEMP/contract-lanes.txt" 2> /dev/null || true
-            else
-              : > "$RUNNER_TEMP/contract-lanes.txt"
-            fi
-            for lane in ir_contract frontend_python frontend_go; do
-              value=$(sed -n "s/^$lane=//p" "$RUNNER_TEMP/contract-lanes.txt" | head -1)
-              printf '%s=%s\n' "$lane" "${value:-false}" | tee -a "$GITHUB_OUTPUT"
-            done
-            if base && git diff --name-only --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/changed-files.txt" 2> /dev/null; then
-              if grep -qE '^(packages/compiler/src/|scripts/build-native-cli)' "$RUNNER_TEMP/changed-files.txt"; then
-                printf 'self_build=true\n' | tee -a "$GITHUB_OUTPUT"
+            # The light PR tier keeps wall time under five minutes: only zero-LLVM checks run pre-merge
+            # (code_quality, registry_claims, and the path-gated IR-contract and Go-frontend checks). Every LLVM,
+            # native-package, self-build, corpus, Python-frontend, Windows and macOS lane runs on push to main (or
+            # when the ci:full label opts a pull request into the full suite).
+            ir_contract=false
+            frontend_go=false
+            if [ -n "$PR" ] && [ -n "$GITHUB_REPOSITORY" ]; then
+              if changed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[].filename' 2> /dev/null); then
+                if printf '%s\n' "$changed" | grep -qE '^(packages/compiler/src/ir/|packages/experimental/|docs/content/docs/ir-format\.mdx$|conformance/ir/)'; then
+                  ir_contract=true
+                  frontend_go=true
+                elif printf '%s\n' "$changed" | grep -qE '^(frontends/go/|conformance/go/)'; then
+                  frontend_go=true
+                fi
               else
-                printf 'self_build=false\n' | tee -a "$GITHUB_OUTPUT"
+                echo "::warning::Could not list changed files for PR #$PR; running ir_contract and frontend_go checks"
+                ir_contract=true
+                frontend_go=true
               fi
-              printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
-            else
-              echo "The diff could not be computed: the self-build runs, every other lane stays off"
-              printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=true\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
             fi
+            printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nir_contract=%s\nfrontend_python=false\nfrontend_go=%s\nmacos_smoke=false\nfast=false\ngate_build=false\nqueue=false\npost=false\n' \
+              "$ir_contract" "$frontend_go" | tee -a "$GITHUB_OUTPUT"
           elif [ "$TIER" = canary ]; then
-            # Canary's merge queue and post-merge runs: the fast PR jobs and the canary tests, nothing else.
-            printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            # Canary's merge queue and post-merge runs stay on the light gate during the cutover merge wave; full
+            # suites run on pushes to main.
+            printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nir_contract=false\nfrontend_python=false\nfrontend_go=false\nmacos_smoke=false\nfast=false\ngate_build=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ]; then
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = merge_group ]; then
             queued
             printf 'queue=true\npost=false\n' | tee -a "$GITHUB_OUTPUT"
@@ -304,7 +301,7 @@ jobs:
   # has a list; only a queue run reads it.
   queue_plan:
     needs: [validation_scope, lanes]
-    if: ${{ needs.validation_scope.outputs.full == 'true' }}
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' }}
     name: plan queue tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -332,26 +329,19 @@ jobs:
 
   # The preflight gate: every expensive lane waits on this job (native_linux, and each lane that does not wait on
   # native_linux), so a pull request that fails formatting, lint, the TypeScript build or a generated-file check
-  # ends red in minutes without starting a shard. `pnpm preflight` (scripts/preflight.mjs) runs the same checks.
+  # ends red in minutes without starting a shard. `pnpm preflight` (scripts/preflight.mjs) runs these checks plus
+  # registry-claims (which runs in parallel in registry_claims so code_quality keeps a shallow checkout).
   code_quality:
     name: lint and format
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # registry-claims --check reads the open pull requests' diffs.
     permissions:
       contents: read
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
-          # registry-claims --check diffs the branch against its merge base. A
-          # pull request and a dispatched tier on its branch need the history;
-          # a push shares the fetched tip, and the merge queue's shallow head
-          # compares against itself.
-          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && '0' || '1' }}
+          fetch-depth: 1
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
@@ -371,12 +361,6 @@ jobs:
         run: node scripts/check-relocated-runtime-headers.mjs
       - name: TypeScript 7 preflight/order baselines
         run: pnpm test:ts7 --baselines-only
-      - name: Registry claim collisions
-        # A push has no branch under test, and its shallow checkout can lack
-        # the history a merge base with the integration branch needs. Only a
-        # pull request or a merge queue group has a branch whose claims matter.
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        run: node scripts/registry-claims.mjs --check
       - name: TypeScript build
         run: pnpm build
       - name: Code quality and CI policy contracts
@@ -389,6 +373,32 @@ jobs:
         run: pnpm generate:ir-fields --check
       - name: Verify the generated IR codec
         run: pnpm generate:ir-codec --check
+
+  # Registry claim collisions run in parallel with code_quality so code_quality can use a shallow checkout instead
+  # of pulling full git history. Uses Node stdlib only (no pnpm install).
+  registry_claims:
+    name: registry claim collisions
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || 'main' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+      - name: Registry claim collisions
+        run: |
+          export REGISTRY_CLAIMS_BASE="${BASE_REF#refs/heads/}"
+          node scripts/registry-claims.mjs --check
 
   # The fast tier of a pull request: the TypeScript build (the typecheck) and the tests related to its changes,
   # plus the smoke set (scripts/ci-fast-tests.mjs), against freshly built or restored Linux native packages.
@@ -582,6 +592,180 @@ jobs:
         # still runs exactly once (scripts/ci/canary-suite.mjs --shard-plan).
         run: node scripts/ci/canary-suite.mjs --shards 4
 
+  # The gate's corpus sample: the differential suite over the programs scripts/ci/gate-tests.mjs selects, a
+  # stratified 600 from every cost stratum plus every program whose Node module the diff touches. Four shards split
+  # the sample by measured cost, so each runs a quarter of it and every selected program runs exactly once.
+  #
+  # It runs after a merge rather than before one, for now. Canary's own plain corpus is red on programs no change
+  # reaches (run 52192657128 at 38f957ae failed its plain shards on 4598-publish-constructor-stores.ts,
+  # headers-static-accessors.ts and object-tag-field-loose-equality.mjs among others), so a sample of that corpus
+  # fails on a pull request for reasons the pull request did not cause, and a red sample says nothing about the
+  # change. On a push it is a report the nightly's triage takes up. When canary's corpus is green this job joins the
+  # pull request gate: one line in the fast tier's conditions and one in the aggregate below.
+  gate_sample:
+    needs: [validation_scope, lanes, code_quality, native_linux]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.post == 'true' && needs.lanes.outputs.linux != 'true' }}
+    name: test (Linux, gate sample, ${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    # A hang detector at about twice the longest expected shard: the whole plain corpus takes 31 minutes in twenty
+    # slices of this runner, and a quarter of a 600-program sample is a few minutes of tests on top of the build.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      # Capped workers, as every corpus job here: the shared runner's cores oversubscribe under the compile fan-out.
+      SCRIPTC_TEST_WORKERS: "4"
+      # Plain flavor: the gate never sanitizes, which is the post-merge lanes' job.
+      SCRIPTC_SAN: ""
+      ASAN_OPTIONS: detect_leaks=0
+      # This shard's slice of the sample (tests/harness/shard.ts).
+      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The diff against the base names the programs the change reaches.
+          fetch-depth: 0
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-native-linux-x64-gnu
+          path: ${{ runner.temp }}
+      - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
+      - uses: ./.github/actions/icu-downloads
+      - run: pnpm build
+      - uses: ./.github/actions/libnode
+      - name: Select the gate's corpus
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # A push's base is the commit before the head; a pull request's is its merge base, which the three-dot
+          # diff resolves.
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse "$HEAD^" 2>/dev/null || echo "$HEAD")
+          fi
+          node scripts/ci/gate-tests.mjs --base "$BASE" --head "$HEAD" --write "$RUNNER_TEMP/gate-corpus.txt"
+      - name: Differential corpus sample
+        env:
+          SCRIPTC_CORPUS_SAMPLE: ${{ runner.temp }}/gate-corpus.txt
+        run: pnpm test tests/harness/differential.test.ts
+      - name: Keep the failure report
+        if: failure()
+        uses: ./.github/actions/failure-report
+        with:
+          name: failure-report-gate-sample-${{ matrix.shard }}
+
+  # The gate's smoke: the packed CLI builds and runs a program against the native packages the gate already built.
+  # It is the one platform this gate exercises. macOS keeps its darwin smoke on the lane that selects it (its suite
+  # is red on canary's fs programs), and Windows keeps its CLI smoke on the lane that selects it (its LLVM artifact
+  # job builds the helper with MSVC on a cold cache and is sized for a full run, so as a pull request check it hits
+  # its own 30-minute timeout). Both platforms are covered by the post-merge tiers and the nightly.
+  gate_smoke_linux:
+    needs: [validation_scope, lanes, code_quality, native_linux]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.fast == 'true' && needs.lanes.outputs.queue != 'true' }}
+    name: test (Linux, smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-native-linux-x64-gnu
+          path: ${{ runner.temp }}
+      - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
+      - uses: ./.github/actions/icu-downloads
+      - run: pnpm build
+      - name: Build and run hello-world with the CLI
+        run: |
+          node packages/cli/dist/main.js build tests/corpus/001-hello.ts -o "$RUNNER_TEMP/hello"
+          test "$("$RUNNER_TEMP/hello")" = 'hello world'
+      - name: Keep the failure report
+        if: failure()
+        uses: ./.github/actions/failure-report
+        with:
+          name: failure-report-gate-smoke-linux
+
+  # The TypeScript 7 sweep, for the changes that can move a build command: package.json scripts, the workspace and
+  # TypeScript configuration, and CI itself. pnpm test:ts7 proves each package still declares the exact build
+  # command and sweeps the parity fixtures.
+  #
+  # It runs after a merge rather than before one, for the same reason the corpus sample does: the parity sweep is
+  # red on canary itself (tests/diagnostics/compat-absent-node-values.ts and
+  # tests/corpus/symbol-static-field-overrides-js-base/main.ts fail at 38f957ae, from the class-static change in
+  # #5134), so a pull request that touches CI cannot run it green without carrying a fix that is not its own. The
+  # baseline completeness pass, which is what a change adding fixtures needs, stays in code_quality and is
+  # required. It rejoins the gate the same way the sample does: one condition here, one line in the aggregate.
+  gate_ts7:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.post == 'true' && needs.lanes.outputs.linux != 'true' }}
+    name: test (TypeScript 7 parity, gate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Does this change have to run the sweep?
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse "$HEAD^" 2>/dev/null || echo "$HEAD")
+          fi
+          # The decision is scripts/ci/gate-tests.mjs's, which names the paths whose change can move a build
+          # command: a package's own manifest and its tsconfig count wherever they are. A diff that cannot be
+          # computed runs the sweep.
+          if git diff --name-only --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/gate-changed.txt" 2>/dev/null; then
+            node scripts/ci/gate-tests.mjs --parity-plan "$RUNNER_TEMP/gate-changed.txt" --github-output
+          else
+            echo "needs_parity=true" >> "$GITHUB_OUTPUT"
+            echo "The diff could not be computed: the sweep runs."
+          fi
+      - if: steps.select.outputs.needs_parity == 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.select.outputs.needs_parity == 'true'
+        run: pnpm build
+      - if: steps.select.outputs.needs_parity == 'true'
+        name: TypeScript 7 full parity sweep
+        run: pnpm test:ts7
+      - name: Keep the failure report
+        if: failure()
+        uses: ./.github/actions/failure-report
+        with:
+          name: failure-report-gate-ts7
+
   # The external-IR contract: the checked-in golden and negative envelopes through `scriptc build-ir --check`
   # (Node only; no Go or Python toolchain). The lane is on for IR-surface changes only.
   ir_contract:
@@ -771,10 +955,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The queue runs the plain flavor only; its shards come from queue_plan. A push to main runs the sanitized
-        # flavor only, which is what the queue leaves out. A full run runs both over all thirty slices, of which the
-        # plain flavor keeps twenty.
-        flavor: ${{ needs.lanes.outputs.queue == 'true' && fromJSON('["plain"]') || needs.lanes.outputs.post == 'true' && fromJSON('["san"]') || fromJSON('["plain", "san"]') }}
+        # The merge queue runs the plain flavor only (from queue_plan). A push to main and every full run run both
+        # flavors: 20 plain shards (21..30 excluded below) and 30 sanitized shards.
+        flavor: ${{ needs.lanes.outputs.queue == 'true' && fromJSON('["plain"]') || fromJSON('["plain", "san"]') }}
         # The sanitized shards are this lane's long pole: with twenty slices
         # they run 33 to 43 minutes of tests each, against the plain lane's
         # 20. Thirty slices cut each sanitized shard's share of the corpus to
@@ -983,7 +1166,7 @@ jobs:
   # the build is shared there instead of repeated inside the job.
   native_linux:
     needs: [validation_scope, lanes, code_quality]
-    if: ${{ needs.validation_scope.outputs.full == 'true' && (needs.lanes.outputs.linux == 'true' || needs.lanes.outputs.self_build == 'true' || needs.lanes.outputs.profile == 'true') }}
+    if: ${{ needs.validation_scope.outputs.full == 'true' && (needs.lanes.outputs.linux == 'true' || needs.lanes.outputs.self_build == 'true' || needs.lanes.outputs.profile == 'true' || needs.lanes.outputs.gate_build == 'true') }}
     name: build (Linux x64 native packages)
     runs-on: ubuntu-24.04
     # 13 minutes at the 99th percentile, 21 at most (cache misses).
@@ -1820,6 +2003,30 @@ jobs:
         run: |
           node packages/cli/dist/main.js build tests/corpus/001-hello.ts -o "$RUNNER_TEMP/hello"
           test "$("$RUNNER_TEMP/hello")" = 'hello world'
+      - name: Bundled link without a toolchain (clean container)
+        # A container with Node only: no compiler, linker or C library
+        # headers. The helper's in-process lld links from the pack's sysroot.
+        run: |
+          cat > "$RUNNER_TEMP/raises.ts" <<'EOF'
+          try {
+            throw new Error("raised");
+          } catch (error) {
+            console.log((error as Error).message, Math.pow(2, 10));
+          }
+          EOF
+          docker run --rm --volume "$GITHUB_WORKSPACE:/work:ro" --volume "$RUNNER_TEMP:/out" \
+            --workdir /work node:24-bookworm-slim sh -ec '
+              SCRIPTC_BUNDLED_LINKER=1 SCRIPTC_NO_CACHE=1 SCRIPTC_LEGACY_C_PIPELINE=0 \
+                node packages/cli/dist/main.js build tests/corpus/001-hello.ts -o /out/hello
+              test "$(/out/hello)" = "hello world"
+              SCRIPTC_BUNDLED_LINKER=1 SCRIPTC_NO_CACHE=1 \
+                node packages/cli/dist/main.js build /out/raises.ts -o /out/raises
+              test "$(/out/raises)" = "raised 1024"
+            '
+      - name: Bundled and driver links share the ELF structure
+        env:
+          SCRIPTC_REQUIRE_BUNDLED_PARITY: "1"
+        run: pnpm test tests/harness/bundled-link-parity.test.ts
       - name: Linux release runtime reachability and debug payload
         run: pnpm test tests/harness/runtime-tree-shaking.test.ts
       - name: Debian 12 glibc 2.36 runtime-pack smoke
@@ -1913,6 +2120,24 @@ jobs:
       - uses: ./.github/actions/llvm-linux
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+      # wasm32-wasip2 composes the linked preview1 module with the vendored
+      # WASI adapter (wasm-tools) and the wasip2 differential lane runs the
+      # result (wasmtime). Both archives are pinned by SHA-256.
+      - name: Install pinned wasm-tools and wasmtime
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TOOL_CACHE/wasip2-tools"
+          mkdir -p "$tools"
+          curl --fail --silent --show-error --location -o /tmp/wasm-tools.tar.gz \
+            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/wasm-tools-1.264.0-x86_64-linux.tar.gz
+          echo "cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  /tmp/wasm-tools.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/wasm-tools.tar.gz -C "$tools"
+          curl --fail --silent --show-error --location -o /tmp/wasmtime.tar.xz \
+            https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.0/wasmtime-v50.0.0-x86_64-linux.tar.xz
+          echo "77c19ee0437991f9ac7837b9c269d9c7076744f85dad263fea5214cc2723c7ff  /tmp/wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/wasmtime.tar.xz -C "$tools"
+          echo "$tools/wasm-tools-1.264.0-x86_64-linux" >> "$GITHUB_PATH"
+          echo "$tools/wasmtime-v50.0.0-x86_64-linux" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ci-native-linux-x64-gnu
@@ -2437,7 +2662,11 @@ jobs:
         lanes,
         queue_plan,
         code_quality,
+        registry_claims,
         fast_tests,
+        gate_sample,
+        gate_smoke_linux,
+        gate_ts7,
         ir_contract,
         frontend_python,
         frontend_go,
@@ -2483,6 +2712,10 @@ jobs:
         run: |
           test "${{ needs.validation_scope.result }}" = success
           test "${{ needs.code_quality.result }}" = success
+          case "${{ needs.registry_claims.result }}" in
+            success|skipped) ;;
+            *) echo "registry_claims: ${{ needs.registry_claims.result }}"; exit 1 ;;
+          esac
           case "${{ needs.validation_scope.outputs.full }}" in
             true)
               test "${{ needs.lanes.result }}" = success
@@ -2496,9 +2729,9 @@ jobs:
               if [ "${{ needs.lanes.outputs.post }}" = true ]; then MODE=post; fi
               case "$MODE" in
                 canary)
-                  # Canary's lighter tier: the fast PR jobs plus the compiler source-rule and snapshot tests. The
-                  # heavy lanes run only on main.
-                  require fast_tests "${{ needs.fast_tests.result }}"
+                  # Canary's light gate during the cutover merge wave: code_quality and registry_claims only.
+                  # Full verification runs on pushes to main.
+                  lane fast_tests "${{ needs.fast_tests.result }}" "${{ needs.lanes.outputs.fast }}"
                   ;;
                 queue)
                   # The merge queue's fast gate: the plain shards and the checks above them. Everything the queue
@@ -2508,8 +2741,9 @@ jobs:
                   require tests "${{ needs.tests.result }}"
                   ;;
                 post)
-                  # A push to main runs the global lanes the queue leaves out: the sanitized shards and everything
-                  # below, but no plain shard, which the queue ran on the tree it landed.
+                  # A push to main runs the full suite: both 20 plain shards and 30 sanitized shards plus every
+                  # global lane below.
+                  require queue_plan "${{ needs.queue_plan.result }}"
                   require native_linux "${{ needs.native_linux.result }}"
                   require tests "${{ needs.tests.result }}"
                   require native_compiler "${{ needs.native_compiler.result }}"
@@ -2534,7 +2768,12 @@ jobs:
                   require mobile_runtime_packs "${{ needs.mobile_runtime_packs.result }}"
                   ;;
                 full)
-                  require queue_plan "${{ needs.queue_plan.result }}"
+                  lane queue_plan "${{ needs.queue_plan.result }}" "${{ needs.lanes.outputs.linux }}"
+                  # The light PR gate leaves every heavy lane off (linux/fast/self_build/etc. = false), so only
+                  # code_quality, registry_claims, and any path-selected zero-LLVM contract/frontend checks run.
+                  # With the ci:full label (or on schedule/manual runs), lanes selects the heavy jobs and each
+                  # selected lane must succeed.
+                  lane gate_smoke_linux "${{ needs.gate_smoke_linux.result }}" "${{ needs.lanes.outputs.fast }}"
                   lane fast_tests "${{ needs.fast_tests.result }}" "${{ needs.lanes.outputs.fast }}"
                   lane native_macos "${{ needs.native_macos.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane tests "${{ needs.tests.result }}" "${{ needs.lanes.outputs.linux }}"

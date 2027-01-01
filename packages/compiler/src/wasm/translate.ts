@@ -710,8 +710,22 @@ class ModuleTranslator {
       `${exportsSym} = private constant [${exportRows.length} x ${exportType}] [${exportRows.join(", ")}]`,
     );
     // Function references: code, signature identity and signature text for
-    // every function a reference can name.
-    const nf = m.funcTypes.length;
+    // every function the runtime can name, which is an import (called
+    // through scr_wasm_import_call and type-checked at link time) or a
+    // function a reference can name (exports, element segments, ref.func).
+    // Every other function is reached only by direct calls, so its rows
+    // stay empty, and the tables end at the last function the runtime can
+    // name: unreachable internal functions cost no descriptor data,
+    // relocations or signature strings.
+    const refs = this.refs;
+    const named = (f: number): boolean => f < m.importedFuncs || refs.has(f);
+    let nf = 0;
+    for (let f = m.funcTypes.length - 1; f >= 0; f--) {
+      if (named(f)) {
+        nf = f + 1;
+        break;
+      }
+    }
     const codes: string[] = [];
     const callThunks: string[] = [];
     const callThunkSyms = new Map<number, string>();
@@ -719,6 +733,13 @@ class ModuleTranslator {
     const sigs: string[] = [];
     const sigSyms = new Map<string, string>();
     for (let f = 0; f < nf; f++) {
+      if (!named(f)) {
+        codes.push("ptr null");
+        callThunks.push("ptr null");
+        types.push("i64 0");
+        sigs.push("ptr null");
+        continue;
+      }
       const referenced = this.refs.has(f);
       codes.push(referenced ? `ptr ${this.fn(f)}` : "ptr null");
       // Referenced functions the module does not export reach JavaScript

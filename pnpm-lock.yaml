@@ -254,6 +254,8 @@ importers:
         specifier: workspace:*
         version: link:../threads
 
+  packages/fs-dir: {}
+
   packages/libnode-common: {}
 
   packages/libnode-darwin-arm64: {}

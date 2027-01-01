@@ -1530,6 +1530,55 @@ int mbedtls_ssl_tls13_read_public_xxdhe_share(mbedtls_ssl_context *ssl,
     return 0;
 }
 
+/* scriptc: the key share of an X25519MLKEM768 peer, which RFC 10024 lays out
+ * ML-KEM first in both directions. A client receives the server's ciphertext
+ * followed by its X25519 public key; a server receives the client's ML-KEM
+ * encapsulation key followed by its X25519 public key. The X25519 half lands
+ * in the xxdh slot the key schedule reads, and the ML-KEM half in
+ * scr_hybrid_mlkem_peer. The buffer starts with the opaque key_exchange
+ * length, as mbedtls_ssl_tls13_read_public_xxdhe_share's does. */
+int mbedtls_ssl_tls13_read_public_x25519mlkem768_share(
+    mbedtls_ssl_context *ssl,
+    const unsigned char *buf,
+    size_t buf_len)
+{
+    const unsigned char *p = buf;
+    const unsigned char *end = buf + buf_len;
+    mbedtls_ssl_handshake_params *handshake = ssl->handshake;
+    size_t peerkey_len;
+
+    MBEDTLS_SSL_CHK_BUF_READ_PTR(p, end, 2);
+    peerkey_len = MBEDTLS_GET_UINT16_BE(p, 0);
+    p += 2;
+    MBEDTLS_SSL_CHK_BUF_READ_PTR(p, end, peerkey_len);
+
+    if (ssl->conf->endpoint == MBEDTLS_SSL_IS_CLIENT) {
+        if (peerkey_len != MBEDTLS_SSL_SCR_MLKEM768_CT_LEN + 32) {
+            MBEDTLS_SSL_DEBUG_MSG(1, ("Invalid hybrid server share length: %u",
+                                      (unsigned) peerkey_len));
+            return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
+        }
+        memcpy(handshake->scr_hybrid_mlkem_peer, p,
+               MBEDTLS_SSL_SCR_MLKEM768_CT_LEN);
+        memcpy(handshake->xxdh_psa_peerkey,
+               p + MBEDTLS_SSL_SCR_MLKEM768_CT_LEN, 32);
+    } else {
+        if (peerkey_len != MBEDTLS_SSL_SCR_MLKEM768_EK_LEN + 32) {
+            MBEDTLS_SSL_DEBUG_MSG(1, ("Invalid hybrid client share length: %u",
+                                      (unsigned) peerkey_len));
+            return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
+        }
+        memcpy(handshake->scr_hybrid_mlkem_peer, p,
+               MBEDTLS_SSL_SCR_MLKEM768_EK_LEN);
+        memcpy(handshake->xxdh_psa_peerkey,
+               p + MBEDTLS_SSL_SCR_MLKEM768_EK_LEN, 32);
+    }
+    handshake->xxdh_psa_peerkey_len = 32;
+    handshake->scr_hybrid_mlkem_state |= MBEDTLS_SSL_SCR_HYBRID_HAS_PEER;
+
+    return 0;
+}
+
 #if defined(PSA_WANT_ALG_FFDH)
 static psa_status_t  mbedtls_ssl_get_psa_ffdh_info_from_tls_id(
     uint16_t tls_id, size_t *bits, psa_key_type_t *key_type)
@@ -1644,6 +1693,69 @@ int mbedtls_ssl_tls13_generate_and_write_xxdh_key_exchange(
 
     *out_len = own_pubkey_len;
 
+    return 0;
+}
+
+/* scriptc: generate and write the key share of an X25519MLKEM768 handshake.
+ * RFC 10024 puts the ML-KEM part first in both directions: a client sends
+ * its encapsulation key followed by its X25519 public key, and keeps the
+ * ML-KEM secret key for the server's ciphertext; a server sends the
+ * ciphertext it encapsulated to the client's key, followed by its X25519
+ * public key, and keeps the secret for the key schedule. The X25519 key pair
+ * comes from the same PSA path the classical groups use, so
+ * xxdh_psa_privkey holds it either way. */
+int mbedtls_ssl_tls13_generate_and_write_x25519mlkem768_key_exchange(
+    mbedtls_ssl_context *ssl,
+    unsigned char *buf,
+    unsigned char *end,
+    size_t *out_len)
+{
+    int ret = MBEDTLS_ERR_ERROR_CORRUPTION_DETECTED;
+    mbedtls_ssl_handshake_params *handshake = ssl->handshake;
+    int server = ssl->conf->endpoint == MBEDTLS_SSL_IS_SERVER;
+    size_t need = server ? MBEDTLS_SSL_SCR_MLKEM768_CT_LEN + 32
+                         : MBEDTLS_SSL_SCR_MLKEM768_EK_LEN + 32;
+    unsigned char *x25519_out = server ? buf + MBEDTLS_SSL_SCR_MLKEM768_CT_LEN
+                                       : buf + MBEDTLS_SSL_SCR_MLKEM768_EK_LEN;
+    size_t x25519_len = 0;
+
+    *out_len = 0;
+    if ((size_t) (end - buf) < need) {
+        return MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL;
+    }
+
+    ret = mbedtls_ssl_tls13_generate_and_write_xxdh_key_exchange(
+        ssl, MBEDTLS_SSL_IANA_TLS_GROUP_X25519, x25519_out,
+        x25519_out + 32, &x25519_len);
+    if (ret != 0) {
+        return ret;
+    }
+    if (x25519_len != 32) {
+        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    }
+
+    if (server) {
+        if ((handshake->scr_hybrid_mlkem_state & MBEDTLS_SSL_SCR_HYBRID_HAS_PEER)
+            == 0) {
+            MBEDTLS_SSL_DEBUG_MSG(1, ("no X25519MLKEM768 client share"));
+            return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        }
+        if (scr_tls_mlkem768_encaps(buf, handshake->scr_hybrid_mlkem_ss,
+                                    handshake->scr_hybrid_mlkem_peer) != 0) {
+            MBEDTLS_SSL_DEBUG_MSG(1, ("ML-KEM encapsulation failed"));
+            return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        }
+        handshake->scr_hybrid_mlkem_state |= MBEDTLS_SSL_SCR_HYBRID_HAS_SS;
+    } else {
+        if (scr_tls_mlkem768_keypair(buf,
+                                     handshake->scr_hybrid_mlkem_sk) != 0) {
+            MBEDTLS_SSL_DEBUG_MSG(1, ("ML-KEM key generation failed"));
+            return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        }
+        handshake->scr_hybrid_mlkem_state |= MBEDTLS_SSL_SCR_HYBRID_HAS_SK;
+    }
+
+    *out_len = need;
     return 0;
 }
 #endif /* MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED */

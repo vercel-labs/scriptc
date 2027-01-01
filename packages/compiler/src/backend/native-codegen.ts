@@ -95,6 +95,16 @@ export interface NativeCodegenArtifact {
 
 const resolvedHelperCache = new Map<string, Promise<ResolvedHelper>>();
 
+/** The installed helper executable for `target`, resolved and verified the
+ * same way emission resolves it. A link the helper runs in process uses this
+ * path instead of a compiler driver. */
+export async function resolveNativeHelperExecutable(
+  target: NativeTargetSpec,
+  resolver?: (specifier: string) => string,
+): Promise<string> {
+  return (await resolveHelper(target, resolver)).binaryPath;
+}
+
 /** LLVM text already written to `file`, of `bytes` bytes, which a build passes on without reading it. */
 export interface LlvmFile {
   readonly file: string;

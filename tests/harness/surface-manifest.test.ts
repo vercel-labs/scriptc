@@ -530,6 +530,10 @@ describe("determinism attestation ↔ fence parity", () => {
       { path: "parity[7]", prefix: "node-builtin.tls." },
       // new File() reads the clock for an absent lastModified.
       { path: "parity[8]", id: "stdlib.file" },
+      // The host loop's scheduling families (timers.*, tp.*): a firing
+      // order the host picks, so the attestation demotes on them and a
+      // profile denies them by the same prefix.
+      { path: "parity[9]", prefix: "node-builtin.timers." },
     ]);
     expect(resolved.ok).toBe(true);
     if (!resolved.ok) return;

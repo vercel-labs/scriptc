@@ -1,6 +1,6 @@
 import { isBuiltinClassInstance } from "./receiver-types.js";
 import { withIgnoredArguments } from "./call-arguments.js";
-import { dynUndefinedExpr } from "../../../ir/build.js";
+import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
@@ -9,6 +9,8 @@ import {
   DYN,
   F64,
   type IrExpr,
+  type IrStmt,
+  RUNTIME_EMITTER_CLASS,
   STRING,
   type SrcLoc,
   VOID,
@@ -912,4 +914,142 @@ export function lowerDiagnosticsChannelCall(
   }
 
   return null;
+}
+
+function eventEmitterAsyncResourceValue(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  loc: SrcLoc,
+): IrExpr {
+  return {
+    kind: "libCall",
+    fn: "emitter.asyncResource",
+    args: [lowerer.lowerExpr(node)],
+    type: DYN,
+    loc,
+  };
+}
+
+export function lowerEventEmitterAsyncResourceConstruction(
+  lowerer: Lowerer,
+  expr: ts.NewExpression,
+  loc: SrcLoc,
+): IrExpr {
+  const args = expr.arguments?.nodes ?? [];
+  if (args.some(ts.isSpreadElement))
+    lowerer.noLowering("EventEmitterAsyncResource construction with spread arguments", expr);
+  const receiver =
+    ts.isPropertyAccessExpression(expr.expression) && !ts.isIdentifier(expr.expression.expression)
+      ? lowerer.lowerExpr(expr.expression.expression)
+      : null;
+  const options =
+    args[0] !== undefined ? lowerDiagnosticsMessage(lowerer, args[0]!) : dynUndefinedExpr(loc);
+  const built = withIgnoredArguments(lowerer, [options], args.slice(1), ([staged]) => {
+    const resource = lowerer.declareHiddenLocal("%asyncResource", DYN);
+    return {
+      kind: "seqExpr",
+      stmts: [
+        {
+          kind: "varDecl",
+          localId: resource.id,
+          init: {
+            kind: "libCall",
+            fn: "ar.newEmitter",
+            args: [
+              staged!,
+              { kind: "strLit", value: "EventEmitterAsyncResource", type: STRING, loc },
+            ],
+            type: DYN,
+            loc,
+          },
+          loc,
+        },
+      ],
+      result: {
+        kind: "libCall",
+        fn: "emitter.newAsync",
+        args: [varRef(resource.id, DYN, loc)],
+        type: { kind: "object", className: RUNTIME_EMITTER_CLASS },
+        loc,
+      },
+      type: { kind: "object", className: RUNTIME_EMITTER_CLASS },
+      loc,
+    };
+  });
+  if (receiver === null || receiver.kind === "unitLit") return built;
+  const position: IrStmt = { kind: "exprStmt", expr: receiver, loc };
+  return built.kind === "seqExpr"
+    ? { ...built, stmts: [position, ...built.stmts] }
+    : { kind: "seqExpr", stmts: [position], result: built, type: built.type, loc };
+}
+
+export function lowerEventEmitterAsyncResourceProperty(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (access.questionDotToken) return null;
+  const name = access.name.text;
+  if (name !== "asyncId" && name !== "triggerAsyncId" && name !== "asyncResource") return null;
+  if (!isBuiltinClassInstance(lowerer, access.expression, "EventEmitterAsyncResource")) return null;
+  if (!lowerer.isStdlibMember(access)) return null;
+  const loc = locOf(access);
+  const resource = eventEmitterAsyncResourceValue(lowerer, access.expression, loc);
+  if (name === "asyncResource") return resource;
+  return {
+    kind: "libCall",
+    fn: name === "asyncId" ? "ar.asyncId" : "ar.triggerAsyncId",
+    args: [resource],
+    type: F64,
+    loc,
+  };
+}
+
+export function lowerEventEmitterReferencingResourceProperty(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (access.questionDotToken) return null;
+  if (access.name.text !== "eventEmitter") return null;
+  if (!isBuiltinClassInstance(lowerer, access.expression, "EventEmitterReferencingAsyncResource"))
+    return null;
+  if (!lowerer.isStdlibMember(access)) return null;
+  const loc = locOf(access);
+  return {
+    kind: "dynCheck",
+    value: {
+      kind: "dynKeyGet",
+      value: lowerer.lowerExpr(access.expression),
+      key: { kind: "strLit", value: "eventEmitter", type: STRING, loc },
+      type: DYN,
+      loc,
+    },
+    type: { kind: "object", className: RUNTIME_EMITTER_CLASS },
+    loc,
+  };
+}
+
+export function lowerEventEmitterAsyncResourceMethodCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (call.questionDotToken || access.questionDotToken) return null;
+  if (access.name.text !== "emitDestroy") return null;
+  if (!isBuiltinClassInstance(lowerer, access.expression, "EventEmitterAsyncResource")) return null;
+  if (!lowerer.isStdlibMember(access)) return null;
+  const loc = locOf(call);
+  const resource = eventEmitterAsyncResourceValue(lowerer, access.expression, loc);
+  return withIgnoredArguments(lowerer, [resource], call.arguments.nodes, ([staged]): IrExpr => ({
+    kind: "seqExpr",
+    stmts: [
+      {
+        kind: "exprStmt",
+        expr: { kind: "libCall", fn: "ar.emitDestroy", args: [staged!], type: DYN, loc },
+        loc,
+      },
+    ],
+    result: { kind: "libCall", fn: "console.noop", args: [], type: VOID, loc },
+    type: VOID,
+    loc,
+  }));
 }

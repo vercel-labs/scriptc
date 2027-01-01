@@ -11,6 +11,12 @@ const srcDir = join(testDir, "../src");
 const mbedtls = join(testDir, "../vendor/mbedtls");
 const quickjs = join(testDir, "../vendor/quickjs-ng");
 const crlFixture = join(testDir, "../../../tests/fixtures/server/certs/crl-clean.pem");
+const certFixture = join(testDir, "../../../tests/fixtures/server/certs/localhost.pem");
+const keyFixture = join(testDir, "../../../tests/fixtures/server/certs/localhost-key.pem");
+const encryptedKeyFixture = join(
+  testDir,
+  "../../../tests/fixtures/server/certs/client-key-encrypted.pem",
+);
 
 const linux = process.platform === "linux";
 
@@ -25,6 +31,8 @@ const linux = process.platform === "linux";
  * tests/harness/library-multi.test.ts uses for its inspect probe. */
 const omittedSources = new Set([
   "scr_tls.c", // included by test_tls_connect_cleanup.c
+  "scr_dyn_proxy.c", // the Proxy build's alternative to scr_json.c (both define its symbols)
+  "scr_tls_hybrid.c", // the option walks reach no key exchange; the test answers its entry points
   "scr_abort.c", // compiles scr_fetch.c's abort surface with it
   "scr_brotli.c",
   "scr_zstd.c",
@@ -107,14 +115,18 @@ test.skipIf(process.platform === "win32")(
   async () => {
     // The unit prints its pass summary to stdout and its per-check failures to
     // stderr; a failing check also exits non-zero, which execFile rejects.
-    const { stdout, stderr } = await execFileAsync(bin, [crlFixture], {
-      env: {
-        ...process.env,
-        ASAN_OPTIONS: process.platform === "linux" ? "detect_leaks=1" : "detect_leaks=0",
-        UBSAN_OPTIONS: "halt_on_error=1",
+    const { stdout, stderr } = await execFileAsync(
+      bin,
+      [crlFixture, certFixture, keyFixture, encryptedKeyFixture],
+      {
+        env: {
+          ...process.env,
+          ASAN_OPTIONS: process.platform === "linux" ? "detect_leaks=1" : "detect_leaks=0",
+          UBSAN_OPTIONS: "halt_on_error=1",
+        },
+        timeout: 120_000,
       },
-      timeout: 120_000,
-    });
+    );
     expect(stderr).not.toContain("FAIL:");
     expect(stdout.trim().split("\n").pop()).toMatch(/^(\d+)\/\1 cases passed$/);
   },

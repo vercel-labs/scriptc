@@ -20,6 +20,8 @@ const GATED_SOURCES = [
   "scr_net.c",
   "scr_idna.c",
   "scr_regex.c",
+  "scr_inspect.c",
+  "scr_util_style.c",
   "scr_async_dyn.c",
   "scr_events.c",
   "scr_dyn_handle.c",

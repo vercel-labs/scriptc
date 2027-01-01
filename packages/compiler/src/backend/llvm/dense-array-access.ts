@@ -39,6 +39,18 @@ import { integerOrNaNIndex } from "./wrapping-sums.js";
 
 const SCR_ARR_VALUE = 1;
 
+/** Convert an array index to double for a cold runtime fallback call.
+ * Plain f64 indices pass through unchanged; native i64/u64 indices convert
+ * only inside the cold path, preserving exactness for every canonical array
+ * index [0, 2^32 - 2] and non-canonicality outside it. */
+export function indexAsDouble(host: LlvmEmitterContext, index: LlValue): string {
+  if (index.type.kind !== "i64" && index.type.kind !== "u64") return index.name;
+  const t = host.B.tmp();
+  const op = index.type.kind === "i64" ? "sitofp" : "uitofp";
+  host.B.line(`${t} = ${op} i64 ${index.name} to double`);
+  return t;
+}
+
 /** Whether the array at `array` has state bytes, as an i1. `spare` changes
  * only in runtime calls, so its loads take their own alias tag. */
 export function emitArrayHasStates(host: LlvmEmitterContext, array: string): string {
@@ -130,6 +142,11 @@ function emitDenseGuard(
       integral = B.tmp();
       B.line(`${integral} = and i1 ${nanIndex.ordered}, ${inRange}`);
     }
+  } else if (proven) {
+    // Proven dense index (loop-versioned or checked-fact asserted): guaranteed
+    // to be a canonical integer in [0, filled), so omit the double round-trip.
+    wide = B.tmp();
+    B.line(`${wide} = fptosi double ${index.name} to i64`);
   } else {
     // freeze keeps NaN/out-of-range conversions from producing poison; the
     // exact round-trip comparison then rejects every value that is not an
@@ -418,7 +435,8 @@ export function emitDenseArrayRead(
   host.declare(`declare ${ret} @${getter}(ptr, double)`);
   if (acc === "ref" && retain && !isRefCounted(element)) {
     const t = B.tmp();
-    B.line(`${t} = call ${ty} @${getter}(ptr ${array}, double ${index.name})`);
+    B.line(`${t} = call ${ty} @${getter}(ptr ${array}, double ${indexAsDouble(host, index)})`);
+    host.guardRetargetedElem(t, element);
     return { value: t, int32: null };
   }
   const slow = B.newLabel("arr.get.slow"),
@@ -451,7 +469,7 @@ export function emitDenseArrayRead(
   const ptr = valuePointer(host, guard, kind);
   let fast: string;
   let fastInt: string | null = null;
-  const fastLabel = valueLabel;
+  let fastLabel = valueLabel;
   if (acc === "f64") {
     fast = B.tmp();
     B.line(`${fast} = load double, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
@@ -478,7 +496,11 @@ export function emitDenseArrayRead(
     } else {
       B.line(`${raw} = load ptr, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
     }
+    // A slot of an array a union view shares (arrayRetype) may hold another
+    // arm or NULL: checked before the element type's retain runs on it.
+    host.guardRetargetedElem(raw, element);
     fast = retain ? host.retainFrame(raw, element) : raw;
+    fastLabel = B.currentLabel();
   }
   B.br(join);
   B.startBlock(slow);
@@ -488,9 +510,14 @@ export function emitDenseArrayRead(
     (acc === "ref" && retain) || (getter === "scr_arr_get_number" && host.mayHoldForeign(element))
       ? " cold"
       : READ_FALLBACK;
-  B.line(`${slowValue} = call ${ty} @${getter}(ptr ${array}, double ${index.name})${attrs}`);
+  B.line(
+    `${slowValue} = call ${ty} @${getter}(ptr ${array}, double ${indexAsDouble(host, index)})${attrs}`,
+  );
+  // The getter retains through the array's own element ops, which serve
+  // every arm; the value is checked before it becomes the narrow type.
+  if (acc === "ref") host.guardRetargetedElem(slowValue, element);
   let slowInt: string | null = null;
-  let slowLabel = slow;
+  let slowLabel = B.currentLabel();
   if (fastInt !== null && inexact !== undefined) {
     // An int32 that is not -0, or the inexact branch.
     host.declare("declare i32 @llvm.fptosi.sat.i32.f64(double)");
@@ -611,7 +638,9 @@ export function emitDenseArrayState(
   B.br(join);
   B.startBlock(slow);
   const slowValue = B.tmp();
-  B.line(`${slowValue} = call ${ty} @${fn}(ptr ${array}, double ${index.name})${READ_FALLBACK}`);
+  B.line(
+    `${slowValue} = call ${ty} @${fn}(ptr ${array}, double ${indexAsDouble(host, index)})${READ_FALLBACK}`,
+  );
   B.br(join);
   B.startBlock(join);
   const result = B.tmp();
@@ -646,7 +675,9 @@ export function emitDenseArraySet(
   const setter = `scr_arr_set_${runtimeAccess(acc)}`;
   host.declare(`declare void @${setter}(ptr, double, ${acc === "bool" ? "i1 zeroext" : ty})`);
   const call = (attrs: string): void =>
-    B.line(`call void @${setter}(ptr ${array}, double ${index.name}, ${ty} ${value})${attrs}`);
+    B.line(
+      `call void @${setter}(ptr ${array}, double ${indexAsDouble(host, index)}, ${ty} ${value})${attrs}`,
+    );
   if (acc === "ref" && !isRefCounted(element)) {
     call("");
     return;

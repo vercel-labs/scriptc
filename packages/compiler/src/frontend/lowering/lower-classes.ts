@@ -7,6 +7,7 @@ import { lowerWrapperNew } from "./primitive-wrappers.js";
 import {
   lowerAsyncLocalStorageOptions,
   lowerAsyncResourceConstruction,
+  lowerEventEmitterAsyncResourceConstruction,
 } from "./builtins/async-context.js";
 import { shapeOverlayAnnotated } from "../shape-inference/index.js";
 import {
@@ -148,7 +149,12 @@ import {
   generatorParamsBindAtCall,
   type ParamShape,
 } from "./call-signatures.js";
-import { completeCallArgs, omittedArgFor, withTrailingEffects } from "./call-arguments.js";
+import {
+  completeCallArgs,
+  dynArgumentPack,
+  omittedArgFor,
+  withTrailingEffects,
+} from "./call-arguments.js";
 import {
   checkerTypeDescription,
   isGenericCallableMemberType,
@@ -244,6 +250,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
+  isInspectCustomAccess,
   symbolFieldDisplayName,
   type ClassSymbolIdentity,
 } from "./symbol-fields.js";
@@ -307,6 +314,7 @@ import {
 import {
   initializeRuntimeStatics,
   hasRuntimeStatics,
+  classValueStaticReadsLiveTable,
   runtimeStaticDefines,
 } from "./class-runtime-statics.js";
 import {
@@ -315,6 +323,11 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
+import {
+  staticFieldReadValue,
+  staticOwnOwners,
+  staticOwnUpdatesBelow,
+} from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -960,6 +973,11 @@ export interface ClassInfo {
   def: IrClassDef;
   expressionInitializationEmitted?: true;
   runtimeStatics?: readonly ts.ClassElement[];
+  /** Reflection (`Object.assign`, `Object.defineProperty`,
+   * `Reflect.deleteProperty`) replaces or deletes the class object's static
+   * entries at run time, directly or through an alias of the class: a
+   * static read or call must ask the table, never a collected method. */
+  reflectiveStatics?: true;
   /** The class declares its own static `Symbol.hasInstance` member:
    * `instanceof` asks the hook before OrdinaryHasInstance. */
   hasInstanceHook?: true;
@@ -1535,6 +1553,8 @@ export const RUNTIME_ERROR_PREFIX_FIELDS: readonly { name: string; type: IrType 
   // layout must mirror the header exactly: a subclass's first field lands
   // on this byte, so a bool field would otherwise set it.
   { name: "%errnoUndefined", type: BOOL },
+  { name: "%urlInput", type: STRING },
+  { name: "%urlBase", type: STRING },
 ];
 
 /** The builtin Error hierarchy
@@ -2119,18 +2139,30 @@ export function builtinEmitterInfoOf(
     return null;
   }
   if (ts.symbolName(symbol) !== "EventEmitter") return null;
-  const declared = symbol.declarations.some((d) => {
-    if (!ts.isClassDeclaration(d) && !ts.isInterfaceDeclaration(d)) return false;
-    let node: ts.Node | undefined = d.parent;
-    while (node) {
-      if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
-        return node.name.text === "events" || node.name.text === "node:events";
-      }
-      node = node.parent;
-    }
-    return false;
-  });
+  const declared = symbol.declarations.some(
+    (d) => (ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) && declaredInEventsModule(d),
+  );
   return declared ? (lowerer.classes.get(RUNTIME_EMITTER_CLASS) ?? null) : null;
+}
+
+function declaredInEventsModule(declaration: ts.Declaration): boolean {
+  let node: ts.Node | undefined = declaration.parent;
+  while (node) {
+    if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      return node.name.text === "events" || node.name.text === "node:events";
+    }
+    node = node.parent;
+  }
+  return false;
+}
+
+export function isEventEmitterAsyncResourceSymbol(
+  lowerer: Lowerer,
+  symbol: ts.Symbol | null | undefined,
+): boolean {
+  if (!symbol || !lowerer.isStdlibSymbol(symbol)) return false;
+  if (ts.symbolName(symbol) !== "EventEmitterAsyncResource") return false;
+  return symbol.declarations.some((d) => ts.isClassDeclaration(d) && declaredInEventsModule(d));
 }
 
 /** The builtin error ClassInfo a VALUE symbol refers to (`new Error`,
@@ -3145,6 +3177,12 @@ export function collectClassShapeInner(
           base = globalError;
           continue;
         }
+        if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+          lowerer.unsupported(
+            "SC1090",
+            t,
+            "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+          );
         const emitterBase = lowerer.builtinEmitterInfoOf(resolved);
         const streamBaseNs = builtinStreamInfoOf(lowerer, resolved);
         if (emitterBase || streamBaseNs) {
@@ -3395,6 +3433,12 @@ export function collectClassShapeInner(
           "extending SuppressedError (extend Error and keep error and suppressed in fields)",
         );
       }
+      if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+        lowerer.unsupported(
+          "SC1090",
+          t,
+          "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+        );
       const named =
         (symbol && lowerer.classBySymbol.get(symbol)) ??
         lowerer.builtinErrorInfoOf(symbol) ??
@@ -3589,12 +3633,36 @@ export function collectClassShapeInner(
     const staticBlocks: ts.ClassStaticBlockDeclaration[] = [];
     const runtimeStatics: ts.ClassElement[] = [];
     const runtimePrototypeMembers: ts.ClassElement[] = [];
+    // A symbol-keyed static is an own property of the class object under its
+    // symbol, which the native static storage cannot answer reflectively:
+    // `Object.getOwnPropertySymbols`, `Reflect.get`, `in` and a copy of the
+    // class value all read the class object's property table. Joining the
+    // runtime-statics path puts every static in that table, so the symbol
+    // entries carry the same descriptors Node defines.
+    const hasSymbolStatic = decl.members.nodes.some((member) => {
+      const name = (member as { name?: ts.PropertyName }).name;
+      return (
+        name !== undefined &&
+        ts.isComputedPropertyName(name) &&
+        ts
+          .getModifiers(member)
+          ?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) === true &&
+        classSymbolKeyOf(lowerer, name.expression) !== null
+      );
+    });
+    // A class whose statics reflection replaces or deletes at run time
+    // (`Object.defineProperty`, `Object.assign`, `Reflect.deleteProperty`,
+    // through the class name or any alias of it): every static entry can
+    // change after its statement ran, so calls must read the class object's
+    // table instead of the collected method.
+    const reflectsStatics = definedThroughReflection(lowerer, decl);
     // Public JS accessors need live constructor descriptors, including
     // receiver-sensitive getters and setters inherited by subclasses.
     const checkedStatics =
       isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
       ((base && hasRuntimeStatics(base)) ||
-        definedThroughReflection(lowerer, decl) ||
+        reflectsStatics ||
+        hasSymbolStatic ||
         decl.members.nodes.some(
           (member) =>
             ts.isAccessor(member) &&
@@ -3706,15 +3774,27 @@ export function collectClassShapeInner(
         });
       }
     };
+    // A class whose base class object carries a static property table must
+    // put its OWN statics in one too: a dynamic read or call on the class
+    // value resolves the property through that table, and JavaScript's
+    // nearest declaration (a function-valued field overriding an inherited
+    // symbol-keyed method, for one) only exists there. A class that carries
+    // a `Symbol.hasInstance` hook has a class object too, so its other
+    // statics must be there for reflection and dynamic access.
+    const hasInstanceHooks = staticHasInstanceHookMembers(lowerer, decl);
+    const inheritedTable = base !== null && hasRuntimeStatics(base);
+    const tableStatics = checkedStatics || inheritedTable || hasInstanceHooks.length > 0;
     for (const member of decl.members.nodes) {
       if (
-        (perEvaluationClass(decl) || checkedStatics) &&
+        (perEvaluationClass(decl) || tableStatics) &&
         // A MIXIN instantiation is one immortal class object per call
         // site, and its static members keep their native storage (the
         // call-statement position emits them — lower-mixins.ts). Only a
         // class value built per evaluation needs its statics in the
         // property table that evaluation builds.
         (isJsSourceFile(ts.getSourceFileOfNode(decl)) ||
+          inheritedTable ||
+          hasInstanceHooks.length > 0 ||
           (perEvaluationClass(decl) &&
             (mixin !== undefined ? ts.isMethodDeclaration(member) : true))) &&
         // A `declare` static member is erased at run time: it defines no
@@ -3737,7 +3817,7 @@ export function collectClassShapeInner(
         // also stays in runtimeStatics, so its initializer runs in source
         // order with the constructor's other initializers.
         const privateStatic =
-          checkedStatics &&
+          tableStatics &&
           !perEvaluationClass(decl) &&
           (member as { name?: ts.PropertyName }).name !== undefined &&
           ts.isPrivateIdentifier((member as { name: ts.PropertyName }).name);
@@ -6334,13 +6414,13 @@ export function collectClassShapeInner(
     // VALUE carries it, so the member joins the runtime property table
     // (initializeRuntimeStatics). Only the hook members are added; every
     // other static keeps its current representation.
-    const hasInstanceHooks = staticHasInstanceHookMembers(lowerer, decl);
     for (const member of hasInstanceHooks) {
       if (!runtimeStatics.includes(member)) runtimeStatics.push(member);
     }
     const info: ClassInfo = {
       ...(hasInstanceHooks.length ? { hasInstanceHook: true as const } : {}),
-      ...(runtimeStatics.length || checkedStatics ? { runtimeStatics } : {}),
+      ...(reflectsStatics ? { reflectiveStatics: true as const } : {}),
+      ...(runtimeStatics.length || tableStatics ? { runtimeStatics } : {}),
       ...(runtimePrototypeMembers.length ? { runtimePrototypeMembers } : {}),
       def: {
         name: className,
@@ -8439,7 +8519,13 @@ export function lowerStaticSuperRead(
   }
   const found = accessor ? null : findStaticOn(lowerer, context.base, name);
   if (found?.field !== undefined)
-    return { kind: "varRef", localId: found.field.globalId, type: found.field.type, loc };
+    return staticFieldReadValue(
+      lowerer,
+      context.base,
+      name,
+      { declarer: found.declarer, field: found.field },
+      loc,
+    );
   lowerer.unsupported(
     "SC1090",
     expr,
@@ -8969,12 +9055,15 @@ export function lowerClassStaticRead(
     lowerer.noLowering(`Date.${name} read through a class that extends Date`, site);
   // A statically known member that the class value's table does not carry
   // (a class whose only runtime static is its `Symbol.hasInstance` hook)
-  // reads its own storage, as it would without the hook.
+  // reads its own storage, as it would without the hook. Reflection on the
+  // class or a subclass replaces any static, fields included: the table is
+  // the live answer then.
+  const reflective = classValueStaticReadsLiveTable(lowerer, info, found?.declarer ?? null);
   if (
     hasRuntimeStatics(info) &&
-    !found?.field &&
+    (!found?.field || reflective) &&
     !name.startsWith("#") &&
-    (!found || runtimeStaticDefines(lowerer, info, name))
+    (!found || runtimeStaticDefines(lowerer, info, name) || reflective)
   )
     return {
       kind: "dynKeyGet",
@@ -9000,12 +9089,13 @@ export function lowerClassStaticRead(
     if (viaGetter) return viaGetter;
   }
   if (found?.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      name,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     // A widened field holds the value the program wrote, which the
     // annotation does not describe; narrowing to the annotation would
     // convert it back.
@@ -10206,23 +10296,65 @@ function staticCallOn(
   const staticMember = findStaticOn(lowerer, info, access.name.text);
   // A statically known member that the class value's table does not carry
   // (a class whose only runtime static is its `Symbol.hasInstance` hook)
-  // calls its own function, as it would without the hook.
+  // calls its own function, as it would without the hook. Reflection on the
+  // class or a subclass replaces any static entry, fields included, so the
+  // call asks the table then.
+  const reflective = classValueStaticReadsLiveTable(lowerer, info, staticMember?.declarer ?? null);
   if (
     (hasRuntimeStatics(info) &&
       !access.name.text.startsWith("#") &&
-      !staticMember?.field &&
-      (!staticMember || runtimeStaticDefines(lowerer, info, access.name.text))) ||
+      (!staticMember?.field || reflective) &&
+      (!staticMember || runtimeStaticDefines(lowerer, info, access.name.text) || reflective)) ||
+    (reflective && !access.name.text.startsWith("#")) ||
     (info.callableBase && !staticMember && !findGenericStaticOn(lowerer, info, access.name.text))
-  )
+  ) {
+    const recv = lowerer.lowerExprExpecting(access.expression, DYN);
+    if (!call.arguments.nodes.some(ts.isSpreadElement))
+      return {
+        kind: "dynInvoke",
+        recv,
+        method: access.name.text,
+        calleeName: ts.getTextOfNode(access),
+        args: call.arguments.nodes.map((argument) => lowerer.lowerExprExpecting(argument, DYN)),
+        type: DYN,
+        loc,
+      };
+    // A runtime-length spread on a class value: get the method from the
+    // class object's table at its own position, build the flattened argument
+    // pack, then Reflect.apply it with the class value as receiver — JS's
+    // GetV-then-Call order and its receiver.
+    const recvLocal = lowerer.declareHiddenLocal("%staticRecv", DYN);
+    const calleeLocal = lowerer.declareHiddenLocal("%staticCallee", DYN);
+    const packed = dynArgumentPack(lowerer, call.arguments.nodes, loc);
     return {
-      kind: "dynInvoke",
-      recv: lowerer.lowerExprExpecting(access.expression, DYN),
-      method: access.name.text,
-      calleeName: ts.getTextOfNode(access),
-      args: call.arguments.nodes.map((argument) => lowerer.lowerExprExpecting(argument, DYN)),
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: recvLocal.id, init: recv, loc },
+        {
+          kind: "varDecl",
+          localId: calleeLocal.id,
+          init: {
+            kind: "dynKeyGet",
+            value: varRef(recvLocal.id, DYN, loc),
+            key: { kind: "strLit", value: access.name.text, type: STRING, loc },
+            type: DYN,
+            loc,
+          },
+          loc,
+        },
+        ...packed.stmts,
+      ],
+      result: {
+        kind: "libCall",
+        fn: "dyn.reflectApply",
+        args: [varRef(calleeLocal.id, DYN, loc), varRef(recvLocal.id, DYN, loc), packed.pack()],
+        type: DYN,
+        loc,
+      },
       type: DYN,
       loc,
     };
+  }
   // #private statics: through-a-VALUE receiver the call devirtualizes
   // exactly when the value can only BE the declaring class
   // (classValueIsExactlyOwn — a slot that could hold a descendant at
@@ -10480,7 +10612,11 @@ function directRuntimeStaticCall(
   if (throughValue || name.startsWith("#")) return null;
   let declarer: ClassInfo | null = null;
   let member: ts.MethodDeclaration | null = null;
+  let throughReflective = false;
   for (let c: ClassInfo | null = info; c; c = c.base) {
+    // Any class between the receiver and the collected member can gain an
+    // own property for the name by reflection (`Object.assign(D, ...)`).
+    if (c.reflectiveStatics) throughReflective = true;
     if (hasOwnStatic(c, name)) return null;
     // A computed name defines the key it folds to, so `static ['m']` in
     // this class answers for `m` and hides the inherited method.
@@ -10496,6 +10632,9 @@ function directRuntimeStaticCall(
     }
   }
   if (!declarer || !member || !declarer.decl) return null;
+  // Reflection can replace this table entry after the statement ran: the
+  // call must read the class object's table, not the collected method.
+  if (throughReflective) return null;
   if (member.asteriskToken || member.typeParameters?.nodes) return null;
   if (member.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword))
     return null;
@@ -10760,13 +10899,20 @@ export function lowerClassValueProperty(
   const storedMember = info ? findStaticOn(lowerer, info, member) : undefined;
   // A statically known member that the class value's table does not carry
   // (a class whose only runtime static is its `Symbol.hasInstance` hook)
-  // reads its own storage, as it would without the hook.
+  // reads its own storage, as it would without the hook. Reflection on a
+  // class the value may hold replaces any static entry, fields included: the
+  // table is the live answer then, for this class value and for a subclass of
+  // it that the slot's type admits.
+  const reflective = info
+    ? classValueStaticReadsLiveTable(lowerer, info, storedMember?.declarer ?? null)
+    : false;
   if (
     info &&
     !privateName &&
     ((hasRuntimeStatics(info) &&
-      !storedMember?.field &&
-      (!storedMember || runtimeStaticDefines(lowerer, info, member))) ||
+      (!storedMember?.field || reflective) &&
+      (!storedMember || runtimeStaticDefines(lowerer, info, member) || reflective)) ||
+      reflective ||
       (info.callableBase && !storedMember))
   )
     return {
@@ -10782,12 +10928,42 @@ export function lowerClassValueProperty(
   // values all carry a complete table qualifies — everywhere else the
   // checks below keep their diagnostics rather than answer `undefined` for
   // a member the table does not hold.
+  const anyTyped =
+    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  const staticClassName = ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword;
+  if (
+    info &&
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    (staticOwnUpdatesBelow(lowerer, info, member) ||
+      (!staticClassName &&
+        staticOwnOwners(lowerer, info, storedMember.declarer, member).length > 0))
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+    );
+  }
   if (
     info &&
     !privateName &&
-    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
-    classStaticsSubtreeReadable(lowerer, info)
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    !staticShadowBelow(info, member) &&
+    staticClassName
   )
+    return lowerer.coerceToExpected(
+      staticFieldReadValue(
+        lowerer,
+        info,
+        member,
+        { declarer: storedMember.declarer, field: storedMember.field },
+        loc,
+      ),
+      DYN,
+    );
+  if (info && !privateName && anyTyped && classStaticsSubtreeReadable(lowerer, info))
     return {
       kind: "dynKeyGet",
       value: lowerer.lowerExprExpecting(expr.expression, DYN),
@@ -10902,12 +11078,20 @@ export function lowerClassValueProperty(
     );
   }
   if (found.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    if (staticOwnUpdatesBelow(lowerer, info, member)) {
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+      );
+    }
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      member,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     return found.field.runtimeOptional ? value : lowerer.maybeNarrow(value, expr);
   }
   return staticMethodValue(lowerer, found.declarer, member, found.method, expr, loc);
@@ -11177,7 +11361,7 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
  * `get:x` and `set:x`). A call on `base`'s class then dispatches on the
  * receiver; devirtualization turns it back into a direct call when no such
  * override is reachable. */
-function localOverrideBelow(
+export function localOverrideBelow(
   lowerer: Lowerer,
   base: ts.Node,
   name: string,
@@ -11201,8 +11385,9 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          (name === INSPECT_CUSTOM_MEMBER
+            ? ts.isComputedPropertyName(m.name) && isInspectCustomAccess(lowerer, m.name.expression)
+            : (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) && m.name.text === member) &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
   );
@@ -15014,6 +15199,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
       memberSym && memberSym.flags & ts.SymbolFlags.Alias
         ? lowerer.checker.getAliasedSymbol(memberSym)
         : memberSym;
+    if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(resolved);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {
@@ -15399,6 +15586,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     // `new EventEmitter()`: the runtime-provided emitter constructs
     // through one libCall. Zero arguments — the options bag
     // (@types/node's captureRejections) has no lowering.
+    if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(symbol);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {
@@ -16997,38 +17186,238 @@ function x509RecordHelper(
  * then needs a live own-property table. */
 function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
   const name = decl.name;
-  const sf = ts.getSourceFileOfNode(decl);
-  if (
-    name === undefined ||
-    (!ts.sourceTextIncludes(sf, "definePropert") && !ts.sourceTextIncludes(sf, "deleteProperty"))
-  )
-    return false;
+  if (name === undefined) return false;
+  const targets = reflectedClassTargets(lowerer);
+  if (targets.unjudged) return true;
+  if (targets.types.size === 0) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(name);
   if (symbol === undefined) return false;
-  let found = false;
-  ts.walkPreorder(sf, (node) => {
-    if (found) return "stop";
-    if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      (((node.expression.name.text === "defineProperty" ||
-        node.expression.name.text === "defineProperties") &&
-        lowerer.stdlibGlobalMember(node.expression, "Object") !== null) ||
-        (node.expression.name.text === "deleteProperty" &&
-          lowerer.stdlibGlobalMember(node.expression, "Reflect") !== null))
-    ) {
-      const target = node.arguments.nodes[0];
-      if (
-        target !== undefined &&
-        ts.isIdentifier(target) &&
-        target.text === name.text &&
-        lowerer.checker.getSymbolAtLocation(target) === symbol
-      )
-        found = true;
+  // A mutation makes the class's table live whatever name it uses, and from
+  // whatever file it runs: the class identifier, an import of it, an alias
+  // (`const Alias = C`), or a binding the checker types as the same
+  // constructor (`typeof C`).
+  return targets.types.has(lowerer.checker.getTypeAtLocation(name)) || targets.symbols.has(symbol);
+}
+
+/** Every class value the program hands to `Object.assign`,
+ *  `Object.defineProperty`, `Object.defineProperties` or
+ *  `Reflect.deleteProperty`, by the checker's type for it and by every symbol
+ *  an alias chain runs through.
+ *
+ * The question is about a class value, not about a file: a wrapper installed
+ * in another module (`Object.assign(imported, { ... })`) mutates the same
+ * class object, and a direct call that skipped the table would keep reading
+ * the collected method. One pass over the program's own sources answers it,
+ * memoized on the lowering pass. */
+export function reflectedClassTargets(lowerer: Lowerer): {
+  types: Set<ts.Type>;
+  symbols: Set<ts.Symbol>;
+  /** A target the checker types as `any` or `unknown`: the program reflects
+   * on a value the compiler cannot name, so every class keeps a live table. */
+  unjudged: boolean;
+} {
+  const cached = lowerer.reflectedClassTargets;
+  if (cached !== null) return cached;
+  const types = new Set<ts.Type>();
+  const symbols = new Set<ts.Symbol>();
+  let unjudged = false;
+  /** The next link of a symbol's const-alias chain, worked out once per symbol.
+   * The checker resolves an alias and finds the const's declaration, and two
+   * targets whose chains share a tail — the usual shape, one class reached
+   * through a chain of aliases — asked for those links again for every target,
+   * which made a program of N aliased targets cost N² checker calls. */
+  const aliasNext = new Map<ts.Symbol, ts.Symbol | null>();
+  const aliasStep = (sym: ts.Symbol): ts.Symbol | null => {
+    const cached = aliasNext.get(sym);
+    if (cached !== undefined) return cached;
+    reflectedAliasSteps++;
+    let next = sym;
+    if ((next.flags & ts.SymbolFlags.Alias) !== 0) next = lowerer.checker.getAliasedSymbol(next);
+    /* The symbol an alias names is part of the chain: the class value is the
+     * import, its target and every const between. */
+    if (next !== sym) {
+      aliasNext.set(sym, next);
+      return next;
     }
-    return undefined;
-  });
-  return found;
+    const alias = next.declarations?.find(
+      (d): d is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(d) && d.initializer !== undefined,
+    );
+    if (alias === undefined || alias.initializer === undefined) {
+      aliasNext.set(sym, null);
+      return null;
+    }
+    let init = alias.initializer;
+    while (
+      ts.isParenthesizedExpression(init) ||
+      ts.isAsExpression(init) ||
+      ts.isNonNullExpression(init) ||
+      ts.isSatisfiesExpression(init) ||
+      ts.isTypeAssertion(init)
+    )
+      init = init.expression;
+    const resolved = ts.isIdentifier(init)
+      ? (lowerer.checker.getSymbolAtLocation(init) ?? null)
+      : null;
+    aliasNext.set(sym, resolved);
+    return resolved;
+  };
+  /** The symbols this census has added with their chain, because every alias a
+   * target's chain runs through is a target of its own in the usual shape:
+   * one `Object.assign` per link. Walking each target's chain from its start
+   * re-visits the tail below it once per target — N²/2 links for a chain of N
+   * — so the walk stops at the first symbol it has already added whole. */
+  const chainAdded = new Set<ts.Symbol>();
+  /** Adds every symbol a target's const-alias chain runs through, each alias
+   * once however many targets share it. */
+  const addAliasChain = (start: ts.Symbol): void => {
+    for (let sym: ts.Symbol | null = start; sym !== null; sym = aliasStep(sym)) {
+      if (chainAdded.has(sym)) return;
+      reflectedAliasLinks++;
+      chainAdded.add(sym);
+      symbols.add(sym);
+    }
+  };
+  const record = (target: ts.Expression | undefined): void => {
+    if (target === undefined) return;
+    let t = target;
+    while (
+      ts.isParenthesizedExpression(t) ||
+      ts.isAsExpression(t) ||
+      ts.isNonNullExpression(t) ||
+      ts.isSatisfiesExpression(t) ||
+      ts.isTypeAssertion(t)
+    )
+      t = t.expression;
+    /* The wrapper receives one of the values the expression can answer. A comma
+     * answer is its right operand, a conditional answer is either branch, and a
+     * logical one is either side: the class value the wrapper mutates is among
+     * them, so every one joins the census. Reading only the expression's own
+     * type missed all of these — `Object.assign(flag ? A : B, { check })` left
+     * both classes unmarked, and their static calls stayed direct to the
+     * collected method past the wrapper. */
+    if (ts.isBinaryExpression(t) && t.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      record(t.right);
+      return;
+    }
+    if (ts.isConditionalExpression(t)) {
+      record(t.whenTrue);
+      record(t.whenFalse);
+      return;
+    }
+    if (
+      ts.isBinaryExpression(t) &&
+      (t.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        t.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        t.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      record(t.left);
+      record(t.right);
+      return;
+    }
+    /* A call that answers a constructor is the same class value as the class
+     * itself: `Object.assign(makeService(), { check })` wraps the class the
+     * call returns, and an ordinary static call on any expression of that type
+     * has to read the table. The call's type is the constructor it answers. */
+    if (ts.isCallExpression(t)) {
+      const type = lowerer.checker.getTypeAtLocation(t);
+      types.add(type);
+      if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) unjudged = true;
+      // The type a call answers is not always the object a class's own
+      // binding answers, so match by the class symbol too: a constructor type
+      // carries its class's symbol, and the call site is the same class value.
+      if (
+        (type.flags & ts.TypeFlags.Object) !== 0 &&
+        lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0
+      ) {
+        const symbol = type.getSymbol();
+        if (symbol !== undefined) symbols.add(symbol);
+        /* A structural constructor — a function declared to answer
+         * `new () => Service` — carries the signature's symbol, not the
+         * class's, so the class value it yields was missed and its statics kept
+         * reading the collected fields: the wrapper the program installed
+         * through Object.assign was bypassed. The class is named by what the
+         * construct signature answers, which is what the type mapping reads: a
+         * `prototype` member's annotation may name anything at all (an
+         * unrelated empty class, `object`), and a census that read the
+         * annotation would mark that class and leave the real one unmarked. A
+         * constructor whose signatures name no class leaves the census unable
+         * to say what the program mutates, and then every class keeps its live
+         * table. */
+        let named = false;
+        for (const signature of lowerer.checker.getConstructSignatures(type)) {
+          const instance = lowerer.checker.getReturnTypeOfSignature(signature).getSymbol();
+          if (instance === undefined) continue;
+          /* Only a symbol that IS a class joins the census. A named interface
+           * used as a record is not one: a factory typed as a structural
+           * constructor over it can answer a real JS class, and counting the
+           * interface as a known class let the ordinary static call read
+           * collected fields and skip the table a program wrapped through
+           * Object.assign. Any other answer leaves the class with its live
+           * table, which is the base's behaviour. */
+          if ((instance.flags & ts.SymbolFlags.Class) !== 0) symbols.add(instance);
+          else unjudged = true;
+          named = true;
+        }
+        if (!named) unjudged = true;
+      }
+      return;
+    }
+    /* A class value reached through a namespace or a static chain
+     * (`ns.Cls`, `ns.Sub.Cls`) is the same class object: the checker answers
+     * the class's own symbol for the property access, so it joins the set the
+     * same way an identifier does. */
+    if (
+      !ts.isIdentifier(t) &&
+      !ts.isPropertyAccessExpression(t) &&
+      !ts.isElementAccessExpression(t)
+    )
+      return;
+    types.add(lowerer.checker.getTypeAtLocation(t));
+    const sym = lowerer.checker.getSymbolAtLocation(t);
+    if (sym !== undefined) addAliasChain(sym);
+  };
+  /* Which file can hold a reflection call is decided from the call's syntax, not
+   * from the file's text. A test for the spelling `Object.assign` skipped every
+   * file that spaced the dot out, put a comment before the member name, or
+   * spelled the member in brackets, and a class wrapped there stayed unmarked:
+   * its static calls read the collected method past the wrapper. The walk visits
+   * each implementation file once, like the other whole-program censuses. */
+  const reflectionCallMember = (callee: ts.Expression): string | null => {
+    let expr: ts.Expression = callee;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    let access: ts.PropertyAccessExpression | ts.ElementAccessExpression;
+    let name: string;
+    let base: ts.Expression;
+    if (ts.isPropertyAccessExpression(expr)) {
+      access = expr;
+      name = expr.name.text;
+      base = expr.expression;
+    } else if (
+      ts.isElementAccessExpression(expr) &&
+      ts.isStringLiteralLike(expr.argumentExpression)
+    ) {
+      access = expr;
+      name = expr.argumentExpression.text;
+      base = expr.expression;
+    } else return null;
+    if (lowerer.chainBlocked(access)) return null;
+    if (name === "deleteProperty") return lowerer.isStdlibGlobal(base, "Reflect") ? name : null;
+    if (name === "assign" || name === "defineProperty" || name === "defineProperties")
+      return lowerer.isStdlibGlobal(base, "Object") ? name : null;
+    return null;
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isCallExpression(node)) return undefined;
+      if (reflectionCallMember(node.expression) === null) return undefined;
+      record(node.arguments.nodes[0]);
+      return undefined;
+    });
+  }
+  const targets = { types, symbols, unjudged };
+  lowerer.reflectedClassTargets = targets;
+  return targets;
 }
 
 /** The failure group of a class the program declares but did not collect
@@ -17040,4 +17429,29 @@ function rejectedProgramClassGroup(lowerer: Lowerer, symbol: ts.Symbol | null): 
   const decl = symbol.declarations.find((d) => ts.isClassDeclaration(d) || ts.isClassExpression(d));
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
   return declarationGroupKey(symbol);
+}
+
+/** The const-alias links the reflection census resolved with the checker since
+ * the last read. A chain shared by many targets is resolved once, so a program
+ * with N aliased targets costs N links, not N². A scaling test reads this. */
+let reflectedAliasSteps = 0;
+
+/** The alias links the census walked since the last read. Walking each target's
+ * chain from its start re-visits the tail below it — N²/2 links for a chain of
+ * N targets — so each alias is walked once however many targets share it. A
+ * scaling test reads this. */
+let reflectedAliasLinks = 0;
+
+/** The alias links the census resolved with the checker since the last read. */
+export function takeReflectedAliasSteps(): number {
+  const count = reflectedAliasSteps;
+  reflectedAliasSteps = 0;
+  return count;
+}
+
+/** The alias links the census walked since the last read. */
+export function takeReflectedAliasLinks(): number {
+  const count = reflectedAliasLinks;
+  reflectedAliasLinks = 0;
+  return count;
 }

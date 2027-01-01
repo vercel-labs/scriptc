@@ -38,9 +38,9 @@ function outerGeneric<U>(seed: U): string {
 }
 console.log(outerGeneric<number>(1));
 
-// Used as a value inside a function: each call of the enclosing function
-// makes a new function object (`make() !== make()`), and the compiled
-// instances are shared module functions.
+// Used as a value inside a function now COMPILES (no diagnostic here):
+// each call of the enclosing function makes a new function object
+// (`make() !== make()`); tests/corpus/local-generic-arrow-value.ts pins it.
 function make(): (x: number) => number {
   const same = <T>(x: T): T => x;
   return same<number>;
@@ -84,3 +84,12 @@ function branchVar(flag: boolean): number {
   return invoke();
 }
 console.log(branchVar(true));
+
+// A variadic generic binding that ESCAPES keeps its fence: the packed rest
+// array the call sites pass has no fixed signature a stored value can carry,
+// so a read as a value is refused (calls and aliases of it still compile).
+function escapeRest(): { rest: <T>(...xs: T[]) => number } {
+  const rest = <T>(...xs: T[]): number => xs.length;
+  return { rest };
+}
+console.log(escapeRest().rest(1, 2));

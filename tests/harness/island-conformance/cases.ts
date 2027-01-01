@@ -8,11 +8,17 @@
  *   node_modules and already compile without a Node island;
  * - `packages/<program>`: programs over widely used published packages,
  *   pinned in tests/fixtures/island-conformance.
+ *
+ * A package scriptc compiles from its own implementation has no island form:
+ * `--node-island=<name>` is a refusal for it, so the lane gives it no island
+ * way. Its default build, which compiles the package natively, is the whole
+ * test.
  */
 import { existsSync, globSync, readFileSync, statSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { packageShimFor } from "../../../packages/compiler/src/frontend/package-shims.js";
 import { npmCases } from "../npm-cases.js";
 
 export interface ConformanceCase {
@@ -30,7 +36,14 @@ export interface ConformanceCase {
   compareStderr: boolean;
   /** The npm packages the program's own modules import, in source order. */
   packages: string[];
+  /** The packages among `packages` the lane can force into a Node island.
+   * A package scriptc compiles from its own implementation has no island
+   * form, so it is left out and only the default build tests it. */
+  islandPackages: string[];
 }
+
+/** A case before conformanceCases derives its island packages. */
+type BaseConformanceCase = Omit<ConformanceCase, "islandPackages">;
 
 const repoRoot = join(import.meta.dirname, "../../..");
 const fixturesRoot = join(repoRoot, "tests/fixtures");
@@ -105,6 +118,14 @@ export function importedPackages(entry: string): string[] {
   return packages;
 }
 
+/** The packages of `packages` the lane can force into a Node island. scriptc
+ * compiles some packages from its own sources (package-shims.ts), and
+ * `--node-island=<name>` for one of those is a refusal, not a build: the lane
+ * runs only their default way, which compiles the package natively. */
+function islandPackagesFor(entry: string, packages: string[]): string[] {
+  return packages.filter((name) => packageShimFor(entry, name) === null);
+}
+
 /** The two-line directive head of a corpus program. */
 function directives(file: string): string[] {
   return readFileSync(file, "utf8")
@@ -116,8 +137,8 @@ function directives(file: string): string[] {
  * whose directive head asks for anything but an exit status is left to
  * differential.test.ts, which owns those oracles; `@requires-libnode`
  * programs already run their packages in an island. */
-function corpusCases(): ConformanceCase[] {
-  const cases: ConformanceCase[] = [];
+function corpusCases(): BaseConformanceCase[] {
+  const cases: BaseConformanceCase[] = [];
   for (const modules of globSync(join(corpusDir, "*/node_modules")).sort()) {
     const dir = dirname(modules);
     const entry = ["ts", "js", "mjs", "cjs"]
@@ -144,7 +165,7 @@ const PACKAGE_ARGVS: Record<string, string[][]> = {
   "process-argv": [["first", "--flag", "last"], []],
 };
 
-function packageCases(): ConformanceCase[] {
+function packageCases(): BaseConformanceCase[] {
   return globSync(join(packagesRoot, "programs/*.ts"))
     .sort()
     .map((entry) => {
@@ -162,17 +183,24 @@ function packageCases(): ConformanceCase[] {
 }
 
 export function conformanceCases(): ConformanceCase[] {
-  return [
-    ...npmCases(fixturesRoot).map((c) => ({
-      name: `npm/${c.name}`,
-      entry: c.entry,
-      cwd: dirname(c.entry),
-      argvs: c.argvs ?? [[]],
-      nodeArgs: [],
-      compareStderr: c.compareStderr === true,
-      packages: importedPackages(c.entry),
-    })),
+  const cases: BaseConformanceCase[] = [
+    ...npmCases(fixturesRoot).map((c) => {
+      const packages = importedPackages(c.entry);
+      return {
+        name: `npm/${c.name}`,
+        entry: c.entry,
+        cwd: dirname(c.entry),
+        argvs: c.argvs ?? [[]],
+        nodeArgs: [],
+        compareStderr: c.compareStderr === true,
+        packages,
+      };
+    }),
     ...corpusCases(),
     ...packageCases(),
   ];
+  return cases.map((c) => ({
+    ...c,
+    islandPackages: islandPackagesFor(c.entry, c.packages),
+  }));
 }

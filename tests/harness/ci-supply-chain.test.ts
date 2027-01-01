@@ -93,7 +93,7 @@ test("the verifier and the pin file keep LF line endings in every checkout", () 
 test("every download of a toolchain archive is checked against the pin file", () => {
   // A file that fetches from one of these origins must also run the verifier.
   const origins =
-    /github\.com\/llvm\/llvm-project\/releases\/download|nodejs\.org\/dist\/.*\.tar|ziglang\.org\/download|apt\.llvm\.org\/llvm-snapshot\.gpg\.key/;
+    /github\.com\/llvm\/llvm-project\/releases\/download|nodejs\.org\/dist\/.*\.tar|ziglang\.org\/download|apt\.llvm\.org\/llvm-snapshot\.gpg\.key|download\.gnome\.org\/sources\/libxml2/;
   const scripts = ["scripts/sandbox-bootstrap.sh", "scripts/install-zig.sh", "Dockerfile.sandbox"];
   const fetching = [...workflows, ...actions, ...scripts].filter((path) =>
     origins.test(read(path)),
@@ -183,6 +183,22 @@ test("the ICU download cache is keyed by the pins, and an archive it restores is
     vi.unstubAllGlobals();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+// Windows tar.exe does not return when it expands a .tar.xz on a GitHub
+// Windows runner: the libxml2 step that fetched one held its pack job for the
+// job's whole 90-minute timeout without printing anything, and the native
+// package job then failed for the pack artifact that was never uploaded.
+// Windows steps expand archives with 7-Zip in two passes instead.
+test("no Windows step expands an archive with tar.exe", () => {
+  const offenders: string[] = [];
+  for (const path of [...workflows, ...actions]) {
+    for (const [index, line] of read(path).split("\n").entries()) {
+      if (/^\s*#/.test(line)) continue;
+      if (/\btar\.exe\b/.test(line)) offenders.push(`${path}:${index + 1}`);
+    }
+  }
+  expect(offenders).toEqual([]);
 });
 
 test("the verifier accepts the pinned digest and rejects any other file", () => {

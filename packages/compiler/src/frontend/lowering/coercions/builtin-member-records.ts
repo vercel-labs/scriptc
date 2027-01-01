@@ -28,6 +28,7 @@ import type { IrExpr, IrLocal, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js"
 import { strLit, varRef } from "../../../ir/build.js";
 import { typeKey } from "../../type-mapper.js";
 import { keyedHelperName } from "../stable-names.js";
+import { COPY_HELPERS } from "../width-lift.js";
 import { InternalCompilerError } from "../../../errors.js";
 import type { Lowerer } from "../lowerer.js";
 
@@ -169,7 +170,7 @@ export function builtinMemberHelper(
   const key = `builtin-members:${typeKey(source)}:${shapeId}`;
   let name = lowerer.valueHelpers.get(key);
   if (!name) {
-    name = keyedHelperName(lowerer, "%builtin.members", key);
+    name = keyedHelperName(lowerer, COPY_HELPERS.builtinMembers, key);
     lowerer.valueHelpers.set(key, name);
     buildProjection(lowerer, name, source, shapeId, plan, loc);
   }
@@ -202,7 +203,7 @@ function buildProjection(
   const view: IrExpr = varRef("view.0", DYN, loc);
   const fields = plan.map((entry, i) => {
     if (entry.kind === "method" || entry.kind === "optionalMethod") {
-      const fnName = `${name}.${i}`;
+      const fnName = `%builtin.member.invoker${name.slice(COPY_HELPERS.builtinMembers.length)}.${i}`;
       lowerer.liftedFns.push(memberInvoker(lowerer, fnName, entry.name, entry.type, loc));
       lowerer.noteEdge(fnName);
       const closure: IrExpr = {

@@ -3,6 +3,7 @@ import { type IrType, typeKey } from "../../ir/ir.js";
 import { mangleRecordRelease, mangleRecordStruct } from "../mangle.js";
 import type { LibCallExpr, LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { abiValue, callbackType, finishRuntimeCall, ptr } from "./lib-abi.js";
+import { BlockBuilder } from "./blocks.js";
 import { FN_ATTRS } from "./shapes.js";
 import { registerReplay } from "./emit-journal.js";
 
@@ -57,6 +58,22 @@ function lookupAnswer(host: LlvmEmitterContext, answer: IrType & { kind: "func" 
       host.declare(declaration);
     const struct = mangleRecordStruct(addresses.elem.shapeId),
       release = mangleRecordRelease(addresses.elem.shapeId);
+    // The caller's array may be shared with a union array view
+    // (arrayRetype): its record is checked before its fields are read at
+    // this record's offsets (LlEmitter.checkRetargetedElem).
+    let check: string[] = [];
+    let backEdge = "body";
+    if (host.retargetedView(addresses.elem) !== undefined) {
+      const G = new BlockBuilder();
+      host.checkRetargetedElem(G, "%record", addresses.elem);
+      G.br("lookup.checked");
+      check = [
+        "  br label %lookup.check",
+        G.render().replace(/^entry:/, "lookup.check:"),
+        "lookup.checked:",
+      ];
+      backEdge = "lookup.checked";
+    }
     host.resolveThunkDefs.push(
       `define internal void @${symbol}(ptr %self, ptr %error, ptr %addresses) ${FN_ATTRS} {`,
       "entry:",
@@ -77,11 +94,12 @@ function lookupAnswer(host: LlvmEmitterContext, answer: IrType & { kind: "func" 
       `  %ips = call ptr @scr_arr_new(i32 2, ${host.sizeType} %capacity)`,
       "  br label %condition",
       "condition:",
-      "  %index = phi double [ 0.0, %success ], [ %next, %body ]",
+      `  %index = phi double [ 0.0, %success ], [ %next, %${backEdge} ]`,
       "  %more = fcmp olt double %index, %length",
       "  br i1 %more, label %body, label %finish",
       "body:",
       "  %record = call ptr @scr_arr_get_ref(ptr %addresses, double %index)",
+      ...check,
       `  %addressp = getelementptr inbounds %${struct}, ptr %record, i64 0, i32 ${field + host.nullableUnions.fieldBase(addresses.elem.shapeId)}`,
       "  %address = load ptr, ptr %addressp",
       "  %owned.address = call ptr @scr_str_retain_v(ptr %address)",

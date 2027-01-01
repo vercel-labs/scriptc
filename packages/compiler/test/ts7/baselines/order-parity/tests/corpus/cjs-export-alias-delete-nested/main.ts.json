@@ -1,1 +1,7 @@
-{"order":["<repo>/tests/corpus/cjs-export-alias-delete-nested/lib.cjs","<repo>/tests/corpus/cjs-export-alias-delete-nested/main.ts"],"diags":[]}
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-export-alias-delete-nested/lib.cjs",
+  "<repo>/tests/corpus/cjs-export-alias-delete-nested/main.ts"
+ ],
+ "diags": []
+}

@@ -57,9 +57,9 @@ export function configuredTargetPlatform(
 ): string {
   const target = env["SCRIPTC_TARGET"] ?? "";
   if (target === "") return hostPlatform;
-  if (target === "wasm32-wasi") return "wasi";
+  if (target === "wasm32-wasi" || target === "wasm32-wasip2") return "wasi";
   if (target.includes("wasi")) {
-    throw new Error(`unsupported WASI target '${target}' (supported: wasm32-wasi)`);
+    throw new Error(`unsupported WASI target '${target}' (supported: wasm32-wasi, wasm32-wasip2)`);
   }
   // iOS is a darwin-family target: Mach-O objects, ld64 localization,
   // POSIX path/EOL semantics. Android falls to the linux arm below —
@@ -75,6 +75,6 @@ export function configuredTargetPlatform(
   if (target.includes("windows")) return "win32";
   if (target.includes("macos") || target.includes("darwin")) return "darwin";
   throw new Error(
-    `unsupported target '${target}' (supported OS families: linux, windows, macos/darwin, wasm32-wasi)`,
+    `unsupported target '${target}' (supported OS families: linux, windows, macos/darwin, wasm32-wasi, wasm32-wasip2)`,
   );
 }

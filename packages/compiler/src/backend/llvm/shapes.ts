@@ -114,6 +114,12 @@ export interface ShapeHost {
   /** Byte offset from an object pointer back to ScrCycHdr.buf. */
   readonly cycleBufOffset: number;
   declare(decl: string): void;
+  /** Checks, in the builder `B`, an element pointer that a narrow view of an
+   * array read as `elem` (LlEmitter.checkRetargetedElem): a shared array
+   * conversion can leave another union arm in the slot. Answers whether it
+   * emitted a check. Absent when no shared conversion retypes any element
+   * type. */
+  checkArrayElem?: ((B: BlockBuilder, value: string, elem: IrType) => boolean) | undefined;
   /** The kinds whose per-module trace stubs this module must define
    * (traceAdapter records a kind the first time it is named). */
   readonly traceStubs: Set<string>;

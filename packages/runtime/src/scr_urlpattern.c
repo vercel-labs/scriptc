@@ -85,6 +85,13 @@ static void ws_type_error(const char *message) {
   scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
 }
 
+/* The standard's pattern failure: Node's TypeError carries
+ * ERR_INVALID_URL_PATTERN and this fixed message. */
+static void ws_pattern_error(void) {
+  static const char message[] = "Failed to construct URLPattern";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_URL_PATTERN");
+}
+
 static bool ws_is_name_cp(unsigned char c, bool first) {
   if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
   if (c >= '0' && c <= '9') return !first;
@@ -230,7 +237,7 @@ static bool ws_tokenize(ScrStr *input, bool strict, WsTokens *out) {
   ws_tokens_push(out, TK_END, scr_str_new("", 0), n);
   if (failed && strict) {
     ws_tokens_free(out);
-    ws_type_error("Failed to construct URLPattern");
+    ws_pattern_error();
     return false;
   }
   return true;
@@ -418,7 +425,7 @@ static ScrStr *ws_consume_text(WsParser *p) {
 
 static bool ws_consume_required(WsParser *p, int type) {
   if (ws_try_consume(p, type) != NULL) return true;
-  ws_type_error("Failed to construct URLPattern");
+  ws_pattern_error();
   return false;
 }
 
@@ -520,7 +527,7 @@ static bool ws_add_part(WsParser *p, ScrStr *prefix /* owned */, const WsToken *
     if (regexp_value != NULL) scr_str_release(regexp_value);
     scr_str_release(prefix);
     scr_str_release(suffix);
-    ws_type_error("Failed to construct URLPattern");
+    ws_pattern_error();
     return false;
   }
   WsPart part;
@@ -782,7 +789,7 @@ static bool ws_compile(WsComponent *c, ScrStr *text, const char *delimiter, cons
     if (regex == NULL) {
       /* the engine's SyntaxError becomes the standard's TypeError */
       scr_exc_clear();
-      ws_type_error("Failed to construct URLPattern");
+      ws_pattern_error();
       ok = false;
     } else {
       scr_str_release(c->pattern);

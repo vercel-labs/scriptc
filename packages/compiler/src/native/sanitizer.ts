@@ -245,6 +245,7 @@ export function buildSanitizedRuntime(
           directory,
           "-I",
           join(directory, "src"),
+          "-DMLK_CONFIG_NO_RANDOMIZED_API",
           `-DMLK_CONFIG_PARAMETER_SET=${set}`,
           "-DMLK_CONFIG_MULTILEVEL_BUILD",
           `-D${shared}`,

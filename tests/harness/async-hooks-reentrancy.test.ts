@@ -14,76 +14,12 @@
  * SCRIPTC_SAN=1 builds these with ASan + the RC audit like every harness lane,
  * which is what turns the last two into hard failures if they regress.
  */
-import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
-import { compile } from "@scriptc/compiler";
-
-const execFileAsync = promisify(execFile);
-const repoRoot = join(import.meta.dirname, "../..");
-const sanitize = process.env["SCRIPTC_SAN"] === "1";
-
-/** Compiles one program and runs it, tolerating a nonzero exit. */
-async function compileAndRun(
-  name: string,
-  source: string,
-  ext = "cjs",
-): Promise<{
-  stdout: string;
-  stderr: string;
-  exitCode: number;
-}> {
-  const key = createHash("sha256")
-    .update(source)
-    .update(sanitize ? "san" : "plain")
-    .update(ext)
-    .digest("hex")
-    .slice(0, 16);
-  const outDir = join(repoRoot, "node_modules/.cache/scriptc-tests", `ah-reentrancy-${key}`);
-  mkdirSync(outDir, { recursive: true });
-  const file = join(outDir, `${name}.${ext}`);
-  writeFileSync(file, source);
-  const result = await compile(file, {
-    outPath: join(outDir, name),
-    outDir,
-    sanitize,
-    backend: "llvm",
-  });
-  if (!result.ok) {
-    throw new Error(
-      "reentrancy program failed to compile:\n" +
-        result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
-    );
-  }
-  try {
-    const { stdout, stderr } = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
-    return { stdout, stderr: stripAsanFiberWarning(stderr), exitCode: 0 };
-  } catch (err) {
-    const e = err as { code?: unknown; signal?: unknown; stdout?: string; stderr?: string };
-    if (typeof e.code !== "number" && typeof e.signal !== "string") throw err;
-    return {
-      stdout: e.stdout ?? "",
-      stderr: stripAsanFiberWarning(e.stderr ?? ""),
-      exitCode: typeof e.code === "number" ? e.code : -1,
-    };
-  }
-}
-
-/** Linux ASan's once-per-process context-swap warning (not program output). */
-function stripAsanFiberWarning(s: string): string {
-  return s.replace(
-    /^==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext.*\n/gm,
-    "",
-  );
-}
+import { compileAndRun, sanitize } from "./compile-run.js";
 
 describe(`async-hook reentrancy (scriptc-only${sanitize ? ", sanitized" : ""})`, () => {
   test("a PROMISE init hook can release a reader while its read builds the promise", async () => {
     const r = await compileAndRun(
-      "init-read",
       `'use strict';
 const { ReadableStream } = require('stream/web');
 const { createHook } = require('async_hooks');
@@ -106,6 +42,7 @@ if (pending) pending.then(() => console.log('read resolved'), () => console.log(
 else console.log('read threw');
 setTimeout(() => console.log('done'), 0);
 `,
+      { name: "init-read" },
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toBe("read rejected\ndone\n");
@@ -113,7 +50,6 @@ setTimeout(() => console.log('done'), 0);
 
   test("a byte-stream read released in its init hook frees its auto-allocated buffer", async () => {
     const r = await compileAndRun(
-      "init-byte-read",
       `'use strict';
 const { ReadableStream } = require('stream/web');
 const { createHook } = require('async_hooks');
@@ -138,6 +74,7 @@ if (pending) pending.then(() => console.log('read resolved'), () => console.log(
 else console.log('read threw');
 setTimeout(() => console.log('done'), 0);
 `,
+      { name: "init-byte-read" },
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toBe("read rejected\ndone\n");
@@ -145,7 +82,6 @@ setTimeout(() => console.log('done'), 0);
 
   test("a destroy hook can refresh the one-shot timeout being destroyed", async () => {
     const r = await compileAndRun(
-      "timer-refresh",
       `import { createHook } from "async_hooks";
 let timer: ReturnType<typeof setTimeout> | undefined;
 let refreshed = false;
@@ -165,7 +101,7 @@ setTimeout(() => {
   console.log("done");
 }, 30);
 `,
-      "ts",
+      { name: "timer-refresh", ext: "ts" },
     );
     expect(r.exitCode).toBe(0);
     // The after hook's refresh re-arms the timer exactly once, with ids the

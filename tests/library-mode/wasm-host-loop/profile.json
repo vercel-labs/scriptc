@@ -1,0 +1,41 @@
+{
+  "profile_format": 3,
+  "name": "wasm-host-loop",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "whl_",
+    "init_symbol": "whl_init",
+    "sink_register_symbol": "whl_sink",
+    "callback_register_symbol": "whl_callback"
+  },
+  "host_loop": {
+    "init_symbol": "whl_loop_init",
+    "step_symbol": "whl_loop_step",
+    "next_deadline_symbol": "whl_next_deadline",
+    "poll_fds_symbol": "whl_poll_fds",
+    "shutdown_symbol": "whl_loop_shutdown",
+    "op_resolve_symbol": "whl_op_resolve",
+    "op_reject_symbol": "whl_op_reject",
+    "op_cancel_symbol": "whl_op_cancel"
+  },
+  "host_operations": [{ "name": "echo" }],
+  "exports": [
+    { "export": "run", "symbol": "whl_run", "params": [], "returns": "void" },
+    { "export": "summary", "symbol": "whl_summary", "params": [], "returns": "f64" },
+    { "export": "begin", "symbol": "whl_begin", "params": [], "returns": "void" },
+    { "export": "churn", "symbol": "whl_churn", "params": [], "returns": "f64" },
+    {
+      "export": "overflowBudget",
+      "symbol": "whl_overflow_budget",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "overflowBudgetResult",
+      "symbol": "whl_overflow_budget_result",
+      "params": [],
+      "returns": "f64"
+    }
+  ]
+}

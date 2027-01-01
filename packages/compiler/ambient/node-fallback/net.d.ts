@@ -262,8 +262,11 @@ declare module "net" {
     /* The positional bind address (the options form's host in argument
      * spelling); an undefined host is every interface. */
     listen(port?: number | string, host?: string, callback?: () => void): Server;
+    listen(port?: number | string, backlog?: number, callback?: () => void): Server;
+    listen(port?: number | string, host?: string, backlog?: number, callback?: () => void): Server;
     /* A Unix-socket server; the socket file is removed when it closes. */
     listen(path: string, callback?: () => void): Server;
+    listen(path: string, backlog?: number, callback?: () => void): Server;
     /* Adopt a socket bound at construction (net.BoundSocket): the server
      * takes over the descriptor, reports its address, and the bound
      * socket answers ERR_SOCKET_HANDLE_ADOPTED from then on. Its 'listening'

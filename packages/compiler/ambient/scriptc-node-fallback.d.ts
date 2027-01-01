@@ -420,11 +420,16 @@ interface StdinStream {
   readonly readableLength: number;
   destroy(): void;
   setEncoding(encoding: "utf8"): void;
-  /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-   * Node applies); on a NON-TTY stdin the member does not exist in Node
-   * and the call throws Node's exact catchable TypeError. Node returns
-   * `this` for chaining; here the call is statement-position only. */
-  setRawMode(mode: boolean): void;
+  /* Termios raw mode on a TTY stdin: true and 'raw' apply libuv's
+   * UV_TTY_MODE_RAW, 'io' its UV_TTY_MODE_IO, and false restores the
+   * entry state; a string naming no mode throws ERR_INVALID_ARG_VALUE.
+   * On a NON-TTY stdin the member does not exist in Node and the call
+   * throws Node's exact catchable TypeError. Node returns `this` for
+   * chaining; here the call is statement-position only. */
+  setRawMode(mode: boolean | "raw" | "io"): void;
+  /* The mode the last call left: 'raw', 'io' or false, and undefined on a
+   * non-TTY stdin, where Node's own property is absent. */
+  readonly rawMode: "raw" | "io" | false;
   [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
 }
 
@@ -545,6 +550,14 @@ declare var process: {
    * (Node's diagnostics dump names its own addresses and is not
    * reproduced; the signal and the flush are). */
   abort(): never;
+  /* Replace the process image with `file` through execve(2), which keeps the
+   * three standard streams: the call never returns, and a failed one reports
+   * and aborts. Absent on Windows, like Node's member. */
+  execve?(
+    file: string,
+    args?: readonly string[],
+    env?: { [name: string]: string | undefined },
+  ): never;
   /* signal admits null (Node treats it as the SIGTERM default) — real
    * callers forward a `string | null` result field. */
   kill(pid: number, signal?: string | number | null): true;
@@ -659,6 +672,7 @@ declare var process: {
   once(event: "worker", listener: (worker: any) => void): void;
   off(event: "worker", listener: (worker: any) => void): void;
   removeListener(event: "worker", listener: (worker: any) => void): void;
+  on(event: "workerMessage", listener: (value: any, source: number) => void): void;
   /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
    * error channel: the monitor listener observes a thrown error before the
    * default report, the handler listener replaces it, and origin names the
@@ -683,6 +697,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  once(event: "workerMessage", listener: (value: any, source: number) => void): void;
   once(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -704,6 +719,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  off(event: "workerMessage", listener: (value: any, source: number) => void): void;
   off(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -729,6 +745,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  removeListener(event: "workerMessage", listener: (value: any, source: number) => void): void;
   removeListener(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -2155,6 +2172,8 @@ declare module "node:perf_hooks" {
   export interface IntervalHistogram extends Histogram {
     enable(): boolean;
     disable(): boolean;
+    /* Disables the histogram when the scope of a `using` declaration ends. */
+    [Symbol.dispose](): void;
   }
   export function monitorEventLoopDelay(options?: EventLoopMonitorOptions): IntervalHistogram;
   /* createHistogram's options and the RecordableHistogram its histograms

@@ -11,6 +11,7 @@ import {
   toolchainEnvironmentCachePolicy,
   toolchainEnvironmentFingerprint,
 } from "../backend/toolchain-environment.js";
+import { wasmToolsCommand } from "../backend/wasi-component-core.js";
 import {
   frontendInputsStillMatch,
   validFrontendInputSnapshot,
@@ -177,7 +178,8 @@ export function unchangedBuildKey(inputs: UnchangedBuildInputs): string | null {
   // cache refuse a build that names either one, for the same reason.
   if (
     process.env["SCRIPTC_LINKER"] !== undefined ||
-    process.env["SCRIPTC_LLVM_HELPER"] !== undefined
+    process.env["SCRIPTC_LLVM_HELPER"] !== undefined ||
+    (toolchain.target.wasmComponent === true && process.env["SCRIPTC_WASM_TOOLS"] !== undefined)
   )
     return null;
   // The mutable toolchain variables name files and directories that can change
@@ -209,6 +211,8 @@ export function unchangedBuildKey(inputs: UnchangedBuildInputs): string | null {
         ],
         linker: [toolchain.linker, toolchain.linkerArgs, commandIdentity(toolchain.linker)],
         dsymutil: debug ? commandIdentity(toolchain.dsymutil) : null,
+        wasmTools:
+          toolchain.target.wasmComponent === true ? commandIdentity(wasmToolsCommand()) : null,
         environment: toolchainEnvironmentFingerprint(),
         profile:
           options.profileUse === undefined

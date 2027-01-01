@@ -70,9 +70,11 @@ test("the queue's test matrix comes from the plan and runs the plain flavor only
   const tests = workflow.jobs.tests!;
   expect(tests.needs).toContain("queue_plan");
   const matrix = tests.strategy!.matrix!;
-  // The queue runs the plain flavor; a push to main runs the sanitized one the queue leaves out; a full run both.
+  // The merge queue runs the plain flavor; pushes to main and full runs run both plain (20) and sanitized (30).
   expect(matrix.flavor).toContain("needs.lanes.outputs.queue == 'true' && fromJSON('[\"plain\"]')");
-  expect(matrix.flavor).toContain("needs.lanes.outputs.post == 'true' && fromJSON('[\"san\"]')");
+  expect(matrix.flavor).not.toContain(
+    "needs.lanes.outputs.post == 'true' && fromJSON('[\"san\"]')",
+  );
   expect(matrix.flavor).toContain('fromJSON(\'["plain", "san"]\')');
   expect(matrix.shard).toContain("needs.queue_plan.outputs.plain_shards");
 });

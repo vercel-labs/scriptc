@@ -1,4 +1,6 @@
 {
-  "order": ["<repo>/tests/corpus/9014-stale-index-narrow-call.ts"],
-  "diags": []
+ "order": [
+  "<repo>/tests/corpus/9014-stale-index-narrow-call.ts"
+ ],
+ "diags": []
 }

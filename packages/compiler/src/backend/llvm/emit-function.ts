@@ -200,6 +200,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.privateSplitLocals = splitStreams?.splits ?? new Map();
   emitter.indexedSplitLoops = splitStreams?.indexed ?? new Map();
   emitter.indexedSplitPieces = splitStreams?.pieceLocals ?? new Set();
+  emitter.unusedSplitLengthDecls = splitStreams?.unusedLengthDecls ?? new Set();
   emitter.currentSplitPiece = null;
   emitter.splitLengthSlots.clear();
   emitter.storedSplits.clear();

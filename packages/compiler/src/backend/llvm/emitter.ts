@@ -12,7 +12,7 @@ import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
 import { emitStringInputs } from "./string-lifetimes.js";
-import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
+import { emitThreadSlotsIntrinsic, threadLocalGlobals } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
 import {
   CYC_BUF,
@@ -90,6 +90,7 @@ import {
   type StringSplit,
 } from "./split-loops.js";
 import { scalarizeLiteralResults, scalarizeNumericRecords } from "../../ir/scalar-records.js";
+import { fuseRecordUnionCalls } from "../../ir/union-record-fusion.js";
 import { addRecordResultEntries, resultEntryName } from "./record-results.js";
 import { specializeCallbackCalls } from "../../ir/callback-specialization.js";
 import {
@@ -139,6 +140,7 @@ import {
   type IntegerRanges,
 } from "../../ir/integer-ranges.js";
 import { unshareNodes } from "../../ir/unshare.js";
+import { rewriteSelfTailCalls } from "../../ir/tail-calls.js";
 import { rollLiteralTables } from "../../ir/literal-tables.js";
 import { runPairedWhileLoopsAsFor } from "../../ir/paired-while-loops.js";
 import { copyStableCaptures } from "../../ir/capture-values.js";
@@ -152,6 +154,7 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { dropUnreadObjectKeys } from "../../ir/unread-object-keys.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
 import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
@@ -185,7 +188,7 @@ import {
   findStaticArrayTables,
   type ConstantNumericTable,
 } from "../../ir/constant-tables.js";
-import { findRetargetedElementKeys } from "../../ir/retargeted-arrays.js";
+import { findRetargetedElements, type RetargetedView } from "../../ir/retargeted-arrays.js";
 import {
   allocateFfiCallbackAdapters,
   hasForeignFfiCallback,
@@ -226,7 +229,11 @@ import {
   mangleWrapper,
   mangleBorrowingWrapper,
 } from "../mangle.js";
-import { analyzeCallLifetimes, type CallLifetimes } from "./call-lifetimes.js";
+import {
+  analyzeCallLifetimes,
+  stripSingleOwnerBorrowedParams,
+  type CallLifetimes,
+} from "./call-lifetimes.js";
 import {
   stackObjectStruct,
   type StackObjectField,
@@ -457,6 +464,7 @@ import {
 } from "./record-views.js";
 import { LlvmUnsupportedError, anchorRefusal } from "./unsupported.js";
 import { singleOwnerErrors } from "./single-owner.js";
+import { denseArrayKey } from "./dense-array-loops.js";
 import { LlWalkers } from "./walkers.js";
 import {
   isObjectArm,
@@ -553,7 +561,7 @@ import {
   fieldAliasMetadata,
   isStackUnionSource,
 } from "./receivers.js";
-import { emitClassMembership } from "./narrow-guards.js";
+import { emitClassMembership, emitNarrowGuard } from "./narrow-guards.js";
 import { findLoopCallees, type LoopInlining } from "./loop-callees.js";
 
 export { LlvmUnsupportedError } from "./unsupported.js";
@@ -626,6 +634,9 @@ export interface LlvmTargetOptions {
    * (what the emitter tests read bodies from) sets it so a test sees the body
    * it asked for; every real build folds. */
   noBodyFold?: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time with explicit trap assertions instead of eliding checks. */
+  verifyCheckedFacts?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
   /** The target's LLVM data layout, which the module header names so a
@@ -905,7 +916,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // lowered in memory or read back from its serialized form.
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
-  const rolled = rollLiteralTables(unshareNodes(input));
+  const rolled = rewriteSelfTailCalls(rollLiteralTables(unshareNodes(input)));
   // Each proof selectInt32Arrays asks for analyzes a marked module; the
   // emitter of the module it returns reuses the last one. A proof that
   // revised functions analyzed the module of the functions it ended with.
@@ -966,26 +977,32 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       addRecordResultEntries(
         scalarizeLiteralResults(
           scalarizeNumericRecords(
-            specializeCallbackCalls(
-              specializeNumericCalls(
-                specializeConstantArrayLengths(
-                  specializeTypedArguments(
-                    pairRowSums(
-                      jamRuntimeCountLoops(
-                        jamSaturatingLoops(
-                          inlineArraysPass(
-                            options,
-                            inlineExpressionFunctions(
-                              dropUnusedClassFields(
-                                dropUnusedConstantGlobals(
-                                  foldConstantGlobals(
-                                    copyStableCaptures(
-                                      resolveSelfCaptures(
-                                        hoistFinalFieldReads(
-                                          freezeInitOnlyGlobals(
-                                            holdCharLocalsAsUnits(
-                                              dropUnwrittenPropertyBags(
-                                                runPairedWhileLoopsAsFor(mod, nodes),
+            fuseRecordUnionCalls(
+              specializeCallbackCalls(
+                specializeNumericCalls(
+                  specializeConstantArrayLengths(
+                    specializeTypedArguments(
+                      pairRowSums(
+                        jamRuntimeCountLoops(
+                          jamSaturatingLoops(
+                            inlineArraysPass(
+                              options,
+                              inlineExpressionFunctions(
+                                dropUnusedClassFields(
+                                  dropUnusedConstantGlobals(
+                                    foldConstantGlobals(
+                                      copyStableCaptures(
+                                        resolveSelfCaptures(
+                                          hoistFinalFieldReads(
+                                            freezeInitOnlyGlobals(
+                                              holdCharLocalsAsUnits(
+                                                dropUnwrittenPropertyBags(
+                                                  dropUnreadObjectKeys(
+                                                    runPairedWhileLoopsAsFor(mod, nodes),
+                                                    nodes,
+                                                  ),
+                                                  nodes,
+                                                ),
                                                 nodes,
                                               ),
                                               nodes,
@@ -1000,16 +1017,17 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                     ),
                                     nodes,
                                   ),
-                                  nodes,
                                 ),
+                                nodes,
                               ),
-                              nodes,
                             ),
+                            nodes,
                           ),
                           nodes,
                         ),
                         nodes,
                       ),
+                      mangleFunction,
                       nodes,
                     ),
                     mangleFunction,
@@ -1021,8 +1039,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                 mangleFunction,
                 nodes,
               ),
-              mangleFunction,
-              nodes,
             ),
           ),
           nodes,
@@ -1753,26 +1769,38 @@ export class LlEmitter {
     if (arr.kind === "varRef") {
       const length = this.constLengthParams.get(arr.localId);
       if (length !== undefined) {
-        if (
-          index.kind === "numLit" &&
-          Number.isInteger(index.value) &&
-          index.value >= 0 &&
-          index.value < length
-        )
-          return true;
+        if (index.kind === "numLit") {
+          if (
+            index.type.kind === "f64" &&
+            Number.isInteger(index.value) &&
+            index.value >= 0 &&
+            index.value < length
+          ) {
+            return true;
+          }
+          if (
+            (index.type.kind === "i64" || index.type.kind === "u64") &&
+            index.spelling !== undefined &&
+            /^-?(?:0|[1-9][0-9]*)$/.test(index.spelling)
+          ) {
+            const exact = BigInt(index.spelling);
+            if (Number(exact) === index.value && exact >= 0n && exact < BigInt(length)) return true;
+          }
+        }
         const range = this.integerRanges.get(index);
         if (range !== null && range !== undefined && range.min >= 0 && range.max < length)
           return true;
       }
     }
     const loop = LOOPS.of(this).denseLoop;
+    if (loop === null) return false;
+    const key = denseArrayKey(arr, loop.nativeInt !== null);
     return (
-      loop !== null &&
-      arr.kind === "varRef" &&
-      loop.arrays.has(arr.localId) &&
+      key !== null &&
+      loop.arrays.has(key) &&
       index.kind === "varRef" &&
       (index.localId === loop.counter || index.localId === loop.pair?.high) &&
-      this.integerLoopBindings.has(index.localId)
+      (this.integerLoopBindings.has(index.localId) || loop.nativeInt !== null)
     );
   }
 
@@ -1842,6 +1870,9 @@ export class LlEmitter {
   readonly targetTriple: string;
   /** Emitted functions carry `sanitize_address` (LlvmTargetOptions). */
   readonly sanitizeAttributes: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time instead of eliding checks. */
+  readonly verifyCheckedFacts: boolean;
   /** LlvmTargetOptions.cpuDispatch, where it applies. */
   readonly cpuDispatch: boolean;
   /** LlvmTargetOptions.cpuCopyFunctions. */
@@ -2349,6 +2380,9 @@ export class LlEmitter {
   /** Locals initialized from `a[i]` in one of those loops: they take the
    * iteration's piece (or keep it as a byte span when deferred). */
   indexedSplitPieces = new Set<string>();
+  /** Cached `const n = a.length` declarations whose only uses are accepted
+   * indexed split loop bounds (skipped to avoid an extra scan). */
+  unusedSplitLengthDecls = new Set<IrStmt>();
   /** The piece the enclosing indexed split loop is serving, owned by the
    * iteration's local scope. */
   currentSplitPiece: string | null = null;
@@ -2381,8 +2415,9 @@ export class LlEmitter {
   /** Element keys whose arrays a shared array conversion can retype to a
    * union's element ops (the module's arrayRetype nodes). An element a
    * narrow view releases may then be another union arm, so the release goes
-   * through the array's own element ops. */
-  readonly retargetedElementKeys: ReadonlySet<string>;
+   * through the array's own element ops, and an element a narrow view reads
+   * is checked against its arm (guardRetargetedElem). */
+  readonly retargetedElements: ReadonlyMap<string, readonly RetargetedView[]>;
   /** The program freezes, seals or prevents extensions of untyped values
    * (IrModule.untypedIntegrity): the commits of class views store the
    * view's integrity state in the instance's integrity word. */
@@ -2838,7 +2873,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
-    this.retargetedElementKeys = findRetargetedElementKeys(mod);
+    this.retargetedElements = findRetargetedElements(mod);
     this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
@@ -2889,6 +2924,7 @@ export class LlEmitter {
     this.targetCpu = options.targetCpu;
     this.targetTriple = options.targetTriple ?? "";
     this.sanitizeAttributes = options.sanitizeAttributes !== false;
+    this.verifyCheckedFacts = options.verifyCheckedFacts === true;
     const copyable =
       !this.wasi &&
       mod.lib === undefined &&
@@ -2949,7 +2985,13 @@ export class LlEmitter {
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
     const mt = computeMayThrow(mod, {
-      stackChecks: !this.wasi && mod.lib === undefined && !windows,
+      // A host-loop library (profile_format 3) runs async exports on native
+      // fiber stacks the runtime guards, and its init installs the host
+      // thread's guard, so a recursion that exhausts them throws Node's
+      // RangeError instead of running off a fixed stack. Any other library
+      // leaves stack and signal handling to its host.
+      stackChecks:
+        !this.wasi && !windows && (mod.lib === undefined || mod.lib.hostLoop !== undefined),
       published: this.publishedTypes,
       nodes: this.nodeIndex,
     });
@@ -3138,6 +3180,7 @@ export class LlEmitter {
       },
       (wrap) => this.borrowableNullableWrap(wrap) === "ref",
     );
+    stripSingleOwnerBorrowedParams(mod, this.callLifetimes);
     if (this.stackObjects) this.frameEscapes = analyzeFrameEscapes(this.mod);
     if (this.debug === null) {
       const strings = findLentStringParameters(this.fnByName, this.callLifetimes);
@@ -3218,6 +3261,10 @@ export class LlEmitter {
       journalBuilt: !this.journaled ? undefined : () => this.journal?.built(),
       journalOpened: !this.journaled ? undefined : (op) => this.journal?.opened(op),
       contentSymbol: (prefix, text) => this.contentSymbol(prefix, text),
+      checkArrayElem:
+        this.retargetedElements.size === 0
+          ? undefined
+          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
       journalUsed: !this.journaled
         ? undefined
         : (name, op, args) => this.journal?.used(name, op, args),
@@ -3595,10 +3642,14 @@ export class LlEmitter {
       for (const name of plan.classes) this.classMeta.get(name)!.tree = true;
       this.treeMoves = plan.classes.size > 0 ? new Set(plan.moves) : null;
       this.treeBorrows = plan.classes.size > 0 ? new Map(plan.borrows) : null;
-      // A class the program marked `implements SingleOwner` asked for this
-      // layout, so a rejection is an error here rather than the silent
-      // counted fallback an unmarked class gets (SC7010).
-      const marked = (mod.contracts?.singleOwner ?? []).filter((name) => plan.rejected.has(name));
+      // A class the program marked `implements SingleOwner` or `singleOwner: true`
+      // asked for this layout, so a rejection is an error here rather than the
+      // silent counted fallback an unmarked class gets (SC7010).
+      const markedNames = new Set([
+        ...(mod.contracts?.singleOwner ?? []),
+        ...(mod.classes ?? []).filter((c) => c.singleOwner === true).map((c) => c.name),
+      ]);
+      const marked = [...markedNames].filter((name) => plan.rejected.has(name));
       if (marked.length > 0) {
         const broken = singleOwnerErrors(mod, marked, plan.rejected);
         if (broken[0] !== undefined) throw broken[0];
@@ -5523,7 +5574,10 @@ export class LlEmitter {
    * unwind returns it as the dummy, so a call in tail position keeps a single
    * return and stays eligible for tail-call and recursion elimination. */
   emitUnwind(passThrough?: string): void {
-    if (this.mod.workers && this.tryStack.length > 0) {
+    // A host-loop library unwinds suspended fibers at loop_shutdown through
+    // the same termination sentinel: skip JS catch/finally on that path.
+    const contextStops = this.mod.workers === true || this.mod.lib?.hostLoop !== undefined;
+    if (contextStops && this.tryStack.length > 0) {
       const stop = this.B.newLabel("context.stop");
       const ordinary = this.B.newLabel("context.throw");
       if (this.executableTls) {
@@ -6062,7 +6116,10 @@ export class LlEmitter {
       B.line(`${fallback} = inttoptr i64 ${raw} to ptr`);
       test(fallback);
     } else {
-      const tl = this.mod.workers === true ? "thread_local " : "";
+      // The runtime declares the guard with SCR_TL, which is thread-local in
+      // a worker executable and in a thread-instanced (instance_per_thread)
+      // library: the declaration has to match or the link fails.
+      const tl = threadLocalGlobals(this.mod) ? "thread_local " : "";
       this.declare(`@scr_stack_guard = external ${tl}global ptr`);
       const guard = B.tmp();
       B.line(`${guard} = load ptr, ptr @scr_stack_guard`);
@@ -7503,7 +7560,7 @@ export class LlEmitter {
     layout: EnvironmentLayout,
     closure: string,
     index: number,
-  ): { ptr: string; type: "ptr" | "double" | "i8" } {
+  ): { ptr: string; type: "ptr" | "double" | "i64" | "i8" } {
     const slot = layout.slots[index]!;
     if (slot.kind === "box")
       throw new InternalCompilerError("llvm emitter bug: a boxed capture has no value slot");
@@ -7569,6 +7626,10 @@ export class LlEmitter {
     const value = this.emitExpr(read);
     if (slot.type === "double") {
       B.line(`store double ${value.name}, ptr ${slot.ptr}`);
+      return;
+    }
+    if (slot.type === "i64") {
+      B.line(`store i64 ${value.name}, ptr ${slot.ptr}`);
       return;
     }
     const byte = B.tmp();
@@ -9246,7 +9307,7 @@ export class LlEmitter {
 
   /** A snapshot the current statement frames own (+1), or an immortal
    * value: it stays valid after its container releases the same string. */
-  private ownsSnapshot(name: string): boolean {
+  ownsSnapshot(name: string): boolean {
     return (
       this.isImmortal(name) || this.frames.some((f) => f.some((v) => v.name === name && !v.slot))
     );
@@ -9646,7 +9707,56 @@ export class LlEmitter {
   /** A shared array conversion can retype an array of this element type, so
    * the slot a narrow view reads may hold another union arm. */
   retargetedElem(elem: IrType): boolean {
-    return this.retargetedElementKeys.size > 0 && this.retargetedElementKeys.has(typeKey(elem));
+    return this.retargetedElements.size > 0 && this.retargetedElements.has(typeKey(elem));
+  }
+
+  /** Checks the element pointer `value` that a narrow view of an array read
+   * as `elem` before the read uses it as `elem`. A shared array conversion
+   * (arrayRetype) leaves one array under the narrow name and the union's:
+   * a store the frontend cannot see, such as a write through a dynamic view
+   * of the union array, can put another arm in a slot. The union's own tag
+   * helper names the arm of the value: NULL and the null sentinel are its
+   * unit arms, and a record or class union reads the shape word or class id,
+   * so `elem`'s tag answers exactly the values of `elem` and a shape or class
+   * outside the union answers -1. A `T | undefined` union tells only NULL
+   * from a pointer, so a record or class union's view decides when one
+   * exists. Another arm stops the program through the narrowing guard's trap
+   * instead of reading that arm's bytes with the narrow layout. Element
+   * types no shared conversion retypes emit nothing. */
+  guardRetargetedElem(value: string, elem: IrType): void {
+    this.checkRetargetedElem(this.B, value, elem);
+  }
+
+  /** The shared conversion whose union decides guardRetargetedElem for
+   * `elem`, or undefined when no shared conversion retypes `elem`. Only a
+   * pointer union shares the array (emitArrayRetype); a boxed union's
+   * conversion always copies. */
+  retargetedView(elem: IrType): RetargetedView | undefined {
+    if (this.retargetedElements.size === 0) return undefined;
+    const views = this.retargetedElements.get(typeKey(elem));
+    if (views === undefined) return undefined;
+    let view: RetargetedView | undefined;
+    for (const candidate of views) {
+      const union = this.nullableUnions.get(candidate.unionId);
+      if (union === null) continue;
+      if (view === undefined || union.repr !== "single") view = candidate;
+      if (union.repr !== "single") break;
+    }
+    return view;
+  }
+
+  /** guardRetargetedElem in the block builder `B`: the one element check
+   * every narrow read of an array slot makes, in the function being emitted
+   * or in a helper another builder holds (the JSON walkers, the dynamic
+   * snapshots and live views, ShapeHost.checkArrayElem). */
+  checkRetargetedElem(B: BlockBuilder, value: string, elem: IrType): boolean {
+    const view = this.retargetedView(elem);
+    if (view === undefined) return false;
+    const tag = emitUnionTag(B, this.nullableUnions.get(view.unionId), value);
+    const ok = B.tmp();
+    B.line(`${ok} = icmp eq i32 ${tag}, ${view.tag}`);
+    emitNarrowGuard(this, ok, "element", B);
+    return true;
   }
 
   /** Releases an element that a view read from an array slot. When a shared
@@ -9719,6 +9829,10 @@ export class LlEmitter {
         : (table, key, value) => this.journal?.entry(table, key, value),
       declare: (decl) => this.declare(decl),
       cstr: (text) => this.cstr(text),
+      checkArrayElem:
+        this.retargetedElements.size === 0
+          ? undefined
+          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
       sizeType: this.sizeType,
       compactRefBase: this.compactRefBase,
       rcAudit: this.shapeHost.objectAudit !== false,
@@ -10207,8 +10321,13 @@ export class LlEmitter {
         if (!isUnitType(value.value.type)) this.emitExpr(value.value);
         next = "null";
       }
-    } else if (value.kind === "varRef" && !this.canBorrowReceiver(value)) {
-      next = this.unionToNullable(this.emitExpr(value).name, nullable);
+    } else if (
+      this.isTreeValue(value.type) ||
+      (value.kind === "varRef" && !this.canBorrowReceiver(value))
+    ) {
+      const moved = this.emitExpr(value);
+      if (this.isTreeValue(value.type)) this.toHeap(moved);
+      next = this.unionToNullable(moved.name, nullable);
     } else {
       next = this.unionToNullable(this.emitUnionProjection(value).name, nullable);
     }
@@ -10951,6 +11070,13 @@ export class LlEmitter {
   /** Stores a number into its int32-stored local, when it is one. The
    * value is proven to be in the local's range, so its low 32 bits are the
    * exact value. */
+  /** The slot an int32-stored local's i32 lives in: its own slot when a
+   * version's fast copy allocated one, `fallback` (the site's ordinary
+   * storage for it) otherwise. */
+  int32LocalSlot(localId: string, fallback: string): string {
+    return this.int32Locals.get(localId)?.slot ?? fallback;
+  }
+
   storeInt32Local(localId: string, value: LlValue, expr?: IrExpr): boolean {
     const local = this.int32Locals.get(localId);
     if (local === undefined) return false;
@@ -10967,7 +11093,7 @@ export class LlEmitter {
       bits = B.tmp();
       B.line(`${bits} = ${local.signed ? "fptosi" : "fptoui"} double ${value.name} to i32`);
     }
-    B.line(`store i32 ${bits}, ptr %${mangleLocal(localId)}`);
+    B.line(`store i32 ${bits}, ptr ${this.int32LocalSlot(localId, `%${mangleLocal(localId)}`)}`);
     return true;
   }
 
@@ -11232,6 +11358,7 @@ for (const op of [
   "dyn.jsEntryThunk",
   "dyn.unnamedFuncBoxHelper",
   "dyn.dynFuncAdapterHelper",
+  "dyn.dynCheckBoundFuncHelper",
   "dyn.messageListenerHelper",
   "dyn.messageReaderHelper",
 ])

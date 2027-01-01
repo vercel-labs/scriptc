@@ -18,6 +18,7 @@ import { mangleRecordClone, mangleRecordNew } from "../mangle.js";
 import { arrNewCall, elemAccess } from "./shapes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { offsetIndex } from "./expr-bytes.js";
+import { emitDenseBoundsFactGuard } from "./narrow-guards.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 
 import {
@@ -31,7 +32,13 @@ import { llvmBytes, wtf8Bytes } from "../literals.js";
 import { literalCapWord, literalCapWord32 } from "./string-key-hash.js";
 import { CHECKED_INT32_MIN_LENGTH } from "../../ir/int32-arrays.js";
 import { emitStringInputs } from "./string-lifetimes.js";
-import { emitStringParts, numberPart, stringParts } from "./string-construction.js";
+import {
+  emitIntFitsExactF64,
+  emitSmallIntStringTable,
+  emitStringParts,
+  numberPart,
+  stringParts,
+} from "./string-construction.js";
 import { emitBorrowedInputs } from "./borrowed-inputs.js";
 import {
   exactCompareOperands,
@@ -53,7 +60,7 @@ import {
   withinUint32,
   type IntegerRange,
 } from "../../ir/integer-ranges.js";
-import { charAtUnitRead, emitArrayValues } from "./expr-containers.js";
+import { charAtUnitRead, emitArrayValues, emitRetargetedTransferCheck } from "./expr-containers.js";
 import {
   constantDivisor,
   emitCheckedRemainder,
@@ -228,7 +235,9 @@ export function emitLiteralExpr(
       }
       if (host.int32Locals.has(e.localId)) {
         const bits = B.tmp();
-        B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
+        B.line(
+          `${bits} = load i32, ptr ${host.int32LocalSlot(e.localId, host.binding(e.localId).slot)}`,
+        );
         return host.int32LocalValue(e.localId, bits, e.type);
       }
       if (host.floatLocals.has(e.localId)) return host.floatLocalValue(e.localId, e.type);
@@ -727,9 +736,10 @@ export function emitOperatorExpr(
         // The written value is proven in the local's range: no wrap.
         const old = B.tmp();
         const next = B.tmp();
-        B.line(`${old} = load i32, ptr ${b.slot}`);
+        const slot = host.int32LocalSlot(e.localId, b.slot);
+        B.line(`${old} = load i32, ptr ${slot}`);
         B.line(`${next} = ${e.op === "+" ? "add" : "sub"} i32 ${old}, 1`);
-        B.line(`store i32 ${next}, ptr ${b.slot}`);
+        B.line(`store i32 ${next}, ptr ${slot}`);
         return host.int32LocalValue(e.localId, e.prefix ? next : old, e.type);
       }
       if (b.kind === "boxed") {
@@ -946,12 +956,46 @@ export function emitStringExpr(
       }
       // Concat may append to a uniquely owned left temporary. A retained
       // read protects an existing binding from that in-place operation.
-      const l = host.emitExpr(e.left);
       const number = numberPart(e.right);
+      if (number !== null && e.left.kind === "strLit") {
+        const pooled = emitSmallIntStringTable(host, e.left.value, number);
+        if (pooled !== null) return pooled;
+      }
+      const l = host.emitExpr(e.left);
       if (number !== null) {
         // The number is formatted into the result, not a temporary string.
         const x = host.emitExpr(number);
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
+        if (x.type.kind === "i64" || x.type.kind === "u64") {
+          const signed = x.type.kind === "i64";
+          const fits = emitIntFitsExactF64(host, x);
+          const lfast = B.newLabel("iconcat2.f"),
+            lslow = B.newLabel("iconcat2.s"),
+            ljoin = B.newLabel("iconcat2.j");
+          B.condBr(fits, lfast, lslow);
+          B.startBlock(lfast);
+          const d = B.tmp(),
+            fast = B.tmp();
+          B.line(`${d} = ${signed ? "sitofp" : "uitofp"} i64 ${x.name} to double`);
+          B.line(`${fast} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${d})`);
+          B.br(ljoin);
+          B.startBlock(lslow);
+          const helper = signed ? "scr_i64_to_str" : "scr_u64_to_str";
+          host.declare(`declare ptr @${helper}(i64, i64)`);
+          host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
+          const formatted = B.tmp(),
+            slow = B.tmp();
+          B.line(`${formatted} = call ptr @${helper}(i64 ${x.name}, i64 10) cold`);
+          B.line(`${slow} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${formatted}) cold`);
+          B.br(ljoin);
+          B.startBlock(ljoin);
+          const ownedTemp = B.tmp(),
+            t = B.tmp();
+          B.line(`${ownedTemp} = phi ptr [ null, %${lfast} ], [ ${formatted}, %${lslow} ]`);
+          host.own({ name: ownedTemp, type: e.type });
+          B.line(`${t} = phi ptr [ ${fast}, %${lfast} ], [ ${slow}, %${lslow} ]`);
+          return host.own({ name: t, type: e.type });
+        }
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
         return host.own({ name: t, type: e.type });
@@ -1022,6 +1066,10 @@ export function emitStringExpr(
       return { name: t, type: e.type };
     }
     case "toString": {
+      if (e.operand.type.kind === "f64") {
+        const pooled = emitSmallIntStringTable(host, "", e.operand);
+        if (pooled !== null) return pooled;
+      }
       const v =
         e.operand.type.kind === "union"
           ? host.emitReadReceiver(e.operand)
@@ -1598,6 +1646,7 @@ export function emitContainerExpr(
             `call void @scr_arr_reserve_spread(ptr ${arr}, ptr ${v.name}, ${host.sizeType} ${plain})`,
           );
           // A literal with spreads is never an int32 allocation.
+          emitRetargetedTransferCheck(host, v.name, v.type, elem);
           host.emitArrayCopyLoop(arr, v.name, runtimeAccess(acc));
           continue;
         }
@@ -1636,8 +1685,6 @@ export function emitContainerExpr(
       const arr = B.tmp();
       B.line(`${arr} = ${arrNewCall(host.shapeHost, elem, "0")}`);
       host.declare(`declare void @scr_arr_reserve_len(ptr, double)`);
-      B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
-      const out = host.own({ name: arr, type: e.type });
       const acc = elemAccess(elem);
       let fill =
         acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : acc === "i64" ? "0" : "null";
@@ -1645,6 +1692,35 @@ export function emitContainerExpr(
         const tag = undefinedArmTag(elem, host.unionsById);
         if (tag >= 0) fill = host.unitInstanceRef(elem.unionId, tag);
       }
+      if (n.type.kind === "i64" || n.type.kind === "u64") {
+        const nF64 = B.tmp();
+        B.line(`${nF64} = ${n.type.kind === "i64" ? "sitofp" : "uitofp"} i64 ${n.name} to double`);
+        B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${nF64})`);
+        const out = host.own({ name: arr, type: e.type });
+        const iSlot = B.slot();
+        B.entryAllocas.push(`${iSlot} = alloca i64`);
+        B.line(`store i64 0, ptr ${iSlot}`);
+        const condLbl = B.newLabel("arr.newlen.cond"),
+          bodyLbl = B.newLabel("arr.newlen.body"),
+          doneLbl = B.newLabel("arr.newlen.done");
+        B.br(condLbl);
+        B.startBlock(condLbl);
+        const cur = B.tmp(),
+          more = B.tmp();
+        B.line(`${cur} = load i64, ptr ${iSlot}`);
+        B.line(`${more} = icmp ${n.type.kind === "i64" ? "slt" : "ult"} i64 ${cur}, ${n.name}`);
+        B.condBr(more, bodyLbl, doneLbl);
+        B.startBlock(bodyLbl);
+        host.arrPush(arr, acc, fill, elem);
+        const next = B.tmp();
+        B.line(`${next} = add nuw i64 ${cur}, 1`);
+        B.line(`store i64 ${next}, ptr ${iSlot}`);
+        B.br(condLbl);
+        B.startBlock(doneLbl);
+        return out;
+      }
+      B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
+      const out = host.own({ name: arr, type: e.type });
       const bound = B.tmp();
       B.line(`${bound} = fsub double ${n.name}, ${f64Lit(1)}`);
       B.countedLoop(bound, () => host.arrPush(arr, acc, fill, elem), "ole");
@@ -1680,8 +1756,12 @@ export function emitContainerExpr(
       // Ref-element reads return +1 (the inline dense path retains like
       // the runtime getter); own registers the owned temp in the frame.
       const elem = e.arr.type.elem;
+      const inBounds = e.inBounds === true;
+      if (inBounds && host.verifyCheckedFacts) {
+        emitDenseBoundsFactGuard(host, arr.name, idx, e.index);
+      }
       if (host.checkedInt32Array(e.arr)) {
-        const proven = host.provenDenseIndex(e.arr, e.index);
+        const proven = inBounds || host.provenDenseIndex(e.arr, e.index);
         const value = host.emitByElementKind(
           arr.name,
           "double",
@@ -1710,7 +1790,7 @@ export function emitContainerExpr(
         elem,
         `scr_arr_get_${runtimeAccess(acc)}`,
         true,
-        host.provenDenseIndex(e.arr, e.index),
+        inBounds || host.provenDenseIndex(e.arr, e.index),
       );
       if (read.int32 !== null)
         // An int32 array's element: its i32 is exact for index consumers.
@@ -1866,6 +1946,12 @@ export function emitRecordExpr(
   switch (e.kind) {
     case "fieldGet": {
       const obj = host.emitReadReceiver(e.obj);
+      if (e.take === true) {
+        const { ptr, type } = host.classFieldPtr(obj.name, e.className, e.field, "compressed");
+        const v = host.loadField(ptr, type, false);
+        B.line(`store ptr null, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+        return host.own({ name: v, type: e.type });
+      }
       // An inline array field read as a value: a frozen array over the
       // elements (backend/llvm/inline-arrays.ts).
       const tail = inlineFieldTail(host, e.className, e.field);
@@ -1894,6 +1980,12 @@ export function emitRecordExpr(
     }
     case "recordGet": {
       const obj = host.emitReadReceiver(e.obj);
+      if (e.take === true) {
+        const { ptr, type } = host.recordFieldPtr(obj.name, e.shapeId, e.field);
+        const v = host.loadRecordField(ptr, type, false);
+        B.line(`store ptr null, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+        return host.own({ name: v, type: e.type });
+      }
       if (host.partialFieldMissing(e.shapeId, e.field))
         return host.own(host.readPartialField(obj.name, e.shapeId, e.field, e.type));
       const { ptr, type, inline } = host.recordFieldPtr(obj.name, e.shapeId, e.field);

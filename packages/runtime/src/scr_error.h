@@ -124,6 +124,10 @@ typedef struct ScrError {
   bool errno_order;  /* ErrnoException key order: errno, code, path, syscall */
   bool errno_undefined; /* an own `errno` that reads undefined, ahead of code
                          * (Node's DNSException: c-ares codes are strings) */
+  /* ERR_INVALID_URL's constructor arguments: the text the parser refused and,
+   * for the two-argument form, the base it resolved against. NULL = absent. */
+  ScrStr *url_input;
+  ScrStr *url_base;
 } ScrError;
 
 enum {
@@ -173,6 +177,8 @@ typedef struct ScrDomException {
   bool native_plain;
   bool errno_order;
   bool errno_undefined; /* the ScrError prefix's slot, kept for the upcast's layout */
+  ScrStr *url_input;
+  ScrStr *url_base;
   double dom_code; /* the WebIDL legacy code (0 when the name is off-table) */
   bool has_cause;  /* the options form carried a `cause` member */
   struct ScrDyn *cause; /* owned; NULL when has_cause is false */
@@ -325,6 +331,12 @@ const char *scr_error_event_code(const ScrStr *msg);
 ScrError *scr_error_from_event_message(ScrStr *msg);
 ScrStr *scr_error_code(ScrError *e);
 SCR_COLD void scr_throw_error_msg_code(int kind, const char *message, size_t len, const char *code);
+/* The same with ERR_INVALID_URL's `input` and `base` slots: the text the
+ * parser refused and the base it resolved against. Borrows both, either may
+ * be NULL. */
+SCR_COLD void scr_throw_error_msg_code_input_base(int kind, const char *message, size_t len,
+                                                  const char *code, const ScrStr *input,
+                                                  const ScrStr *base);
 /* A deferred refusal fires (scr_deferred_fence.c): reports the site on
  * stderr the first time, then throws its Error with `code` stamped. */
 SCR_COLD void scr_deferred_fence(const char *message, size_t len, const char *code);

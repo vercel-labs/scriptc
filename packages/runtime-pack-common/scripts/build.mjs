@@ -34,6 +34,7 @@ import {
 } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
 import { packProvenance } from "./provenance.mjs";
+import { buildLinuxSysroot } from "./sysroot.mjs";
 
 const run = promisify(execFile);
 
@@ -527,6 +528,7 @@ async function build() {
                 ...baseVariant.defines,
               ],
             };
+            const unitSource = variant.source ?? unit.source;
             // The exception ABI's unwinder and the island diagnostic
             // report's backtrace keep their tables; every other runtime
             // unit drops them in the release and speed flavors.
@@ -618,7 +620,7 @@ async function build() {
                     ...(unitProfiles ? ["-Xclang", "-disable-llvm-passes"] : []),
                     "-emit-llvm",
                     "-c",
-                    join(runtimeSrc, unit.source),
+                    join(runtimeSrc, unitSource),
                     "-o",
                     optimized,
                   ]),
@@ -642,7 +644,7 @@ async function build() {
               if (unitBuild.profile !== undefined) profileMatches.push(unitBuild.profile);
               for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
             } else {
-              await compile(join(runtimeSrc, unit.source), output, unitFlags, unitUnwindTables);
+              await compile(join(runtimeSrc, unitSource), output, unitFlags, unitUnwindTables);
               if (unitDropUnwindTables) await stripUnwindTables(output);
             }
             const built = {
@@ -704,6 +706,10 @@ async function build() {
         ...vendorTarget,
         "-std=c11",
         "-O2",
+        // The runtime draws the coins of the deterministic entry points it
+        // calls, so the randomized wrappers and their randombytes hook stay
+        // out (a TLS program links this archive without the crypto unit).
+        "-DMLK_CONFIG_NO_RANDOMIZED_API",
         "-I",
         mlkem,
         "-I",
@@ -903,6 +909,25 @@ async function build() {
         });
       }
     }
+    // The startup files, libc stubs and static helpers a self-contained link
+    // needs. Zig builds them for the pack's own target and glibc floor, so
+    // the stubs carry no symbol newer than the floor the pack promises.
+    let sysroot;
+    // Android packs share the linux platform entry but link the NDK's C
+    // library, not a sysroot this script builds.
+    if (config.platform === "linux" && config.target.name.startsWith("linux-")) {
+      if (process.env.SCRIPTC_SYSROOT === "0") {
+        process.stdout.write(`skipping the ${packageManifest.name} sysroot (SCRIPTC_SYSROOT=0)\n`);
+      } else {
+        process.stdout.write(`building ${packageManifest.name} sysroot\n`);
+        sysroot = await buildLinuxSysroot({
+          zig: compiler,
+          target: config.target,
+          buildRoot,
+          outputRoot: stagedOutputRoot,
+        });
+      }
+    }
     await assertArtifactsExcludeStrings(
       stagedOutputRoot,
       runtimeForbiddenStrings(config.forbiddenArtifactStrings),
@@ -952,6 +977,25 @@ async function build() {
       "artifacts/licenses/unicode.txt",
       "Unicode-3.0",
     ]);
+    // The sysroot carries Zig-built C library files: glibc or musl, and the
+    // LLVM compiler-rt and libunwind archives every executable links.
+    if (sysroot !== undefined) {
+      const notices = join(repoRoot, "packages/runtime-pack-common/notices");
+      licensed.push(
+        sysroot.libc === "glibc"
+          ? [
+              join(notices, "sysroot-glibc.txt"),
+              "artifacts/licenses/sysroot-glibc.txt",
+              "LGPL-2.1-or-later",
+            ]
+          : [join(notices, "sysroot-musl.txt"), "artifacts/licenses/sysroot-musl.txt", "MIT"],
+        [
+          join(notices, "sysroot-llvm.txt"),
+          "artifacts/licenses/sysroot-llvm.txt",
+          "Apache-2.0 WITH LLVM-exception",
+        ],
+      );
+    }
     await Promise.all(
       licensed.map(async ([source, destination]) => {
         const output = join(buildRoot, destination);
@@ -999,6 +1043,7 @@ async function build() {
       })),
       ...(data.length === 0 ? {} : { data }),
       ...(headers.length === 0 ? {} : { headers }),
+      ...(sysroot === undefined ? {} : { sysroot }),
       system_libraries: matrix.system_libraries,
       licenses: licensed.map(([, path, license]) => ({ path, license })),
     };

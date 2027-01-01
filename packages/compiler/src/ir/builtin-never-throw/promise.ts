@@ -17,4 +17,8 @@ export const promiseNeverThrow: readonly IrLibFn[] = [
   // string, an error object or the checked-dynamic value itself); running
   // out of memory ends the process.
   "promise.entryReason",
+  "promise.payloadF64",
+  "promise.payloadBool",
+  "promise.payloadStr",
+  "promise.payloadRef",
 ];

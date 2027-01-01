@@ -1442,6 +1442,8 @@ export function streamTypedRefMaterializeAdapter(
         host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
         value = B.tmp();
         B.line(`${value} = call ptr @scr_arr_get_ref(ptr %p, double ${index}) ; +1`);
+        // A shared array conversion can leave another arm in the slot.
+        host.shapeHost.checkArrayElem?.(B, value, elem);
       }
       const boxed = host.streamTypedRefBoxValue(B, elem, value);
       B.line(`call void @scr_dyn_arr_push(ptr ${out}, ptr ${boxed})`);
@@ -1542,6 +1544,8 @@ function liveArrayOps(
   G.line(
     `${value} = call ${valueTy} @scr_arr_get_${acc}(ptr %p, double %i)${acc === "ref" ? " ; +1" : ""}`,
   );
+  // A live view's read of a slot a shared array conversion can retype.
+  if (acc === "ref") host.shapeHost.checkArrayElem?.(G, value, elem);
   const boxed = host.streamTypedRefBoxValue(G, elem, value);
   if (isRefCounted(elem)) G.line(`call void ${releaseSym(host.shapeHost, elem)}(ptr ${value})`);
   G.terminate(`ret ptr ${boxed}`);
@@ -2280,6 +2284,8 @@ export function streamFromArrayAdapter(
     host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
     value = B.tmp();
     B.line(`${value} = call ptr @scr_arr_get_ref(ptr %a, double %i) ; +1`);
+    // A shared array conversion can leave another arm in the slot.
+    host.shapeHost.checkArrayElem?.(B, value, elem);
   }
   let boxed: string;
   const valueTy = elem.kind === "f64" ? "double" : elem.kind === "bool" ? "i1" : "ptr";

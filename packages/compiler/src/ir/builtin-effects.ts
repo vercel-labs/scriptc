@@ -180,6 +180,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.usingMethod",
   "dyn.usingDispose",
   "disposable.stackUseCallback",
+  "disposable.asyncStackUseCallback",
+  "disposable.asyncStackUseFallback",
   "dyn.reflectSet",
   "dyn.reflectDefine",
   "dyn.abstractEq",
@@ -396,6 +398,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.compile",
   "wasm.validate",
   "wasm.instantiate",
+  "wasm.compileStreaming",
+  "wasm.instantiateStreaming",
   "wasm.moduleNew",
   "wasm.instanceNew",
   "wasm.errorNew",
@@ -410,7 +414,9 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.moduleCustomSections",
   "wasm.valueOf",
   "wasm.suspendingNew",
+  "wasm.setSuspendingReader",
   "wasm.promising",
+  "wasm.prototypeMethod",
   "wasm.notConstructor",
   "events.addAbortListener",
   "fetch.streamNew",
@@ -469,6 +475,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.inspect",
   "insp.inspectValue",
   "insp.inspectDir",
+  "insp.bytesPlain",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
   "insp.accessorValue",
@@ -480,6 +487,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // URL, a RegExp) throws the 'not supported yet' Error.
   "insp.dyn",
   "insp.dynS",
+  "insp.promiseFulfilled",
+  "insp.promiseRejected",
   // %s converts its argument with String(value) or renders it, and both can
   // throw (a program conversion, an inspect refusal): the NULL answer with
   // the exception pending must not be read as text.
@@ -536,6 +545,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onRejectionHandled",
   "process.onMultipleResolves",
   "process.offMultipleResolves",
+  "process.onWorkerMessage",
+  "process.offWorkerMessage",
   "async.awaitDyn",
   "als.run",
   "als.exitRun",
@@ -544,6 +555,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // AsyncResource: the constructor's type/options checks, the traced call
   // itself, and the bound function's argument check all throw.
   "ar.new",
+  "ar.newEmitter",
   "ar.runInScope",
   "ar.bind",
   "ar.bindStatic",
@@ -611,6 +623,17 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "tls.createServerDyn",
   "tls.createSecureContextDyn",
   "tls.caCertsChk",
+  "tls.createServer",
+  "tls.createServerCb",
+  "tls.createServerSni",
+  "tls.createServerSniCb",
+  "https.createServer",
+  "tls.createSecureContext",
+  "http2.createSecureServerH2",
+  "http2.createSecureServerH2Req",
+  "http2.createSecureServer",
+  "http2.createSecureServerReq",
+  "http2.createSecureServerSni",
   // tls.checkServerIdentity can throw ERR_TLS_CERT_ALTNAME_FORMAT from its
   // alt-name parser.
   "tls.checkServerIdentity",
@@ -621,8 +644,12 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.createSecureServerDynCb",
   "tls.connect",
   "tls.connectCb",
+  "tls.connectCtx",
+  "tls.connectCtxCb",
   // tls.connect(path...) dials and validates like the other forms.
   "tls.connectPath",
+  "tls.connectPathCtx",
+  "tls.connectArgs",
   "tls.wrapSocket",
   "tls.wrapSocketCtx",
   // addContext's ERR_TLS_REQUIRED_SERVER_NAME and the context's errors,
@@ -800,6 +827,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionSettingsDynCb",
   "http2.sessionOnSettingsDyn",
   "http2.sessionSetLocalWindowSize",
+  "http2.serverUpdateSettings",
   "http2.sessionPing",
   "http2.sessionPingPayload",
   "http2.getPackedSettings",
@@ -1054,6 +1082,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // Non-TTY stdin: Node's stdin has no setRawMode member, so the call is
   // the exact catchable TypeError.
   "process.stdinSetRawMode",
+  "process.stdinSetRawModeNamed",
+  "process.stdinSetRawModeValue",
   // read(size) above the 1 GiB high-water mark: Node's ERR_OUT_OF_RANGE.
   "stdin.read",
   // The unguarded h2-only stream call: always throws Node's TypeError.
@@ -1122,6 +1152,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.compare",
   "dyn.bitwise",
   "dyn.proxyNew",
+  "dyn.proxyRevocable",
   "dyn.classBasePrototype",
   // A class's materialized prototype: a non-constructor value throws the
   // type error, and a prototype its class statement never made throws.
@@ -1229,6 +1260,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "json.parse",
   "json.parseReviver",
   "json.stringifyReplacer",
+  "json.stringifyArrayReplacer",
   "json.stringifyValue",
   "date.nativeNew",
   "date.nativeNewFields",
@@ -1282,13 +1314,18 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
+  "qs.parseDynLive",
   // qs.parseDynCustom calls the program's decodeURIComponent for every key and
   // value (scr_dyn_call), and raises SC2020 when it answers a value that is
   // not a string. A decoder that throws is Node's fallback, not a throw of
   // this call.
   "qs.parseDynCustom",
+  "qs.parseDynLiveCustom",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.stringify",
   // node:punycode's RangeErrors (encode/toASCII only past 32-bit deltas)
   // and String.fromCodePoint's for ucs2.encode.
@@ -1489,6 +1526,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // thread settles stdout and raises SIGABRT, so the check after the call
   // never runs there.
   "process.abort",
+  "process.execve",
   // The umask argument validators: parseFileMode's ERR_INVALID_ARG_VALUE for
   // a non-octal string and the ERR_INVALID_ARG_TYPE for other types, then
   // validateUint32's integer/range RangeErrors.
@@ -1591,6 +1629,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // throws the checked conversion's TypeError.
   "fs.statsFromDyn",
   "fs.statsFromDynOpt",
+  // The brand's prototype walk runs Proxy [[GetPrototypeOf]] traps, which a
+  // program can make throw.
+  "stats.isDyn",
   "crypto.randomBytesToString",
   "crypto.randomBytes",
   "crypto.hashDigestStr",
@@ -2023,6 +2064,12 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
 ];
 
 const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
+  // Descriptor-relative operations (@scriptc/fs-dir): an open, a listing or a
+  // kind read can fail on the directory or the entry.
+  "fs.dirOpenNoFollow",
+  "fs.dirOpenChild",
+  "fs.dirNames",
+  "fs.dirChildKind",
   "fs.mkdirDynVoidSync",
   "fs.mkdirModeValueSync",
   "fs.mkdirModeStrValueSync",

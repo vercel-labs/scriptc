@@ -148,7 +148,7 @@ export function analyzeWalks(fn: IrFunction, host: WalkBorrowHost): WalkFacts {
         return roots.has(e.localId) || candidates.has(e.localId);
       case "fieldGet":
       case "recordGet":
-        return host.borrowsWithoutOwning(e) && walk(e.obj);
+        return e.take !== true && host.borrowsWithoutOwning(e) && walk(e.obj);
       // A required element of a walked array (the read still traps when the
       // element is missing).
       case "arrayGet":

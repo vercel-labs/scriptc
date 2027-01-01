@@ -316,3 +316,17 @@ test("recursive bodies and bodies that take a function's address do not fold", (
   expect(text).toMatch(/define internal void @a\(ptr %o\)[^}]*store ptr @h1/);
   expect(text).toMatch(/define internal void @b\(ptr %o\)[^}]*store ptr @h2/);
 });
+
+test("functions that call each other do not stop other equal bodies from folding", () => {
+  const parts = [
+    "define internal void @ping() alwaysinline #0 {\nentry:\n  call void @pong()\n  ret void\n}\n",
+    "define internal void @pong() alwaysinline #0 {\nentry:\n  call void @ping()\n  unreachable\n}\n",
+    "define internal void @f() alwaysinline #0 {\nentry:\n  call void @ping()\n  ret void\n}\n",
+    "define internal void @g() alwaysinline #0 {\nentry:\n  call void @ping()\n  ret void\n}\n",
+  ];
+  const out = foldIdenticalBodies(parts).map((part) => textOfPart(part));
+  expect(out[0]).toContain("call void @pong()");
+  expect(out[1]).toContain("call void @ping()");
+  expect(out[2]).toContain("call void @ping()");
+  expect(out[3]).toContain("call void @f()");
+});

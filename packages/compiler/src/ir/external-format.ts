@@ -49,6 +49,8 @@ export const IR_CAPABILITIES = [
    * producers only; TypeScript never emits them). Within the current
    * runtime ABI: the unit is optional and links only when used. */
   "ints",
+  "single-owner",
+  "checked-facts",
   "key-order-variants",
   "workers",
   "ffi",

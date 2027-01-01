@@ -51,6 +51,22 @@ void arc4random_buf(void *buf, size_t n);
 #define SCR_TL
 #endif
 
+/* State that must stay per-thread twice over: the worker executables
+ * (SCR_WORKERS) and thread-instanced host-loop libraries both run the
+ * scheduler's lazy TLS initializers, which C11 forbids in a static
+ * initializer. Units that need a lazily-created TLS pointer gate on this. */
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES))
+#define SCR_ISOLATED_TLS 1
+#endif
+
+/* Builds whose suspended fibers unwind on a context stop sentinel: worker
+ * executables and host-loop libraries (loop_shutdown). The await/finish
+ * paths poll scr_context_checkpoint() and the emitter skips JS catch/finally
+ * on the termination path. */
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_HOST_LOOP))
+#define SCR_CONTEXT_STOPS 1
+#endif
+
 /* Entry points that only run when a JS exception is being raised. noinline
  * keeps the throw machinery out of every caller: the LLVM helper never
  * imports noinline runtime bodies into program code, so a compiled function
@@ -279,6 +295,22 @@ void scr_library_register_reset(void (*fn)(void));
  * the throw channel to the sink. Defined in scr_exception.c (it owns the
  * cell). */
 void scr_library_check_exc(void);
+
+/* The poison flag, readable by the host-loop state machine: a fatal script
+ * fault poisons the instance before the sink is called, and a conforming
+ * sink may longjmp out, so the pump checks the flag rather than trusting
+ * its own state word. */
+bool scr_library_poisoned_check(void);
+/* Attribute a trap to the profile-named pump entry a host called. */
+void scr_library_set_entry_symbol(const char *symbol);
+
+/* The context stop/quiescence contract the host-loop shutdown uses to
+ * unwind suspended fibers through the compiler-owned terminate path (the
+ * same API worker executables use; defined in scr_context.c). */
+void scr_context_stop(int code);
+bool scr_context_stopping(void);
+bool scr_context_quiet(void);
+bool scr_context_checkpoint(void);
 
 /* The length-taking funnel entry (library lane only): delivers exactly the
  * given bytes to the sink — the verbatim path above needs it because a

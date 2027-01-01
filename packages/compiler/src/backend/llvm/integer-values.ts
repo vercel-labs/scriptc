@@ -191,6 +191,7 @@ export function indexInteger(
   value: LlValue,
   expr?: IrExpr,
 ): string | null {
+  if (value.type.kind === "i64" || value.type.kind === "u64") return value.name;
   const integer = exactInteger(host, value, expr);
   if (integer) return widenInteger(host, integer);
   const wide = value.wideInteger;

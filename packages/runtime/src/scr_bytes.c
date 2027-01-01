@@ -18,10 +18,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__SSE2__)
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#include <cpuid.h>
+#include <immintrin.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 static bool scr_td_label_space(unsigned char c) {
@@ -1029,12 +1034,277 @@ static inline uint8_t scr_bytes_clamp_integer(int64_t value) {
   }
 #define SCR_INTEGER_DESTS SCR_DESTS(value, SCR_WRAP_INTEGER, SCR_CLAMP_INTEGER)
 #define SCR_NUMBER_DESTS(value) SCR_DESTS(value, SCR_WRAP_NUMBER, SCR_CLAMP_NUMBER)
+/* ── f32 -> Uint8ClampedArray (ToUint8Clamp) ─────────────────────────────
+ * Disjoint src/dst guaranteed by scr_bytes_convert_span. On x86-64, cvtps2dq
+ * obeys MXCSR's rounding mode, so SIMD entry checks that MXCSR is FE_TONEAREST
+ * (round-half-to-even) and falls back to the scalar clamp under any other
+ * rounding mode (so 0.5 always rounds to 0, never 1). Overlapping final stores
+ * cover medium sizes (such as 63 elements) with zero scalar tail. */
+static void scr_bytes_f32_to_u8c_scalar(uint8_t *dst, const uint8_t *src, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    float value;
+    memcpy(&value, src + i * sizeof value, sizeof value);
+    dst[i] = (uint8_t)scr_bytes_to_u8_clamp((double)value);
+  }
+}
+
+#if defined(__SSE2__)
+static void scr_bytes_f32_to_u8c_sse2(uint8_t *dst, const uint8_t *src, size_t count) {
+  const __m128 v0f = _mm_setzero_ps();
+  const __m128 v255 = _mm_set1_ps(255.0f);
+  size_t i = 0;
+  if (count >= 16) {
+    for (; i + 16 <= count; i += 16) {
+      __m128 a0 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + i * 4)), v0f), v255);
+      __m128 a1 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + i * 4 + 16)), v0f), v255);
+      __m128 a2 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + i * 4 + 32)), v0f), v255);
+      __m128 a3 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + i * 4 + 48)), v0f), v255);
+      __m128i p01 = _mm_packs_epi32(_mm_cvtps_epi32(a0), _mm_cvtps_epi32(a1));
+      __m128i p23 = _mm_packs_epi32(_mm_cvtps_epi32(a2), _mm_cvtps_epi32(a3));
+      _mm_storeu_si128((__m128i *)(dst + i), _mm_packus_epi16(p01, p23));
+    }
+    if (i < count) {
+      size_t t = count - 16;
+      __m128 a0 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + t * 4)), v0f), v255);
+      __m128 a1 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + t * 4 + 16)), v0f), v255);
+      __m128 a2 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + t * 4 + 32)), v0f), v255);
+      __m128 a3 = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + t * 4 + 48)), v0f), v255);
+      __m128i p01 = _mm_packs_epi32(_mm_cvtps_epi32(a0), _mm_cvtps_epi32(a1));
+      __m128i p23 = _mm_packs_epi32(_mm_cvtps_epi32(a2), _mm_cvtps_epi32(a3));
+      _mm_storeu_si128((__m128i *)(dst + t), _mm_packus_epi16(p01, p23));
+    }
+    return;
+  }
+  if (count >= 4) {
+    for (; i + 4 <= count; i += 4) {
+      __m128 a = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + i * 4)), v0f), v255);
+      __m128i p16 = _mm_packs_epi32(_mm_cvtps_epi32(a), _mm_setzero_si128());
+      uint32_t out4 = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16));
+      memcpy(dst + i, &out4, 4);
+    }
+    if (i < count) {
+      size_t t = count - 4;
+      __m128 a = _mm_min_ps(_mm_max_ps(_mm_loadu_ps((const float *)(src + t * 4)), v0f), v255);
+      __m128i p16 = _mm_packs_epi32(_mm_cvtps_epi32(a), _mm_setzero_si128());
+      uint32_t out4 = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16));
+      memcpy(dst + t, &out4, 4);
+    }
+    return;
+  }
+  scr_bytes_f32_to_u8c_scalar(dst, src, count);
+}
+#endif
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+static int scr_bytes_avx2_state = -1; /* -1 unknown, 0 SSE2, 1 AVX2 */
+
+__attribute__((target("avx2")))
+static void scr_bytes_f32_to_u8c_avx2(uint8_t *dst, const uint8_t *src, size_t count) {
+  const __m256 v0f = _mm256_setzero_ps();
+  const __m256 v255 = _mm256_set1_ps(255.0f);
+  const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  size_t i = 0;
+  if (count >= 32) {
+    for (; i + 32 <= count; i += 32) {
+      __m256 a0 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + i * 4)), v0f), v255);
+      __m256 a1 =
+          _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + i * 4 + 32)), v0f), v255);
+      __m256 a2 =
+          _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + i * 4 + 64)), v0f), v255);
+      __m256 a3 =
+          _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + i * 4 + 96)), v0f), v255);
+      __m256i p01 = _mm256_packs_epi32(_mm256_cvtps_epi32(a0), _mm256_cvtps_epi32(a1));
+      __m256i p23 = _mm256_packs_epi32(_mm256_cvtps_epi32(a2), _mm256_cvtps_epi32(a3));
+      __m256i b = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(p01, p23), perm);
+      _mm256_storeu_si256((__m256i *)(dst + i), b);
+    }
+    if (i < count) {
+      size_t t = count - 32;
+      __m256 a0 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + t * 4)), v0f), v255);
+      __m256 a1 =
+          _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + t * 4 + 32)), v0f), v255);
+      __m256 a2 =
+          _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + t * 4 + 64)), v0f), v255);
+      __m256 a3 =
+          _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + t * 4 + 96)), v0f), v255);
+      __m256i p01 = _mm256_packs_epi32(_mm256_cvtps_epi32(a0), _mm256_cvtps_epi32(a1));
+      __m256i p23 = _mm256_packs_epi32(_mm256_cvtps_epi32(a2), _mm256_cvtps_epi32(a3));
+      __m256i b = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(p01, p23), perm);
+      _mm256_storeu_si256((__m256i *)(dst + t), b);
+    }
+    return;
+  }
+  if (count >= 8) {
+    for (; i + 8 <= count; i += 8) {
+      __m256 a = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + i * 4)), v0f), v255);
+      __m256i q = _mm256_cvtps_epi32(a);
+      __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+      uint64_t out8 = (uint64_t)_mm_cvtsi128_si64(_mm_packus_epi16(p16, p16));
+      memcpy(dst + i, &out8, 8);
+    }
+    if (i < count) {
+      size_t t = count - 8;
+      __m256 a = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps((const float *)(src + t * 4)), v0f), v255);
+      __m256i q = _mm256_cvtps_epi32(a);
+      __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+      uint64_t out8 = (uint64_t)_mm_cvtsi128_si64(_mm_packus_epi16(p16, p16));
+      memcpy(dst + t, &out8, 8);
+    }
+    return;
+  }
+  scr_bytes_f32_to_u8c_sse2(dst, src, count);
+}
+
+SCR_COLD __attribute__((noinline))
+static void scr_bytes_f32_to_u8c_detect(uint8_t *dst, const uint8_t *src, size_t count) {
+  int ok = 0;
+  if (__get_cpuid_max(0, NULL) >= 7) {
+    unsigned a, b, c, d;
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c & bit_OSXSAVE) && (c & bit_AVX)) {
+      unsigned lo, hi;
+      __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+      (void)hi;
+      if ((lo & 6) == 6 && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2)) ok = 1;
+    }
+  }
+  __atomic_store_n(&scr_bytes_avx2_state, ok, __ATOMIC_RELAXED);
+  if (ok) scr_bytes_f32_to_u8c_avx2(dst, src, count);
+  else scr_bytes_f32_to_u8c_sse2(dst, src, count);
+}
+#endif
+
+static void scr_bytes_f32_to_u8c(uint8_t *dst, const uint8_t *src, size_t count) {
+#if defined(__SSE2__)
+  if (count < 4 || __builtin_expect((_mm_getcsr() & _MM_ROUND_MASK) != _MM_ROUND_NEAREST, 0)) {
+    scr_bytes_f32_to_u8c_scalar(dst, src, count);
+    return;
+  }
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+  if (count >= 8) {
+    int state = __atomic_load_n(&scr_bytes_avx2_state, __ATOMIC_RELAXED);
+    if (__builtin_expect(state > 0, 1)) {
+      scr_bytes_f32_to_u8c_avx2(dst, src, count);
+      return;
+    }
+    if (state == 0) {
+      scr_bytes_f32_to_u8c_sse2(dst, src, count);
+      return;
+    }
+    scr_bytes_f32_to_u8c_detect(dst, src, count);
+    return;
+  }
+#endif
+  scr_bytes_f32_to_u8c_sse2(dst, src, count);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  /* vcvtnq_u32_f32 (fcvtnu) always rounds ties-to-even regardless of FPCR,
+   * maps both quiet and signaling NaNs and negative values to 0, and saturates
+   * large values / +Inf to UINT32_MAX, which vqmovn_u32 + vqmovn_u16 saturate
+   * to 255. (Avoid vmaxnmq_f32/vminnmq_f32: fmaxnm turns sNaN into qNaN, which
+   * fminnm with 255.0f would then turn into 255.) */
+  if (count < 4) {
+    scr_bytes_f32_to_u8c_scalar(dst, src, count);
+    return;
+  }
+  size_t i = 0;
+  if (count >= 16) {
+    for (; i + 16 <= count; i += 16) {
+      float32x4_t f0, f1, f2, f3;
+      memcpy(&f0, src + i * 4, 16);
+      memcpy(&f1, src + i * 4 + 16, 16);
+      memcpy(&f2, src + i * 4 + 32, 16);
+      memcpy(&f3, src + i * 4 + 48, 16);
+      uint16x8_t p01 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f0)), vqmovn_u32(vcvtnq_u32_f32(f1)));
+      uint16x8_t p23 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f2)), vqmovn_u32(vcvtnq_u32_f32(f3)));
+      vst1q_u8(dst + i, vcombine_u8(vqmovn_u16(p01), vqmovn_u16(p23)));
+    }
+    if (i < count) {
+      size_t t = count - 16;
+      float32x4_t f0, f1, f2, f3;
+      memcpy(&f0, src + t * 4, 16);
+      memcpy(&f1, src + t * 4 + 16, 16);
+      memcpy(&f2, src + t * 4 + 32, 16);
+      memcpy(&f3, src + t * 4 + 48, 16);
+      uint16x8_t p01 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f0)), vqmovn_u32(vcvtnq_u32_f32(f1)));
+      uint16x8_t p23 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f2)), vqmovn_u32(vcvtnq_u32_f32(f3)));
+      vst1q_u8(dst + t, vcombine_u8(vqmovn_u16(p01), vqmovn_u16(p23)));
+    }
+    return;
+  }
+  for (; i + 4 <= count; i += 4) {
+    float32x4_t f;
+    memcpy(&f, src + i * 4, 16);
+    uint16x4_t p16 = vqmovn_u32(vcvtnq_u32_f32(f));
+    uint8x8_t p8 = vqmovn_u16(vcombine_u16(p16, p16));
+    uint32_t out4 = vget_lane_u32(vreinterpret_u32_u8(p8), 0);
+    memcpy(dst + i, &out4, 4);
+  }
+  if (i < count) {
+    size_t t = count - 4;
+    float32x4_t f;
+    memcpy(&f, src + t * 4, 16);
+    uint16x4_t p16 = vqmovn_u32(vcvtnq_u32_f32(f));
+    uint8x8_t p8 = vqmovn_u16(vcombine_u16(p16, p16));
+    uint32_t out4 = vget_lane_u32(vreinterpret_u32_u8(p8), 0);
+    memcpy(dst + t, &out4, 4);
+  }
+#elif defined(__wasm_simd128__)
+  if (count < 4) {
+    scr_bytes_f32_to_u8c_scalar(dst, src, count);
+    return;
+  }
+  const v128_t v0f = wasm_f32x4_splat(0.0f);
+  const v128_t v255 = wasm_f32x4_splat(255.0f);
+  size_t i = 0;
+  if (count >= 16) {
+    for (; i + 16 <= count; i += 16) {
+      v128_t a0 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + i * 4))));
+      v128_t a1 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + i * 4 + 16))));
+      v128_t a2 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + i * 4 + 32))));
+      v128_t a3 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + i * 4 + 48))));
+      v128_t p01 = wasm_u16x8_narrow_i32x4(wasm_u32x4_trunc_sat_f32x4(a0), wasm_u32x4_trunc_sat_f32x4(a1));
+      v128_t p23 = wasm_u16x8_narrow_i32x4(wasm_u32x4_trunc_sat_f32x4(a2), wasm_u32x4_trunc_sat_f32x4(a3));
+      wasm_v128_store(dst + i, wasm_u8x16_narrow_i16x8(p01, p23));
+    }
+    if (i < count) {
+      size_t t = count - 16;
+      v128_t a0 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + t * 4))));
+      v128_t a1 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + t * 4 + 16))));
+      v128_t a2 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + t * 4 + 32))));
+      v128_t a3 = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + t * 4 + 48))));
+      v128_t p01 = wasm_u16x8_narrow_i32x4(wasm_u32x4_trunc_sat_f32x4(a0), wasm_u32x4_trunc_sat_f32x4(a1));
+      v128_t p23 = wasm_u16x8_narrow_i32x4(wasm_u32x4_trunc_sat_f32x4(a2), wasm_u32x4_trunc_sat_f32x4(a3));
+      wasm_v128_store(dst + t, wasm_u8x16_narrow_i16x8(p01, p23));
+    }
+    return;
+  }
+  for (; i + 4 <= count; i += 4) {
+    v128_t a = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + i * 4))));
+    v128_t p16 = wasm_u16x8_narrow_i32x4(wasm_u32x4_trunc_sat_f32x4(a), wasm_i32x4_splat(0));
+    uint32_t out4 = (uint32_t)wasm_i32x4_extract_lane(wasm_u8x16_narrow_i16x8(p16, p16), 0);
+    memcpy(dst + i, &out4, 4);
+  }
+  if (i < count) {
+    size_t t = count - 4;
+    v128_t a = wasm_f32x4_nearest(wasm_f32x4_pmin(v255, wasm_f32x4_pmax(v0f, wasm_v128_load(src + t * 4))));
+    v128_t p16 = wasm_u16x8_narrow_i32x4(wasm_u32x4_trunc_sat_f32x4(a), wasm_i32x4_splat(0));
+    uint32_t out4 = (uint32_t)wasm_i32x4_extract_lane(wasm_u8x16_narrow_i16x8(p16, p16), 0);
+    memcpy(dst + t, &out4, 4);
+  }
+#else
+  scr_bytes_f32_to_u8c_scalar(dst, src, count);
+#endif
+}
+
 /* Caller guarantees disjoint spans, or snapshots the source before entry. */
 static void scr_bytes_convert_span(uint8_t *dst, ScrBytesElem dest_elem,
                                     const uint8_t *src, ScrBytesElem src_elem, size_t count) {
   if (count == 0) return;
   if (scr_bytes_copy_kinds(dest_elem, src_elem)) {
     memmove(dst, src, count * scr_bytes_elem_size(src_elem));
+    return;
+  }
+  if (src_elem == SCR_BYTES_F32 && dest_elem == SCR_BYTES_U8C) {
+    scr_bytes_f32_to_u8c(dst, src, count);
     return;
   }
   switch (src_elem) {
@@ -3083,7 +3353,7 @@ bool scr_buffer_is_ascii(const ScrDyn *input) {
   if (!bytes) return false;
   ScrBytes *view = bytes;
   SCR_BYTES_SNAPSHOT(view);
-  bool result = scr_bytes_ascii_prefix(view->data, view->len) == view->len;
+  bool result = scr_bytes_all_ascii((const char *)view->data, view->len);
   scr_bytes_release(bytes);
   return result;
 }
@@ -3848,7 +4118,7 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
      * bytes. ASCII can borrow storage; other text must preserve that
      * truncation. */
     ScrBytes *narrowed = NULL;
-    if (!scr_str_known_ascii(s) && scr_bytes_ascii_prefix(in, n) != n) {
+    if (!scr_str_known_ascii(s) && !scr_bytes_all_ascii((const char *)in, n)) {
       ScrStr *latin1 = scr_str_new("latin1", 6);
       narrowed = scr_bytes_encode_str(NULL, s, latin1);
       scr_str_release(latin1);

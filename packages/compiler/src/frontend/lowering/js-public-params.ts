@@ -447,7 +447,21 @@ function recordShapeOfDeclaredType(
     collection.repeats += 1;
     return { fields: new Map() };
   }
-  if (collection.work > MAX_DECLARED_SHAPE_WORK) return null;
+  // Past the budget the collection stops expanding. The answer a type of a
+  // kind it would have expanded gets is the one it would give for `any`: it
+  // guarantees no field but admits every shape, which widens whatever the
+  // implementation holds there. Answering null instead would say the type
+  // names no field at all, which suppresses a widening the caller's
+  // declaration requires and makes the budget's effect depend on what an
+  // earlier field spent it on.
+  if (collection.work > MAX_DECLARED_SHAPE_WORK) {
+    return type.isUnionType() ||
+      checker.isArrayType(type) ||
+      checker.isTupleType(type) ||
+      isRecordType(checker, type)
+      ? NAMES_NOTHING_PUBLIC_PARAM_SHAPE
+      : null;
+  }
   const finished = collection.finished.get(type)?.get(depth);
   if (finished !== undefined) return finished;
   // A shape whose collection met no type under way and never ran out of depth

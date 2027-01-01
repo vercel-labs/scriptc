@@ -290,3 +290,19 @@ test("a shared graph deeper than the depth bound stops at the work budget", asyn
   // The budget is a bound on work, not a slow path of its own.
   expect(Date.now() - started).toBeLessThan(20_000);
 });
+
+test("a field the budget reaches still widens its record", async () => {
+  // `first` spends the collection's budget on a graph deeper than the depth
+  // bound; `second` is walked afterwards, when nothing more is expanded. It
+  // must widen what the implementation holds there, not claim it names no
+  // field at all.
+  const { shapes } = await collected({
+    "host.mjs": IMPLEMENTATION,
+    "host.d.mts": `${sharedLevels(10, 5)}
+interface Plain { p: string }
+export declare function open(config: { first: Level0; second: Plain }): boolean;
+`,
+  });
+  expect(shapes).not.toBeNull();
+  expect(field(shapes![0]!, "second").namesNothing).toBe(true);
+});

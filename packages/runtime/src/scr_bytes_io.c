@@ -604,7 +604,7 @@ ScrDyn *scr_fs_read_file_async_dyn(ScrStr *path, const ScrDyn *options) {
 static void scr_fs_write_bytes_common(ScrStr *path, const ScrBytes *data, const char *mode) {
   if (!scr_fs_path_ok(path, "path")) return;
   SCR_BYTES_SNAPSHOT(data);
-  FILE *f = fopen(path->data, mode);
+  FILE *f = scr_fs_fopen(path, mode);
   if (!f) {
     scr_fs_throw(errno, "open", path);
     return;
@@ -1169,7 +1169,7 @@ static double scr_fs_cb_open(const ScrStr *path, const ScrDyn *flag, double mode
   if (!scr_fs_cb_open_bits(flag, fallback, &bits)) return -1;
   if (scr_exc_pending()) return -1;
   bits |= SCR_FS_OPEN_NOINHERIT;
-  int fd = open(path->data, bits, (mode_t)mode);
+  int fd = scr_sys_open(path->data, bits, (mode_t)mode);
   if (fd < 0) scr_fs_throw(errno, "open", path);
   return fd;
 }
@@ -2524,7 +2524,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
       if (!write_descriptor) {
         /* The mode and flag were parsed synchronously above, after the path
          * check; this is the request itself. */
-        fd = open(path->data, write_bits, (mode_t)write_mode);
+        fd = scr_sys_open(path->data, write_bits, (mode_t)write_mode);
         if (fd < 0) scr_fs_throw(errno, "open", path);
       }
       if (fd >= 0) {
@@ -4823,7 +4823,7 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
     return NULL;
   }
   if (!descriptor) {
-    fd = open(path->data, bits, (mode_t)mode);
+    fd = scr_sys_open(path->data, bits, (mode_t)mode);
     if (fd < 0) {
       scr_fs_throw(errno, "open", path);
       scr_bytes_release(write_data);

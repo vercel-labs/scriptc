@@ -2610,7 +2610,7 @@ static GwStat *gw_stat(Gw *w, ScrStr *path) {
   if (hit && *hit) return *hit;
   struct stat st;
 #ifdef _WIN32
-  int rc = stat(path->data, &st);
+  int rc = scr_sys_stat(path->data, &st);
 #else
   int rc = lstat(path->data, &st);
 #endif
@@ -2629,7 +2629,7 @@ static bool gw_follow_is_dir(Gw *w, ScrStr *path) {
   void **hit = gw_get(&w->follow_stats, path);
   if (hit) return *hit != NULL;
   struct stat st;
-  bool dir = stat(path->data, &st) == 0 && S_ISDIR(st.st_mode);
+  bool dir = scr_sys_stat(path->data, &st) == 0 && S_ISDIR(st.st_mode);
   gw_put(&w->follow_stats, path, dir ? (void *)1 : NULL);
   return dir;
 }

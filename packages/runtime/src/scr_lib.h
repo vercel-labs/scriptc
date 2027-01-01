@@ -4,6 +4,8 @@
 #ifndef SCR_LIB_H
 #define SCR_LIB_H
 
+#include <stdio.h> /* FILE in scr_fs_fopen */
+
 #include "scr_exception.h"
 
 typedef struct ScrBigInt ScrBigInt;
@@ -1033,6 +1035,21 @@ int64_t scr_fs_raw_read(int fd, void *data, size_t length, double position);
 int64_t scr_fs_raw_write(int fd, const void *data, size_t length, double position);
 int scr_fs_raw_fsync(int fd);
 int scr_fs_raw_close(int fd);
+
+/* open(2), stat(2) and fopen(3) over a runtime path (scr_lib.c). Runtime
+ * strings are UTF-8, and the Windows CRT reads a narrow path in the active
+ * ANSI code page: a runtime unit that calls open or stat directly reaches
+ * another file there when the path is not ASCII. errno is set as the libc
+ * call sets it. */
+#ifdef _WIN32
+struct stat;
+int scr_sys_open(const char *path, int flags, int mode);
+int scr_sys_stat(const char *path, struct stat *st);
+#else
+#define scr_sys_open(path, flags, mode) open((path), (flags), (mode))
+#define scr_sys_stat(path, st) stat((path), (st))
+#endif
+FILE *scr_fs_fopen(const ScrStr *path, const char *mode);
 
 /* Shared executable worker pool. `work` runs on one of four native worker
  * threads and must not touch runtime RC/exception state; `after` and

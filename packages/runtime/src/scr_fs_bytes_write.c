@@ -62,7 +62,7 @@ static void scr_fs_write_file_open_bytes(ScrStr *path, const ScrBytes *data, mod
    * encoding or mode read that threw) stops the write before the open. */
   if (scr_exc_pending()) return;
   SCR_BYTES_SNAPSHOT(data);
-  int fd = open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY | extra, mode);
+  int fd = scr_sys_open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY | extra, mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return;

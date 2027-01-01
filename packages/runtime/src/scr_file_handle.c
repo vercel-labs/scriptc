@@ -254,7 +254,7 @@ ScrFileHandle *scr_file_handle_open(ScrStr *path, ScrStr *flags, double mode) {
   int of = scr_file_handle_open_flags(flags);
   if (of < 0) return NULL;
   if (!scr_file_handle_mode_valid(mode)) return NULL;
-  int fd = open(path->data, of | O_BINARY | SCR_FILE_HANDLE_NOINHERIT, (mode_t)mode);
+  int fd = scr_sys_open(path->data, of | O_BINARY | SCR_FILE_HANDLE_NOINHERIT, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return NULL;
@@ -276,7 +276,7 @@ ScrFileHandle *scr_file_handle_open(ScrStr *path, ScrStr *flags, double mode) {
 ScrFileHandle *scr_file_handle_open_read_only_nonblocking(ScrStr *path) {
   scr_file_handle_dyn_install();
   if (!scr_file_handle_path_valid(path)) return NULL;
-  int fd = open(path->data, O_RDONLY | O_NONBLOCK | O_BINARY | SCR_FILE_HANDLE_NOINHERIT);
+  int fd = scr_sys_open(path->data, O_RDONLY | O_NONBLOCK | O_BINARY | SCR_FILE_HANDLE_NOINHERIT, 0);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return NULL;

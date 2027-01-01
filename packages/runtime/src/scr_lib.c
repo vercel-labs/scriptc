@@ -123,13 +123,65 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
   return wide;
 }
 
+/* The path calls of node:fs. Runtime strings are UTF-8, and the CRT's narrow
+ * calls read a path in the active ANSI code page, so each of these converts
+ * the path and calls the wide form. errno is the CRT's. None touches runtime
+ * state: worker-pool steps open files through scr_sys_open. */
+static WCHAR *scr_sys_wide(const char *path) {
+  WCHAR *wide = scr_win_wide_utf8(path, strlen(path));
+  if (!wide) errno = scr_fs_win_errno(GetLastError());
+  return wide;
+}
+
+/* Frees the converted path and keeps the errno of the call that used it. */
+static int scr_sys_done(WCHAR *wide, int result) {
+  int error = errno;
+  free(wide);
+  errno = error;
+  return result;
+}
+
+int scr_sys_open(const char *path, int flags, int mode) {
+  WCHAR *wide = scr_sys_wide(path);
+  return wide ? scr_sys_done(wide, _wopen(wide, flags, mode)) : -1;
+}
+
+int scr_sys_stat(const char *path, struct stat *st) {
+  WCHAR *wide = scr_sys_wide(path);
+  return wide ? scr_sys_done(wide, wstat(wide, st)) : -1;
+}
+
+/* Windows has no directory mode bits; the CRT mkdir takes one argument. */
+static int scr_sys_mkdir(const char *path, mode_t mode) {
+  (void)mode;
+  WCHAR *wide = scr_sys_wide(path);
+  return wide ? scr_sys_done(wide, _wmkdir(wide)) : -1;
+}
+
+static int scr_sys_rmdir(const char *path) {
+  WCHAR *wide = scr_sys_wide(path);
+  return wide ? scr_sys_done(wide, _wrmdir(wide)) : -1;
+}
+
+static int scr_sys_unlink(const char *path) {
+  WCHAR *wide = scr_sys_wide(path);
+  return wide ? scr_sys_done(wide, _wunlink(wide)) : -1;
+}
+
+static int scr_sys_chmod(const char *path, mode_t mode) {
+  WCHAR *wide = scr_sys_wide(path);
+  return wide ? scr_sys_done(wide, _wchmod(wide, mode)) : -1;
+}
+
+static int scr_sys_access(const char *path, int mode) {
+  WCHAR *wide = scr_sys_wide(path);
+  return wide ? scr_sys_done(wide, _waccess(wide, mode)) : -1;
+}
+
 /* The CRT has no symlink view, so its internal lstat users degrade to stat.
  * The public Stats path below bypasses this seam and opens the final component
  * as a reparse point for lstatSync, matching Node's no-follow split. */
-#define lstat stat
-
-/* Windows has no directory mode bits; the CRT mkdir takes one argument. */
-#define scr_sys_mkdir(p, m) ((void)(m), mkdir(p))
+#define scr_sys_lstat scr_sys_stat
 
 /* openSync's "rs"/"sa" flags: no O_SYNC on the CRT — degrade to non-sync
  * opens (Node on Windows maps O_SYNC to FILE_FLAG_WRITE_THROUGH; the
@@ -181,6 +233,11 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #endif
 
 #define scr_sys_mkdir(p, m) mkdir((p), (m))
+#define scr_sys_rmdir(p) rmdir(p)
+#define scr_sys_unlink(p) unlink(p)
+#define scr_sys_chmod(p, m) chmod((p), (m))
+#define scr_sys_access(p, m) access((p), (m))
+#define scr_sys_lstat(p, st) lstat((p), (st))
 
 extern char **environ; /* env snapshot (scr_env_pairs) */
 
@@ -5301,14 +5358,22 @@ static const char *scr_errno_text(int e) {
 /* Node on WINDOWS reports fs error paths ABSOLUTIZED and backslashed
  * (its fs binding hands the Windows API namespaced absolute paths and the
  * error keeps that spelling): open("no.bin") fails with "... open
- * 'C:\cwd\no.bin'". _fullpath reproduces exactly that resolution. POSIX
- * Node reports the path as given — the passthrough arm. */
+ * 'C:\cwd\no.bin'". _wfullpath reproduces exactly that resolution, and a
+ * UTF-16 unit of its answer takes at most three UTF-8 bytes. POSIX Node
+ * reports the path as given — the passthrough arm. */
 #ifdef _WIN32
-static const char *scr_fs_err_path(const ScrStr *path, char buf[PATH_MAX]) {
-  return _fullpath(buf, path->data, PATH_MAX) != NULL ? buf : path->data;
+#define SCR_FS_ERR_PATH_MAX (3 * PATH_MAX)
+static const char *scr_fs_err_path(const ScrStr *path, char buf[SCR_FS_ERR_PATH_MAX]) {
+  WCHAR *wide = scr_fs_win_wide(path);
+  WCHAR full[PATH_MAX];
+  bool ok = wide && _wfullpath(full, wide, PATH_MAX) != NULL &&
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, buf, SCR_FS_ERR_PATH_MAX, NULL, NULL) > 0;
+  free(wide);
+  return ok ? buf : path->data;
 }
 #else
-static const char *scr_fs_err_path(const ScrStr *path, char buf[PATH_MAX]) {
+#define SCR_FS_ERR_PATH_MAX PATH_MAX
+static const char *scr_fs_err_path(const ScrStr *path, char buf[SCR_FS_ERR_PATH_MAX]) {
   (void)buf;
   return path->data;
 }
@@ -5358,7 +5423,7 @@ ScrError *scr_fs_error(int e, const char *op, const ScrStr *path) {
   char namebuf[16];
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
-  char pathbuf[PATH_MAX];
+  char pathbuf[SCR_FS_ERR_PATH_MAX];
   ScrStr *lossy = NULL;
   const char *shown = "";
   if (path) {
@@ -5456,7 +5521,7 @@ void scr_fs_throw_system_error(const char *code, const char *prefix, int e, cons
 
 /* ── fs operations ───────────────────────────────────────────────────── */
 
-static FILE *scr_fs_fopen(const ScrStr *path, const char *mode) {
+FILE *scr_fs_fopen(const ScrStr *path, const char *mode) {
 #ifdef _WIN32
   WCHAR *wide = scr_fs_win_wide(path);
   if (!wide) { errno = scr_fs_win_errno(GetLastError()); return NULL; }
@@ -5871,7 +5936,7 @@ void scr_fs_write_file_mode(ScrStr *path, ScrStr *data, double mode) {
   if (scr_exc_pending()) return;
   /* O_BINARY: zero on POSIX; on Windows it keeps the CRT from translating
    * \n in these byte-exact writes (fopen's "wb" path already does). */
-  int fd = open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, (mode_t)mode);
+  int fd = scr_sys_open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return;
@@ -5903,7 +5968,7 @@ bool scr_fs_exists(ScrStr *path) {
   /* Like Node's existsSync: any failure (missing, EACCES on a parent, a
    * path with a null byte, ...) is simply false — never a throw. */
   if (memchr(path->data, 0, path->len)) return false;
-  return access(path->data, F_OK) == 0;
+  return scr_sys_access(path->data, F_OK) == 0;
 }
 
 bool scr_fs_exists_bytes(ScrBytes *bytes) {
@@ -6033,7 +6098,7 @@ void scr_fs_unlink(ScrStr *path) {
   int link = scr_fs_win_remove_link(path->data, path->len);
   if (link != 0) { if (link < 0) scr_fs_throw(errno, "unlink", path); return; }
 #endif
-  if (unlink(path->data) != 0) scr_fs_throw(errno, "unlink", path);
+  if (scr_sys_unlink(path->data) != 0) scr_fs_throw(errno, "unlink", path);
 }
 
 void scr_fs_chmod(ScrStr *path, double mode) {
@@ -6041,14 +6106,14 @@ void scr_fs_chmod(ScrStr *path, double mode) {
   if (!scr_fs_path_ok(path, "path")) return;
   double parsed;
   if (!scr_fs_mode_number_valid(mode, "mode", &parsed)) return;
-  if (chmod(path->data, (mode_t)parsed) != 0) scr_fs_throw(errno, "chmod", path);
+  if (scr_sys_chmod(path->data, (mode_t)parsed) != 0) scr_fs_throw(errno, "chmod", path);
 }
 
 void scr_fs_chmod_str_mode(ScrStr *path, ScrStr *mode) {
   if (!scr_fs_path_ok(path, "path")) return;
   double parsed;
   if (!scr_fs_mode_octal(mode, "mode", &parsed)) return;
-  if (chmod(path->data, (mode_t)parsed) != 0) scr_fs_throw(errno, "chmod", path);
+  if (scr_sys_chmod(path->data, (mode_t)parsed) != 0) scr_fs_throw(errno, "chmod", path);
 }
 
 static void scr_fs_throw_nopath(int e, const char *op);
@@ -6178,7 +6243,7 @@ bool scr_fs_flags_number_valid(double flags, double *out) {
  * translation off on Windows). */
 double scr_fs_open_flags(ScrStr *path, int of, double mode) {
   of |= SCR_FS_OPEN_NOINHERIT;
-  int fd = open(path->data, of | O_BINARY, (mode_t)mode);
+  int fd = scr_sys_open(path->data, of | O_BINARY, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return 0;
@@ -6237,7 +6302,7 @@ double scr_fs_open_mask(ScrStr *path, double flags, double mode) {
   if (bits & 32) native |= O_NONBLOCK;
 #endif
   native |= SCR_FS_OPEN_NOINHERIT;
-  int fd = open(path->data, native | O_BINARY, (mode_t)mode);
+  int fd = scr_sys_open(path->data, native | O_BINARY, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return 0;
@@ -7107,7 +7172,7 @@ void scr_fs_close(double fd) {
  * state, no exceptions. Each answers its result, or -errno. A negative
  * position reads or writes at the current file offset. */
 int scr_fs_raw_open(const char *path, int flags, int mode) {
-  int fd = open(path, flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (mode_t)mode);
+  int fd = scr_sys_open(path, flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (mode_t)mode);
   return fd < 0 ? -errno : fd;
 }
 
@@ -7140,7 +7205,7 @@ void scr_fs_throw2(int e, const char *op, const ScrStr *src, const ScrStr *dest)
   char namebuf[16];
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
-  char srcbuf[PATH_MAX], destbuf[PATH_MAX];
+  char srcbuf[SCR_FS_ERR_PATH_MAX], destbuf[SCR_FS_ERR_PATH_MAX];
   ScrStr *shown_src_str = scr_fs_err_utf8(src);
   ScrStr *shown_dest_str = scr_fs_err_utf8(dest);
   const char *shown_src = scr_fs_err_path(shown_src_str, srcbuf);
@@ -7272,7 +7337,7 @@ void scr_fs_copyfile(ScrStr *src, ScrStr *dest) {
    * mode option's getter threw at the call) stops it before either path is
    * opened. */
   if (scr_exc_pending()) return;
-  int in = open(src->data, O_RDONLY | O_BINARY);
+  int in = scr_sys_open(src->data, O_RDONLY | O_BINARY, 0);
   if (in < 0) {
     scr_fs_throw2(errno, "copyfile", src, dest);
     return;
@@ -7284,7 +7349,7 @@ void scr_fs_copyfile(ScrStr *src, ScrStr *dest) {
     scr_fs_throw2(e, "copyfile", src, dest);
     return;
   }
-  int out = open(dest->data, O_WRONLY | O_CREAT | O_BINARY, st.st_mode & 07777);
+  int out = scr_sys_open(dest->data, O_WRONLY | O_CREAT | O_BINARY, st.st_mode & 07777);
   if (out < 0) {
     int e = errno;
     close(in);
@@ -7493,7 +7558,7 @@ void scr_fs_rm(ScrStr *path) {
    * refuse directories (ERR_FS_EISDIR: removing one requires `recursive`),
    * then unlink. */
   struct stat st;
-  if (lstat(path->data, &st) != 0) {
+  if (scr_sys_lstat(path->data, &st) != 0) {
     scr_fs_throw(errno, "lstat", path);
     return;
   }
@@ -7506,7 +7571,7 @@ void scr_fs_rm(ScrStr *path) {
 
 void scr_fs_rmdir(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return;
-  if (rmdir(path->data) != 0) scr_fs_throw(errno, "rmdir", path);
+  if (scr_sys_rmdir(path->data) != 0) scr_fs_throw(errno, "rmdir", path);
 }
 
 /* ── fs option forms ─────────────────────────────────────────────────
@@ -7535,7 +7600,7 @@ static void scr_mkdir_rec(char *path, size_t len, mode_t mode) {
   int e = errno;
   struct stat st;
   if (e == EEXIST) {
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
+    if (scr_sys_stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
   } else if (e == ENOENT) {
     /* Parent: trim trailing separators, the last component, then the
      * separator run before it (keep "/" itself). */
@@ -7551,7 +7616,7 @@ static void scr_mkdir_rec(char *path, size_t len, mode_t mode) {
        * FILE; the CRT answers ENOENT for that too. Node on Windows still
        * reports ENOTDIR with the full requested path — recover the
        * distinction from the parent's stat before recursing. */
-      if (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
+      if (scr_sys_stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
         path[i] = saved;
         ScrStr *full = scr_str_new(path, len);
         scr_fs_throw(ENOTDIR, "mkdir", full);
@@ -7564,7 +7629,7 @@ static void scr_mkdir_rec(char *path, size_t len, mode_t mode) {
       if (scr_exc_pending()) return;
       if (scr_sys_mkdir(path, mode) == 0) return;
       e = errno;
-      if (e == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
+      if (e == EEXIST && scr_sys_stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
     }
   }
   ScrStr *p = scr_str_new(path, len);
@@ -7600,7 +7665,7 @@ static bool scr_fs_mkdirp_exists(char *buf, size_t len) {
   char saved = buf[len];
   buf[len] = 0;
   struct stat st;
-  int rc = len == 0 ? stat(".", &st) : stat(buf, &st);
+  int rc = scr_sys_stat(len == 0 ? "." : buf, &st);
   int e = errno;
   buf[len] = saved;
   return rc == 0 || e != ENOENT;
@@ -7660,7 +7725,7 @@ static void scr_rm_fail_set(ScrRmFail *f, int err, const char *op, const char *p
 }
 
 static int scr_rm_unlink(const char *path, size_t len) {
-  if (unlink(path) == 0) return 0;
+  if (scr_sys_unlink(path) == 0) return 0;
 #ifdef _WIN32
   /* Node's Windows removal clears a file's read-only attribute before
    * retrying. Private staged runtime objects intentionally use mode 0400. */
@@ -7688,6 +7753,50 @@ static int scr_rm_unlink(const char *path, size_t len) {
   return -1;
 }
 
+/* The directory stream of the tree removal below, whose entry names are
+ * UTF-8 on every platform. Windows reads the wide stream: the narrow one
+ * answers names in the active ANSI code page. A name that is not valid
+ * UTF-16 ends the listing, so the directory's rmdir reports ENOTEMPTY. */
+#ifdef _WIN32
+typedef struct {
+  _WDIR *stream;
+  char name[3 * sizeof(((struct _wdirent *)0)->d_name) / sizeof(wchar_t)];
+} ScrRmDir;
+
+static ScrRmDir *scr_rm_opendir(const char *path) {
+  WCHAR *wide = scr_sys_wide(path);
+  if (!wide) return NULL;
+  _WDIR *stream = _wopendir(wide);
+  (void)scr_sys_done(wide, 0);
+  if (!stream) return NULL;
+  ScrRmDir *d = malloc(sizeof *d);
+  if (!d) scr_trap("scriptc: out of memory\n");
+  d->stream = stream;
+  return d;
+}
+
+static const char *scr_rm_readdir(ScrRmDir *d) {
+  const struct _wdirent *ent = _wreaddir(d->stream);
+  if (!ent) return NULL;
+  int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, ent->d_name, -1, d->name, sizeof d->name, NULL, NULL);
+  return size > 0 ? d->name : NULL;
+}
+
+static void scr_rm_closedir(ScrRmDir *d) {
+  _wclosedir(d->stream);
+  free(d);
+}
+#else
+typedef DIR ScrRmDir;
+#define scr_rm_opendir(path) opendir(path)
+#define scr_rm_closedir(d) closedir(d)
+
+static const char *scr_rm_readdir(ScrRmDir *d) {
+  const struct dirent *ent = readdir(d);
+  return ent ? ent->d_name : NULL;
+}
+#endif
+
 /* Post-order tree removal for rmSync's recursive form. Stops at (and
  * records) the first failure, with the failing path and syscall name. */
 static void scr_rm_tree_e(const char *path, size_t len, ScrRmFail *f) {
@@ -7696,7 +7805,7 @@ static void scr_rm_tree_e(const char *path, size_t len, ScrRmFail *f) {
   if (link != 0) { if (link < 0) scr_rm_fail_set(f, errno, "unlink", path, len); return; }
 #endif
   struct stat st;
-  if (lstat(path, &st) != 0) {
+  if (scr_sys_lstat(path, &st) != 0) {
     scr_rm_fail_set(f, errno, "lstat", path, len);
     return;
   }
@@ -7704,31 +7813,31 @@ static void scr_rm_tree_e(const char *path, size_t len, ScrRmFail *f) {
     if (scr_rm_unlink(path, len) != 0) scr_rm_fail_set(f, errno, "unlink", path, len);
     return;
   }
-  DIR *d = opendir(path);
+  ScrRmDir *d = scr_rm_opendir(path);
   if (!d) {
     scr_rm_fail_set(f, errno, "scandir", path, len);
     return;
   }
-  const struct dirent *ent;
-  while ((ent = readdir(d)) != NULL) {
-    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-    size_t namelen = strlen(ent->d_name);
+  const char *name;
+  while ((name = scr_rm_readdir(d)) != NULL) {
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+    size_t namelen = strlen(name);
     char *child = malloc(len + 1 + namelen + 1);
     if (!child) {
       scr_trap("scriptc: out of memory\n");
     }
     memcpy(child, path, len);
     child[len] = '/';
-    memcpy(child + len + 1, ent->d_name, namelen + 1);
+    memcpy(child + len + 1, name, namelen + 1);
     scr_rm_tree_e(child, len + 1 + namelen, f);
     free(child);
     if (f->err != 0) {
-      closedir(d);
+      scr_rm_closedir(d);
       return;
     }
   }
-  closedir(d);
-  if (rmdir(path) != 0) scr_rm_fail_set(f, errno, "rmdir", path, len);
+  scr_rm_closedir(d);
+  if (scr_sys_rmdir(path) != 0) scr_rm_fail_set(f, errno, "rmdir", path, len);
 }
 
 /* One rm attempt (the shared core of both option forms): lstat dispatch,
@@ -7740,7 +7849,7 @@ static void scr_fs_rm_attempt(ScrStr *path, bool recursive, bool force, ScrRmFai
   if (link != 0) { if (link < 0) scr_rm_fail_set(f, errno, "unlink", path->data, path->len); return; }
 #endif
   struct stat st;
-  if (lstat(path->data, &st) != 0) {
+  if (scr_sys_lstat(path->data, &st) != 0) {
     if (force && errno == ENOENT) return; /* Node: force swallows ENOENT */
     scr_rm_fail_set(f, errno, "lstat", path->data, path->len);
     return;
@@ -8006,7 +8115,7 @@ void scr_fs_access(ScrStr *path, double mode) {
    * Windows treats X_OK as F_OK, so mask it down to the R/W bits. */
   m &= 6;
 #endif
-  if (access(path->data, m) != 0) scr_fs_throw(errno, "access", path);
+  if (scr_sys_access(path->data, m) != 0) scr_fs_throw(errno, "access", path);
 }
 
 /* The no-path variant of the fs error shape — Node's fd reads report
@@ -8535,7 +8644,7 @@ static ScrStats *scr_stats_of_crt(const struct stat *st) {
 
 static ScrStats *scr_stats_crt_fallback(const ScrStr *path, const char *op) {
   struct stat st;
-  if (stat(path->data, &st) != 0) {
+  if (scr_sys_stat(path->data, &st) != 0) {
     scr_fs_throw(errno, op, path);
     return NULL;
   }
@@ -9248,7 +9357,7 @@ ScrStats *scr_stats_poll_path(ScrStr *path, int *error) {
   /* The CRT snapshot states what the probe can see without opening a
    * handle: the poll needs the errno, not Win32's extended attributes. */
   struct stat st;
-  if (stat(path->data, &st) != 0) {
+  if (scr_sys_stat(path->data, &st) != 0) {
     *error = errno;
     return NULL;
   }
@@ -9849,7 +9958,7 @@ ScrArr *scr_fs_readdir_recursive(ScrStr *base) {
       scr_arr_release(parts);
       scr_arr_push_ref(out, scr_path_relative(base, full));
       struct stat st;
-      if (stat(full->data, &st) == 0 && S_ISDIR(st.st_mode)) {
+      if (scr_sys_stat(full->data, &st) == 0 && S_ISDIR(st.st_mode)) {
         if (len == cap) {
           cap *= 2;
           queue = realloc(queue, cap * sizeof *queue);
@@ -10165,7 +10274,7 @@ ScrScandir *scr_fs_scandir_recursive(ScrStr *base) {
          * entry out of the queue, like the names-only walk. */
         ScrStr *full = scr_fs_join2(queue[at], name);
         struct stat st;
-        is_dir = stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
+        is_dir = scr_sys_stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
         if (!is_dir) scr_str_release(full);
         else {
           if (qlen == qcap) {
@@ -10264,14 +10373,14 @@ ScrScandir *scr_fs_scandir_recursive_async(ScrStr *base, bool follow_links) {
         /* DT_UNKNOWN still needs stat(2) to know what the entry is. */
         ScrStr *full = scr_fs_join2(top.dir, name);
         struct stat st;
-        is_dir = stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
+        is_dir = scr_sys_stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
         scr_str_release(full);
       } else if (!is_dir && kind == 3) {
         /* A symlink is a directory only when the walk follows links. */
         if (follow_links) {
           ScrStr *full = scr_fs_join2(top.dir, name);
           struct stat st;
-          is_dir = stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
+          is_dir = scr_sys_stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
           scr_str_release(full);
         }
       }
@@ -10346,13 +10455,13 @@ ScrArr *scr_fs_readdir_recursive_async(ScrStr *base) {
       if (!is_dir && kind == 0) {
         ScrStr *full = scr_fs_join2(top.dir, name);
         struct stat st;
-        is_dir = stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
+        is_dir = scr_sys_stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
         scr_str_release(full);
       } else if (!is_dir && kind == 3) {
         /* The names-only form follows a symlinked directory. */
         ScrStr *full = scr_fs_join2(top.dir, name);
         struct stat st;
-        is_dir = stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
+        is_dir = scr_sys_stat(full->data, &st) == 0 && S_ISDIR(st.st_mode);
         scr_str_release(full);
       }
       if (is_dir) {

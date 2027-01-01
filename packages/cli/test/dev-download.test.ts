@@ -463,6 +463,23 @@ describe("installing the pinned Node.js binary", () => {
   });
 
   test.skipIf(process.platform === "win32")(
+    "refuses a cache root under another user's sticky directory",
+    () => {
+      // Another user's sticky directory keeps other users out, but its owner
+      // can still replace the cache root under it. The directory sits in the
+      // system temporary directory, so it is the only ancestor this user owns.
+      const shared = mkdtempSync(join(tmpdir(), "scriptc-dev-sticky-"));
+      temporary.push(shared);
+      chmodSync(shared, 0o1777);
+      expect(() =>
+        assertSafeAncestors(join(shared, "cache"), { owner: process.getuid!() + 1 }),
+      ).toThrow(/another user owns it/);
+      // This user's own sticky directory is still a safe place to cache under.
+      expect(assertSafeAncestors(join(shared, "cache"))).toBe(join(shared, "cache"));
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
     "refuses a cache root under a directory other users can write",
     () => {
       const open = join(directory(), "open");

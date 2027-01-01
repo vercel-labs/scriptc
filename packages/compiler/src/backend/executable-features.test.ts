@@ -124,4 +124,29 @@ describe("the link features of a program", () => {
     const coff = executableLinkFeatures(mod, false, false, true);
     expect(coff).toMatchObject({ dynAsync: true, eventTarget: true, emitter: true, symbol: true });
   });
+
+  test("a Windows fs program links the write units its selected unit refers to", () => {
+    // fs.promises.writeFile over a Buffer selects scr_fs_bytes_write.c, whose
+    // checked-data options writes call scr_fs_flags.c. An untyped path selects
+    // scr_fs_path_value.c, whose untyped-descriptor write calls
+    // scr_fs_bytes_write.c. COFF keeps those functions, so the pack link needs
+    // the units they call. ELF and Mach-O drop the unreachable callers and
+    // keep the pay-for-use floor.
+    const mod = holding(null);
+    const bytes = { ...moduleRuntimeFeatures(mod), fsBytesWrites: true };
+    expect(executableLinkFeatures(mod, false, false, false, bytes).fsFlags).toBeUndefined();
+    expect(executableLinkFeatures(mod, false, false, true, bytes).fsFlags).toBe(true);
+    const path = { ...moduleRuntimeFeatures(mod), fsPathValue: true };
+    const elf = executableLinkFeatures(mod, false, false, false, path);
+    expect(elf.fsBytesWrites).toBeUndefined();
+    expect(elf.fsFlags).toBeUndefined();
+    expect(executableLinkFeatures(mod, false, false, true, path)).toMatchObject({
+      fsBytesWrites: true,
+      fsFlags: true,
+    });
+    // A program that reaches neither unit links neither.
+    const plain = executableLinkFeatures(mod, false, false, true);
+    expect(plain.fsBytesWrites).toBeUndefined();
+    expect(plain.fsFlags).toBeUndefined();
+  });
 });

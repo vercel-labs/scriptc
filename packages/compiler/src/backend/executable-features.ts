@@ -280,6 +280,14 @@ export function executableLinkFeatures(
   // for another reason (util's text styling links it for the styled
   // renderer) needs the event-target unit and the units it requires.
   if (coff && linked.dynAsync === true) linked.eventTarget = true;
+  // COFF keeps every function of the fs write units too. scr_fs_path_value.c
+  // has the untyped-descriptor write, which calls scr_fs_bytes_write.c, and
+  // that unit has the checked-data options writes, which call
+  // scr_fs_flags.c. A program that links the first unit of either pair for
+  // another function (an untyped path, fs.promises.writeFile over a Buffer)
+  // links the second on Windows. The pairs chain, so their order matters.
+  if (coff && linked.fsPathValue === true) linked.fsBytesWrites = true;
+  if (coff && linked.fsBytesWrites === true) linked.fsFlags = true;
   // The rules above add a unit after the requirement table ran, so it runs
   // once more over what they added.
   return withRequiredLinkFeatures(linked);

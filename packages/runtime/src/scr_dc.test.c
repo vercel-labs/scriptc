@@ -88,6 +88,22 @@ static void check_message(const char *what, const char *expected, size_t expecte
   if (scr_exc_pending()) scr_exc_clear();
 }
 
+/* A typed `unknown[]` crosses the checked-dynamic boundary as a typed-ref
+ * capsule of a dyn array: the capsule the runtime hands a compiled caller. */
+static void *capsule_retain(void *p) { return scr_dyn_retain((ScrDyn *)p); }
+static void capsule_release(void *p) { scr_dyn_release((ScrDyn *)p); }
+static ScrDyn *capsule_materialize(void *p) { return scr_dyn_retain((ScrDyn *)p); }
+
+/* What the wrapped call received: how many arguments, and the first one. */
+static size_t call_argc;
+static double call_first;
+static ScrDyn *count_args(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  call_argc = argc;
+  call_first = argc > 0 && args[0] != NULL && args[0]->kind == SCR_DYN_NUM ? args[0]->v.num : -1;
+  return scr_dyn_undefined();
+}
+
 /* A string boxed with no extra reference held (scr_dyn_new_str retains). */
 static ScrDyn *str_dyn(const char *data, size_t len) {
   ScrStr *s = scr_str_new(data, len);
@@ -304,6 +320,29 @@ int main(void) {
   check_message("1 MiB utf8 subscription", big_message, sizeof big_message - 1);
   scr_dyn_release(big_str);
   scr_dyn_release(channel_name);
+
+  /* An array that crosses as a typed-ref capsule is the call's argument
+   * vector: its elements reach the callback instead of counting as none. */
+  {
+    ScrDyn *arr = scr_dyn_new_arr();
+    scr_dyn_arr_push(arr, scr_dyn_new_num(7));
+    scr_dyn_arr_push(arr, str_dyn("x", 1));
+    ScrDyn *capsule = scr_dyn_new_typed_ref(arr, capsule_retain, capsule_release, "array:unknown",
+                                           13, capsule_materialize, NULL);
+    ScrDyn *plain_name = str_dyn("test:typed-args", 15);
+    double plain = scr_dc_channel(plain_name);
+    ScrDyn *fn = fn_dyn(count_args, "countArgs");
+    ScrDyn *ctx = scr_dyn_new_obj();
+    ScrDyn *r = scr_dc_chan_run_stores(plain, ctx, fn, NULL, capsule);
+    if (r != NULL) scr_dyn_release(r);
+    printf("typed arguments: %zu %g\n", call_argc, call_first);
+    check(call_argc == 2 && call_first == 7, "typed arguments");
+    scr_dyn_release(ctx);
+    scr_dyn_release(fn);
+    scr_dyn_release(plain_name);
+    scr_dyn_release(capsule);
+    scr_dyn_release(arr);
+  }
 
   if (failures == 0) printf("diagnostics channel argument checks passed\n");
   return failures == 0 ? 0 : 1;

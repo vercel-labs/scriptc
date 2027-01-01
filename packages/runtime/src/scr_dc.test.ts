@@ -82,6 +82,8 @@ test.skipIf(process.platform === "win32")(
           "28-unit astral subscription: ok",
           "29-unit astral subscription: ok",
           "1 MiB utf8 subscription: ok",
+          "typed arguments: 2 7",
+          "typed arguments: ok",
           "diagnostics channel argument checks passed",
         ].join("\n") + "\n",
       );

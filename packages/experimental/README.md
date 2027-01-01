@@ -121,6 +121,8 @@ Under Node.js each family is a `WeakMap` per thread.
 
 `InlineArray<T>` marks an array field of a `ProgramLifetime` class (`@scriptc/types`) whose elements scriptc keeps in the instance itself, after its other fields, instead of in an array object of their own. It suits a program with millions of short arrays that never change once built, such as the children of each node of a syntax tree.
 
+An array field of a `ProgramLifetime` class keeps its elements in the instance without the annotation too, when the whole program shows that the field keeps the rules below. Write `InlineArray<T>` to require the layout: scriptc then reports a field that does not keep the rules (SC7009), where a field without the annotation keeps an ordinary array and builds without a diagnostic. A field that only a dynamic view of its instances would read stays an ordinary array either way, with a warning (SC6105).
+
 ```ts
 import type { ProgramLifetime } from "@scriptc/types";
 import type { InlineArray } from "@scriptc/experimental";
@@ -275,6 +277,7 @@ NODE_OPTIONS=--disallow-code-generation-from-strings node --require @scriptc/exp
 ```
 
 The hook prints a warning to stderr when the flag is missing, or when the running Node.js version differs from the release the refusal data describes.
+
 ## Dual-run testing
 
 `@scriptc/experimental/dual-run` runs a test file twice, once under Node.js and once as the executable scriptc builds, and compares the runs: test names, pass and fail results, assertion messages, program output and the exit code, with durations and stack frames normalized away. It is Node.js tooling, so a scriptc-built program cannot call it, and a compiled program never needs to.
@@ -310,4 +313,3 @@ $ node --test --test-reporter=@scriptc/experimental/dual-run/reporter --test-rep
 ```
 
 It prints one line per file, shows a diff when the two runs differ, reports a file whose Node.js output itself varies as flaky, and fails the run on a difference. Both forms build through the `scriptc` command and its executable cache, found from `SCRIPTC_BIN`, `node_modules/.bin` or `PATH`. See [dual-run testing](https://scriptc.dev/docs/dual-run).
-

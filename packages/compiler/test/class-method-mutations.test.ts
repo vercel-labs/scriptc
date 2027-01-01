@@ -211,3 +211,32 @@ console.log(lamp.toggle());
   // The method has a slot the write can replace, which calls consult.
   expect(await callersOf(source, "%Lamp.toggle")).toContain("%method.value:%Lamp.toggle");
 });
+
+const freshHolder = `
+class Service {
+  hits = 0;
+  handle(): number { return ++this.hits; }
+}
+const service = new Service();
+const holder: any = { service };
+const retained: any[] = [];
+function retain(h: any): void { retained.push(h); }
+ALIAS
+function keyName(): string { return "handle"; }
+holder[keyName()] = () => 42;
+console.log(service.handle());
+`;
+
+test("a fresh holder that a helper receives keeps checked dispatch", async () => {
+  // The helper keeps an alias of the holder, so the member it replaces under a
+  // key the census cannot name must stay observable to the typed call: the
+  // call tests the receiver's own properties before the class's method.
+  const source = freshHolder.replace("ALIAS", "retain(holder);");
+  expect(await callersOf(source, "%class.methodsIntact:Service")).not.toEqual([]);
+});
+
+test("a fresh holder the census alone can reach keeps method calls direct", async () => {
+  const source = freshHolder.replace("ALIAS", "");
+  expect(await callersOf(source, "%class.methodsIntact:Service")).toEqual([]);
+  expect(await callersOf(source, "%Service.handle")).not.toEqual([]);
+});

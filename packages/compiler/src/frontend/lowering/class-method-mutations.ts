@@ -61,6 +61,31 @@ export function mayReplacePrototype(
   return facts.all || (info.decl !== null && facts.decls.has(info.decl));
 }
 
+/** Whether every use of an identifier is reading or writing a member of the
+ * object it names, or asking its type: the uses that keep a fresh allocation
+ * provably unshared. Any other use hands the object to other code. */
+function memberOrTypeofUse(reference: ts.Identifier): boolean {
+  let node: ts.Node = reference;
+  for (;;) {
+    const parent = node.parent;
+    if (
+      ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isTypeAssertion(parent) ||
+      ts.isSatisfiesExpression(parent) ||
+      ts.isNonNullExpression(parent)
+    ) {
+      node = parent;
+      continue;
+    }
+    return (
+      ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+        parent.expression === node) ||
+      ts.isTypeOfExpression(parent)
+    );
+  }
+}
+
 /** Census observable slots before choosing native calls. Names are shared
  * conservatively across classes: aliases cannot hide a named replacement. */
 export function collectClassMethodMutations(
@@ -99,6 +124,10 @@ export function collectClassMethodMutations(
    * is a definition whose target type leaves no bound. */
   const definedInstanceKeys: { name: string; receiver: ts.Expression | null }[] = [];
   const globals: ts.Identifier[] = [];
+  /** Every identifier reference the census walked that is not a member access
+   * or a typeof operand, by name: these are the uses that can hand a binding
+   * to other code (freshReceiver). */
+  const referencesByName = new Map<string, ts.Identifier[]>();
   const jsAssignments: (ts.PropertyAccessExpression | ts.ElementAccessExpression)[] = [];
   const computedMethods: ts.Expression[] = [];
   const typedClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
@@ -139,6 +168,11 @@ export function collectClassMethodMutations(
   for (const file of files) {
     if (isJsSourceFile(file) && !lowerer.checkedJsFile(file)) continue;
     ts.walkPreorder(file, (node) => {
+      if (ts.isIdentifier(node) && !memberOrTypeofUse(node)) {
+        const references = referencesByName.get(node.text);
+        if (references === undefined) referencesByName.set(node.text, [node]);
+        else references.push(node);
+      }
       if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) typedClasses.push(node);
       // A LEGACY accessor decorator gets the property's get/set descriptor
       // and may replace either half; the accessor's reads and writes must be
@@ -196,8 +230,25 @@ export function collectClassMethodMutations(
   // Structural types can be live views of class instances. A fresh
   // allocation in a constant binding proves that a dictionary write cannot
   // replace a class method without relying on its declared shape.
+  // A reference to the binding that is not a member access hands the object
+  // to code the census cannot see, and a helper that receives it can install a
+  // member under any key (`any` types a parameter loosely enough), so a
+  // binding that escaped proves nothing.
+  const escapesBinding = (name: ts.Identifier): boolean => {
+    const symbol = lowerer.checker.getSymbolAtLocation(name);
+    if (symbol === undefined) return true;
+    const candidates = referencesByName.get(name.text);
+    if (candidates === undefined) return true;
+    for (const reference of candidates) {
+      if (reference === name) continue;
+      if (lowerer.checker.getSymbolAtLocation(reference) !== symbol) continue;
+      if (!memberOrTypeofUse(reference)) return true;
+    }
+    return false;
+  };
   const freshReceiver = (value: ts.Expression): boolean => {
     value = withoutParenthesesAssertionsNonNull(value);
+    let escaped = false;
     if (ts.isIdentifier(value)) {
       const symbol = lowerer.checker.getSymbolAtLocation(value);
       const decl = symbol && symbol.declarations[0];
@@ -210,8 +261,10 @@ export function collectClassMethodMutations(
         !decl.initializer
       )
         return false;
+      escaped = escapesBinding(decl.name);
       value = withoutParenthesesAssertionsNonNull(decl.initializer);
     }
+    if (escaped) return false;
     if (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value)) return true;
     return (
       ts.isCallExpression(value) &&
@@ -247,6 +300,12 @@ export function collectClassMethodMutations(
   const unknownSlotWrites: SlotBinding[][] = [];
   /** A binding a write reads its value from: an alias of that binding. */
   const aliasedBindings = new Set<SlotBinding>();
+  /** Values the program hands to a call or `new`. The callee can keep one and
+   * install a member under a key the census cannot name, so a chain passed
+   * this way stops being fresh (freshSlotReceiver). Resolved on first use:
+   * most programs never need the freshness proof. */
+  const escapeArguments: ts.Expression[] = [];
+  let escapeArgumentsApplied = false;
   /** Whether the program hands an escape position a value the census cannot
    * type, which keeps every class a candidate (see the escape walk below). */
   let escapeUnjudged = false;
@@ -451,7 +510,22 @@ export function collectClassMethodMutations(
     }
     return verdict;
   };
+  /** Records every value a call received as a non-fresh write of the chain it
+   * names, once. A helper that receives a holder can replace one of its
+   * members with a class instance under a key the census cannot name, so the
+   * holder proves nothing about the objects it holds. */
+  const applyEscapeArguments = (): void => {
+    if (escapeArgumentsApplied) return;
+    escapeArgumentsApplied = true;
+    for (const value of escapeArguments) {
+      const chain = slotChainOf(value);
+      if (chain === null) continue;
+      slotWrites.push({ chain, value, plain: false, declaration: false });
+      slotRebindings.push(chain);
+    }
+  };
   const freshSlotReceiver = (value: ts.Expression): boolean => {
+    applyEscapeArguments();
     const chain = slotChainOf(value);
     if (chain === null) return false;
     if (chain.some((binding) => aliasedBindings.has(binding))) return false;
@@ -1292,6 +1366,13 @@ export function collectClassMethodMutations(
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         lowerer.checker.prefetchRoots(node.arguments?.nodes ?? []);
         noteEscapeArgument(node);
+        // The callee receives these values whatever their types say: a helper
+        // can install a member under a key the census cannot name, so the
+        // bindings that name them stop being fresh.
+        for (const arg of node.arguments?.nodes ?? []) {
+          if (ts.isOmittedExpression(arg)) continue;
+          escapeArguments.push(ts.isSpreadElement(arg) ? arg.expression : arg);
+        }
       } else if (ts.isReturnStatement(node) && node.expression !== undefined) {
         if (isAnyOrUnknown(enclosingReturnType(node))) {
           lowerer.checker.prefetchRoots([node.expression]);

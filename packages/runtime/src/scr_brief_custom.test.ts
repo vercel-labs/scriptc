@@ -57,6 +57,8 @@ test("an argument error renders a value through its custom inspector", async () 
         "nested inspector receives its field as the receiver: ok",
         "nested inspector: The argument 'options' is invalid. Received { child: [redacted] }",
         "nested inspector: ok",
+        "nested object inspector result: The argument 'options' is invalid. Received { a: { b: { c: 1 } } }",
+        "nested object inspector result: ok",
         "throwing inspector: inspector exploded",
         "throwing inspector: ok",
         "no inspector: The argument 'options' is invalid. Received { token: 'hunter2' }",

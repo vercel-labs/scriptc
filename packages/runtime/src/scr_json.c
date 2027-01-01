@@ -14100,7 +14100,10 @@ static int scr_brief_custom_into(ScrJsonBuf *b, ScrDyn *v, int depth) {
       if (result->kind == SCR_DYN_STR) {
         scr_brief_put(b, result->v.str->data, result->v.str->len);
       } else {
-        scr_brief_into(b, result, depth + 1);
+        /* The answer replaces this value's rendering, so it is laid out at the
+         * same level: a deeper start would truncate its fields a level before
+         * util.inspect does. */
+        scr_brief_into(b, result, depth);
       }
       scr_dyn_release(result);
       answer = scr_exc_pending() ? -1 : 1;

@@ -59,7 +59,7 @@ static void report_message(const char *what, const char *required, const char *f
 
 /* What the last inspector call saw: the depth it was handed, whether its
  * receiver was the inspected value, and the answers it gives. */
-enum { INSPECT_STRING, INSPECT_OBJECT, INSPECT_THROW };
+enum { INSPECT_STRING, INSPECT_OBJECT, INSPECT_NESTED, INSPECT_THROW };
 static int inspect_mode;
 static double seen_depth = -1;
 static int seen_count;
@@ -79,6 +79,18 @@ static ScrDyn *recording(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
     ScrDyn *sanitized = scr_dyn_new_obj();
     scr_dyn_obj_set(sanitized, "safe", 4, str_dyn("yes", 3));
     return sanitized;
+  }
+  case INSPECT_NESTED: {
+    /* Three levels, as deep as util.inspect lays out a default inspection:
+     * a rendering that started one level down would print [Object] here. */
+    ScrDyn *inner = scr_dyn_new_obj();
+    ScrDyn *middle = scr_dyn_new_obj();
+    scr_dyn_obj_set(inner, "c", 1, scr_dyn_new_num(1));
+    scr_dyn_obj_set(middle, "b", 1, inner);
+    ScrDyn *outer = scr_dyn_new_obj();
+    /* set_member takes ownership of the value it stores. */
+    scr_dyn_obj_set(outer, "a", 1, middle);
+    return outer;
   }
   case INSPECT_THROW: {
     ScrStr *message = scr_str_new("inspector exploded", 18);
@@ -146,6 +158,12 @@ int main(void) {
   check(receiver_was_value, "nested inspector receives its field as the receiver");
   report_message("nested inspector", "[redacted]", "hunter2");
   scr_dyn_release(outer);
+
+  /* A nested object answer is laid out from the level of the value it
+   * replaced, so its fields are not truncated a level early. */
+  inspect_mode = INSPECT_NESTED;
+  scr_dyn_arg_value_fail("options", NULL, deep);
+  report_message("nested object inspector result", "{ a: { b: { c: 1 } } }", "[Object]");
 
   /* An inspector that throws ends the rendering with its own exception: the
    * argument error that would carry the value's fields is never built. */

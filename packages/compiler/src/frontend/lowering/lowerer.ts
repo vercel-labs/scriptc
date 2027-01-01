@@ -82,7 +82,7 @@ import {
 } from "./general-streams.js";
 import { extendAssertedRecordMembers } from "./assertion-members.js";
 import { LoweringFacts } from "./lowering-facts.js";
-import { computedEnvironmentWriteCensus, primeDefineFacts } from "./constant-conditions.js";
+import { definedConditionsFold, primeDefineFacts } from "./constant-conditions.js";
 import {
   type AdmittedOpinion,
   isJsSourceFileName,
@@ -18965,12 +18965,11 @@ export class Lowerer {
         const record = this.recordSource.get(name);
         if (record === undefined) return null;
         // A recorded unit that folded a condition `--define` fixed applies
-        // only to a program whose writer census answers as it did when the
-        // unit lowered (unit-reuse.ts candidate, same rule for this path: a
-        // build that runs code in Node.js records the census it lowered
-        // with, and a build that gains a computed environment write stops
-        // every record that folded against the old answer).
-        if (record.census !== computedEnvironmentWriteCensus(this)) return null;
+        // only to a program that may fold as it did when the unit lowered
+        // (unit-reuse.ts candidate, same rule for this path): a build that
+        // gains a computed environment write or an @scriptc/node import
+        // stops every record that folded against the old answer.
+        if (record.folds !== definedConditionsFold(this)) return null;
         return {
           record,
           fn: () => (record.fn === null ? null : decodeRecordFunction(record.fn)),
@@ -18985,7 +18984,7 @@ export class Lowerer {
         file,
         unit.source ?? null,
         unit.owners ?? [],
-        computedEnvironmentWriteCensus(this),
+        definedConditionsFold(this),
       );
     };
     const captureRecord = (name: string, record: UnitRecord | null): void => {
@@ -19661,7 +19660,7 @@ export class Lowerer {
     return {
       tables: this.journalTables(loweredUnits),
       scalars,
-      computedEnvironmentWrite: () => computedEnvironmentWriteCensus(this),
+      definedConditionsFold: () => definedConditionsFold(this),
       lowerRecorded: (name, events) => {
         this.unitEvents = events;
         const lifted = this.liftedFns.length;

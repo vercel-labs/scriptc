@@ -157,11 +157,19 @@ export function primeDefineFacts(lowerer: Lowerer): void {
   if (lowerer.define !== undefined) changesEnvironmentByComputedName(lowerer);
 }
 
-/** The writer census, settled on first ask and answered from the memo after:
- * a unit record carries it, so the same answer decides the fold and gates
- * the record that folded. */
-export function computedEnvironmentWriteCensus(lowerer: Lowerer): boolean {
-  return changesEnvironmentByComputedName(lowerer);
+/** Whether a condition `--define` fixes may fold in this build: it has the
+ * map, the program does not run code in Node.js, and no writer of the
+ * environment hides behind a name the build cannot read. A unit record
+ * carries this answer, so the build that reuses it decides the fold as the
+ * build that lowered it did — a program that starts importing @scriptc/node
+ * (an island runs its own environment writes) or gains a computed
+ * `process.env[name] = v` stops the records that folded. */
+export function definedConditionsFold(lowerer: Lowerer): boolean {
+  return (
+    lowerer.define !== undefined &&
+    !definedConditionsFollowTheRun(lowerer) &&
+    !changesEnvironmentByComputedName(lowerer)
+  );
 }
 
 /** Whether the program writes or deletes an environment variable through a

@@ -245,7 +245,7 @@ function host(lower: (name: string, state: HostState) => IrFunction | null): {
         mapTable("helpers", state.helpers),
         checkedTable("checked", () => state.checked.length),
       ],
-      computedEnvironmentWrite: () => false,
+      definedConditionsFold: () => false,
       scalars: [
         flagScalar(
           "flag",
@@ -336,7 +336,7 @@ test("a recorded wave throws when a unit changes a held function in place", () =
   const subject: WaveHost = {
     tables: [functionTable("lifted", functions, (name) => functions.some((f) => f.name === name))],
     scalars: [],
-    computedEnvironmentWrite: () => false,
+    definedConditionsFold: () => false,
     lowerRecorded: (name) => {
       if (name === "b")
         functions[0]!.locals.push({ id: "x.0", name: "x", type: { kind: "f64" } } as never);
@@ -361,7 +361,7 @@ test("a recorded wave holds the entries an applied record adds after its first l
   const subject: WaveHost = {
     tables: [functionTable("lifted", functions, (name) => functions.some((f) => f.name === name))],
     scalars: [],
-    computedEnvironmentWrite: () => false,
+    definedConditionsFold: () => false,
     lowerRecorded: (name) => {
       if (name === "b")
         functions
@@ -381,7 +381,7 @@ test("a recorded wave holds the entries an applied record adds after its first l
     events: [],
     tables: { lifted: [encodeUnitFunction(fn("%added"))!] },
     reads: {},
-    census: false,
+    folds: false,
   };
   const reuse: WaveReuse = {
     stored: (name) => (name === "a" ? { record: stored, fn: () => null } : null),
@@ -408,7 +408,7 @@ function sharedHost(grows: (name: string) => boolean): { host: WaveHost; checked
         functionTable("lifted", functions, (name) => functions.some((f) => f.name === name)),
         checkedTable("checked", () => checked.length),
       ],
-      computedEnvironmentWrite: () => false,
+      definedConditionsFold: () => false,
       scalars: [],
       lowerRecorded: (name) => {
         functions[0]!.body = [{ kind: "exprStmt", note: name } as never];
@@ -446,7 +446,7 @@ test("a record's binary function names the held functions its strings name", () 
   const subject: WaveHost = {
     tables: [functionTable("lifted", functions, (name) => functions.some((f) => f.name === name))],
     scalars: [],
-    computedEnvironmentWrite: () => false,
+    definedConditionsFold: () => false,
     lowerRecorded: () => ({
       fn: {
         ...fn("%a"),
@@ -480,7 +480,7 @@ test("a record lists the held functions it names, with their digests", () => {
   const subject: WaveHost = {
     tables: [functionTable("lifted", functions, (name) => functions.some((f) => f.name === name))],
     scalars: [],
-    computedEnvironmentWrite: () => false,
+    definedConditionsFold: () => false,
     lowerRecorded: () => {
       functions.push(fn("%own"));
       return {
@@ -515,7 +515,7 @@ function rewriteHost(touch: boolean): WaveHost {
   return {
     tables: [irDataTable("checkedValues", values)],
     scalars: [],
-    computedEnvironmentWrite: () => false,
+    definedConditionsFold: () => false,
     lowerRecorded: (name, events) => {
       if (name === "a") values.set("%k", { loc: 1 });
       if (name === "b") {

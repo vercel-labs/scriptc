@@ -928,7 +928,7 @@ export class UnitReuse {
     file: string,
     source: ts.Node | null,
     owners: readonly ts.Node[],
-    census: boolean,
+    folds: boolean,
   ): StoredRecord | null {
     if (this.previous === null || source === null) return null;
     const before = this.previous.get(file);
@@ -950,10 +950,10 @@ export class UnitReuse {
     const stored = units?.get(name);
     if (stored === undefined) return null;
     // A record that folded a condition `--define` fixed is only right in a
-    // program whose writer census answers as it did then: a computed
-    // `process.env[name] = v` anywhere turns every such condition back into
-    // a run-time read.
-    if (stored.record.census !== census) return null;
+    // program that may fold as it did then: a computed
+    // `process.env[name] = v` anywhere, or an @scriptc/node import added
+    // since, turns every such condition back into a run-time read.
+    if (stored.record.folds !== folds) return null;
     this.stats.candidates++;
     for (const other of stored.files) {
       const then = this.previous.get(other);

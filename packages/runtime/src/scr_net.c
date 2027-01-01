@@ -5737,20 +5737,19 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   }
 
   /* listen(), listen(null), listen(cb) and options whose port is null or
-   * an explicit undefined: bind an arbitrary port */
+   * an explicit undefined: bind an arbitrary port. The value stays local: a
+   * write through the bag's ordinary setter would replace an accessor the
+   * bag's owner installed for it (a capsule's adopted getter included), and
+   * Node never writes the caller's options object. */
   const ScrDyn *o_port = o.port;
   bool port_unset = a0->kind == SCR_DYN_FUNC ||
                     (o_port != NULL && (o_port->kind == SCR_DYN_NULL ||
                                         (o_port->kind == SCR_DYN_UNDEF &&
                                          scr_net_listen_in(bag, "port", 4))));
-  if (port_unset) {
-    scr_dyn_obj_set((ScrDyn *)bag, "port", 4, scr_dyn_new_num(0));
-    o_port = scr_dyn_obj_get(bag, "port", 4);
-  }
 
-  if (o_port != NULL && (o_port->kind == SCR_DYN_NUM || o_port->kind == SCR_DYN_STR)) {
+  if (port_unset || (o_port != NULL && (o_port->kind == SCR_DYN_NUM || o_port->kind == SCR_DYN_STR))) {
     double port = 0;
-    if (!scr_net_validate_port_dyn(o_port, "options.port", &port)) {
+    if (!port_unset && !scr_net_validate_port_dyn(o_port, "options.port", &port)) {
       scr_net_listen_bag_drop(&o);
       scr_dyn_release(made);
       return;

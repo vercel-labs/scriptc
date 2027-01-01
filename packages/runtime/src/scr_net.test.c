@@ -204,8 +204,31 @@ static void scr_net_test_listen(ScrNetServer *s, const char *path, bool readable
   scr_dyn_release(opts);
 }
 
+/* server.listen({ port: null }): the runtime binds an arbitrary port and
+ * leaves the caller's options alone. The value it binds stays local; a write
+ * through the bag's ordinary setter would replace the caller's own `port`
+ * entry (an accessor whose getter answers null included), and Node never
+ * writes the options object. */
+static void scr_net_test_listen_null_port(void) {
+  ScrNetServer *s = scr_net_create_server(NULL, NULL);
+  assert(s != NULL);
+  ScrDyn *opts = scr_dyn_new_obj();
+  scr_dyn_obj_set(opts, "port", 4, scr_dyn_new_null());
+  scr_net_listen_dyn(s, opts, NULL, NULL, 1, NULL, NULL, NULL);
+  ScrDyn *after = scr_dyn_obj_get(opts, "port", 4);
+  bool kept = after != NULL && after->kind == SCR_DYN_NULL;
+  printf("listen null port keeps the caller's options: %s\n", kept ? "ok" : "FAILED");
+  fflush(stdout);
+  scr_dyn_release(after);
+  scr_dyn_release(opts);
+  scr_net_server_close_direct(s, NULL);
+  scr_net_server_release(s);
+  assert(kept);
+}
+
 int main(void) {
   scr_net_install();
+  scr_net_test_listen_null_port();
   char dir[] = "/tmp/scriptc-net-chmod-XXXXXX";
   assert(mkdtemp(dir) != NULL);
   char path[sizeof dir + 8];

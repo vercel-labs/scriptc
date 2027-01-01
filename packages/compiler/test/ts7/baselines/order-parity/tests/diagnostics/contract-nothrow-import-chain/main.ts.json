@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/contract-nothrow-import-chain/text.ts",
+  "<repo>/tests/diagnostics/contract-nothrow-import-chain/main.ts"
+ ],
+ "diags": []
+}

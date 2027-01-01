@@ -884,6 +884,9 @@ export class LlWalkers {
         host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
         const v = B.tmp();
         B.line(`${v} = call ptr @scr_arr_get_ref(ptr %v, double ${i})`);
+        // A shared array conversion can leave another arm in the slot: the
+        // writer and the release below both take `elem`'s layout.
+        host.checkArrayElem?.(B, v, elem);
         B.line(`call void @${w}(ptr %b, ptr ${v})`);
         B.line(`call void ${releaseSym(host, elem)}(ptr ${v})`);
       }
@@ -950,7 +953,10 @@ export class LlWalkers {
     B.line(`${at} = getelementptr inbounds i64, ptr ${slots}, ${S} ${i}`);
     B.line(`${raw} = load i64, ptr ${at}`);
     if (elem.kind === "f64") B.line(`${v} = bitcast i64 ${raw} to double`);
-    else B.line(`${v} = inttoptr i64 ${raw} to ptr`);
+    else {
+      B.line(`${v} = inttoptr i64 ${raw} to ptr`);
+      this.host.checkArrayElem?.(B, v, elem);
+    }
     B.line(`call void @${w}(ptr %b, ${this.valTy(elem)} ${v}) ; borrowed`);
     const next = B.tmp();
     B.line(`${next} = add nuw ${S} ${i}, 1`);

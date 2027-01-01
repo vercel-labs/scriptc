@@ -8,6 +8,12 @@
  * graph. */
 import * as ts from "./ts7/adapter.js";
 import { moduleSourceCandidates } from "./module-source-candidates.js";
+import { isPathSpecifier } from "./resolve.js";
+import {
+  boundSpecifier,
+  specifierBoundContextOf,
+  type SpecifierBoundContext,
+} from "./specifier-bounds.js";
 
 /** `import type …` (default, named, or namespace): erased by Node, so
  * module order, cycle detection, init calls, package selection, and the
@@ -36,11 +42,13 @@ export function typeOnlyNamedImport(stmt: ts.ImportDeclaration): boolean {
 }
 
 /** One module reference of a program file: its specifier and whether
- * Node erases it. */
+ * Node erases it. `bounded` is a value a computed `import()` takes: it names
+ * its module at run time, so it resolves by path with no TypeScript
+ * extension or directory fallback, as lowering resolves it. */
 interface ModuleReference {
   spec: string;
   erased: boolean;
-  kind?: "import" | "require";
+  kind?: "import" | "require" | "bounded";
 }
 
 function declarationReferencesOf(sf: ts.SourceFile): ModuleReference[] {
@@ -69,17 +77,37 @@ function declarationReferencesOf(sf: ts.SourceFile): ModuleReference[] {
 
 /** Every call with a leading string literal counts as a loading edge —
  * require(), import(), createRequire'd require functions, and loader
- * helpers alike. Over-counting only keeps a file in the graph. */
-function callReferencesOf(program: ts.Program, sf: ts.SourceFile): ModuleReference[] {
+ * helpers alike. Over-counting only keeps a file in the graph. A computed
+ * `import(<expr>)` whose values the bounder names (specifier-bounds.ts) is a
+ * loading edge for each of them: lowering compiles one module per value. A
+ * path value keeps its `bounded` kind, which resolves it the way lowering
+ * does — Node's exact file, never a TypeScript fallback. */
+function callReferencesOf(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  boundContext: () => SpecifierBoundContext,
+): ModuleReference[] {
   const refs: ModuleReference[] = [];
   for (const node of moduleSourceCandidates(program, sf).calls) {
     const arg = node.arguments.nodes[0];
-    if (arg === undefined || !ts.isStringLiteralLike(arg)) continue;
-    refs.push({
-      spec: arg.text,
-      erased: false,
-      kind: node.expression.kind === ts.SyntaxKind.ImportKeyword ? "import" : "require",
-    });
+    if (arg === undefined) continue;
+    if (ts.isStringLiteralLike(arg)) {
+      refs.push({
+        spec: arg.text,
+        erased: false,
+        kind: node.expression.kind === ts.SyntaxKind.ImportKeyword ? "import" : "require",
+      });
+      continue;
+    }
+    if (node.expression.kind !== ts.SyntaxKind.ImportKeyword) continue;
+    const bound = boundSpecifier(boundContext(), arg as ts.Expression);
+    if (bound.kind !== "set") continue;
+    for (const value of bound.values)
+      refs.push({
+        spec: value,
+        erased: false,
+        kind: isPathSpecifier(value) ? "bounded" : "import",
+      });
   }
   return refs;
 }
@@ -99,7 +127,7 @@ export function typeOnlyReachedFiles(
   resolveEdge: (
     from: ts.SourceFile,
     spec: string,
-    resolutionKind?: "import" | "require",
+    resolutionKind?: "import" | "require" | "bounded",
   ) => ts.SourceFile | null,
 ): Set<ts.SourceFile> {
   const available = new Set(files);
@@ -116,10 +144,16 @@ export function typeOnlyReachedFiles(
     return new Set();
   const valueEdges = new Map<ts.SourceFile, ts.SourceFile[]>();
   const referenced = new Set<ts.SourceFile>();
+  let boundContext: SpecifierBoundContext | null = null;
+  const boundContextOf = (): SpecifierBoundContext =>
+    (boundContext ??= specifierBoundContextOf(program));
   for (const sf of files) {
     const deps: ts.SourceFile[] = [];
     valueEdges.set(sf, deps);
-    for (const ref of [...declarationRefs.get(sf)!, ...callReferencesOf(program, sf)]) {
+    for (const ref of [
+      ...declarationRefs.get(sf)!,
+      ...callReferencesOf(program, sf, boundContextOf),
+    ]) {
       const dep = target(sf, ref);
       if (dep === null) continue;
       referenced.add(dep);

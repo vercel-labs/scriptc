@@ -18,12 +18,12 @@ afterAll(async () => {
   await Promise.all(programDirs.map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function lowerProgram(source: string): Promise<IrModule> {
+async function lowerProgram(source: string, fileName = "main.ts"): Promise<IrModule> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "scriptc-destr-done-")));
   programDirs.push(dir);
-  await writeFile(join(dir, "main.ts"), source);
+  await writeFile(join(dir, fileName), source);
   const outPath = join(dir, "main.ir.json");
-  const result = await compile(join(dir, "main.ts"), { outDir: dir, outPath, outputKind: "ir" });
+  const result = await compile(join(dir, fileName), { outDir: dir, outPath, outputKind: "ir" });
   if (!result.ok)
     throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
   return deserializeModule(await readFile(outPath, "utf8"));
@@ -422,4 +422,99 @@ run();
   const tail = bindingOf(mod, "tail");
   expect(usesLatch(tail)).toBe(true);
   expect(tail?.kind === "ternary" && tail.then.kind !== "arrayLit").toBe(true);
+});
+
+/** Every strict equality of an untyped value with another value in the
+ * module, as the kind of its compared side's type. */
+function dynScalarEqRights(mod: IrModule): string[] {
+  const kinds: string[] = [];
+  const pending: unknown[] = [mod.functions ?? []];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === null || node === undefined || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      pending.push(...node);
+      continue;
+    }
+    const record = node as Record<string, unknown>;
+    if (record["kind"] === "dynScalarEq") {
+      const right = record["right"] as IrExpr;
+      kinds.push(right.kind === "dynFrom" ? "dynFrom" : right.type.kind);
+    }
+    for (const value of Object.values(record)) if (typeof value === "object") pending.push(value);
+  }
+  return kinds.sort();
+}
+
+test("an untyped switch compares string, number and boolean tests without boxing them", async () => {
+  const mod = await lowerProgram(`
+const prefix = "data-";
+function classify(value: unknown): string {
+  switch (value) {
+    case "className":
+      return "class";
+    case prefix + "id":
+      return "data";
+    case 60:
+      return "lt";
+    case true:
+      return "yes";
+    case null:
+      return "null";
+    default:
+      return "other";
+  }
+}
+console.log(classify("className"), classify("data-id"), classify(60), classify(true), classify(null));
+`);
+  expect(dynScalarEqRights(mod)).toEqual(["bool", "f64", "string", "string"]);
+});
+
+/** Every IR node of `kind` in the module, in traversal order. */
+function nodesOf(mod: IrModule, kind: string): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  const pending: unknown[] = [mod];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === null || node === undefined || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      pending.push(...node);
+      continue;
+    }
+    const record = node as Record<string, unknown>;
+    if (record["kind"] === kind) found.push(record);
+    for (const value of Object.values(record)) if (typeof value === "object") pending.push(value);
+  }
+  return found;
+}
+
+test("a rest binding excludes the key a runtime computed sibling read", async () => {
+  const mod = await lowerProgram(
+    `
+function omit(messages, key) {
+  const { [key]: said, ...others } = messages ?? {};
+  return [said, others];
+}
+console.log(omit({ a: 1, b: 2 }, "a"));
+`,
+    "main.mjs",
+  );
+  const restCalls = nodesOf(mod, "libCall").filter((call) => call["fn"] === "dyn.objectRest");
+  expect(restCalls).toHaveLength(1);
+  const args = restCalls[0]!["args"] as unknown as IrExpr[];
+  const excluded = args[1]!;
+  if (excluded.kind !== "dynArrLit") throw new Error(`expected dynArrLit, got ${excluded.kind}`);
+  const [savedKey] = excluded.elems;
+  if (savedKey?.kind !== "varRef") throw new Error(`expected the saved key, got ${savedKey?.kind}`);
+  expect(savedKey.localId.startsWith("%patternKey")).toBe(true);
+  // The saved key is the ToPropertyKey conversion, declared once, and both
+  // the keyed read and the rest exclusion reference that one local.
+  const declaration = statementsOf(mod).find(
+    (stmt) => stmt.kind === "varDecl" && stmt.localId === savedKey.localId,
+  );
+  const init = declaration?.kind === "varDecl" ? declaration.init : null;
+  if (init === null) throw new Error("expected the saved key's declaration and initializer");
+  expect(init.kind === "libCall" && init.fn === "dyn.propertyKey").toBe(true);
+  const references = nodesOf(mod, "varRef").filter((ref) => ref["localId"] === savedKey.localId);
+  expect(references).toHaveLength(2);
 });

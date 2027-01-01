@@ -88,6 +88,8 @@ static void scr_error_gcfree(void *obj) {
   scr_str_release(e->system_dest);
   scr_str_release(e->system_message);
   scr_str_release(e->system_code);
+  scr_str_release(e->url_input);
+  scr_str_release(e->url_base);
   scr_obj_free_note();
   scr_cyc_free(e);
 }
@@ -138,6 +140,8 @@ static void scr_error_destroy(void *obj) {
   scr_str_release(e->system_dest);
   scr_str_release(e->system_message);
   scr_str_release(e->system_code);
+  scr_str_release(e->url_input);
+  scr_str_release(e->url_base);
   if (e->error_cause && scr_error_cause_drop) scr_error_cause_drop(obj);
   scr_obj_free_note();
   if (scr_error_traced) scr_cyc_free(e);
@@ -250,6 +254,8 @@ void scr_error_init(void *obj, int kind, ScrStr *message) {
   e->message = message ? scr_str_retain(message) : scr_str_new("", 0);
   e->message_present = message != NULL;
   e->stack_frames = scr_stack_capture();
+  e->url_input = NULL;
+  e->url_base = NULL;
 }
 
 /* The Error hierarchy's trace entry point when the program's cycle fixpoint
@@ -559,6 +565,21 @@ void scr_throw_error_msg_code(int kind, const char *message, size_t len,
   scr_error_set_code(e, code);
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v,
                  scr_error_traced ? &scr_error_trace : NULL);
+}
+
+/* scr_throw_error_msg_code with Node's ERR_INVALID_URL `input` and `base`:
+ * the text the parser refused and the base it resolved against. Borrows
+ * both, either may be NULL. */
+void scr_throw_error_msg_code_input_base(int kind, const char *message, size_t len, const char *code,
+                                         const ScrStr *input, const ScrStr *base) {
+  ScrStr *msg = scr_str_new(message, len);
+  ScrError *e = scr_error_new(kind, msg);
+  scr_str_release(msg);
+  scr_error_set_code(e, code);
+  if (input) e->url_input = scr_str_retain((ScrStr *)input);
+  if (base) e->url_base = scr_str_retain((ScrStr *)base);
+  scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v,
+                scr_error_traced ? &scr_error_trace : NULL);
 }
 
 /* A compiler-resolved Node-parity throw (the always-throwing lowered

@@ -596,6 +596,11 @@ export function createVendorArchives(context: VendorArchiveContext) {
         "-std=c11",
         ...driver.targetArgs,
         ...(sanitize ? ["-O1", "-fsanitize=address"] : ["-O2"]),
+        // The runtime calls the deterministic entry points and draws their
+        // coins itself, so the randomized wrappers (and their randombytes
+        // hook) stay out of the archive: a TLS program that links this
+        // archive would otherwise need a hook only the crypto unit defines.
+        "-DMLK_CONFIG_NO_RANDOMIZED_API",
         "-I",
         vendor,
         "-I",

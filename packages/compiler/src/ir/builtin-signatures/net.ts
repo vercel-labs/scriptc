@@ -101,10 +101,10 @@ export const netSignatures = defineLibFnSignatures({
    * signal, fd, port and path in Node's order (with backlog, ipv6Only and
    * reusePort). An adopted TCP handle or an unmodeled form reaches the
    * compiler-rendered fence after its validation. May-throw seed. */
-  "net.listenDyn": { argTypes: [NETSERVER_T, DYN, DYN, DYN, STRING], result: VOID },
+  "net.listenDyn": { argTypes: [NETSERVER_T, DYN, DYN, DYN, F64, STRING], result: VOID },
   // The same with a statically function-typed listen callback peeled off.
   "net.listenDynCb": {
-    argTypes: [NETSERVER_T, DYN, DYN, DYN, { kind: "func", params: [], ret: VOID }, STRING],
+    argTypes: [NETSERVER_T, DYN, DYN, DYN, F64, { kind: "func", params: [], ret: VOID }, STRING],
     result: VOID,
   },
   "net.serverPort": { argTypes: [NETSERVER_T], result: F64 },

@@ -20,6 +20,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { emitStringSliceSnapshot } from "./string-slices.js";
+import { emitDenseBoundsFactGuard } from "./narrow-guards.js";
 import {
   emitStringCursorAdvance,
   emitStringCursorLoop,
@@ -57,6 +58,7 @@ import {
   emitDenseArrayGet,
   emitDenseArrayPop,
   emitDenseArraySet,
+  indexAsDouble,
   SCR_ELEM_I32,
 } from "./dense-array-access.js";
 import { emitBorrowedInput } from "./borrowed-inputs.js";
@@ -77,6 +79,8 @@ import {
   countedDenseShape,
   emitDenseLoopGuard,
   matchDenseArrayLoop,
+  matchNativeIntDenseShape,
+  matchNativeIntDenseWhileShape,
   pairedDenseShape,
 } from "./dense-array-loops.js";
 import {
@@ -88,6 +92,7 @@ import {
 import { emitBytesLoopVersionGuard, type BytesLoopVersion } from "./bytes-loop-versions.js";
 import { bytesHeaderAlias } from "./bytes-alias.js";
 import { mangleLocal } from "../mangle.js";
+import { findLoopInt32Locals } from "./int32-locals.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlValue } from "./expr-context.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
@@ -197,6 +202,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
     emitter.statementFrames.add(emitter.frames[emitter.frames.length - 1]!);
   switch (s.kind) {
     case "varDecl": {
+      if (emitter.unusedSplitLengthDecls.has(s)) break;
       emitter.ownArenasOf(s.localId);
       if (s.init && emitter.int32Locals.has(s.localId)) {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.init), s.init);
@@ -238,7 +244,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           break;
         }
       }
-      if (emitter.walkBorrows.has(s.localId) && b.kind === "local" && !owning) {
+      if (
+        emitter.walkBorrows.has(s.localId) &&
+        !emitter.isTreeValue(b.type) &&
+        b.kind === "local" &&
+        !owning
+      ) {
         // A borrowed walk pointer: no retain now, no release at scope exit.
         const v = s.init === null ? "null" : emitter.emitReadReceiver(s.init).name;
         B.line(`store ptr ${v}, ptr ${b.slot}`);
@@ -575,11 +586,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (!s.initializes && emitter.emitBoxedJsSelfAdd(s.localId, s.value)) break;
       const b = emitter.binding(s.localId);
       if (
-        emitter.walkBorrows.has(s.localId) &&
+        ((emitter.walkBorrows.has(s.localId) && !emitter.isTreeValue(b.type)) ||
+          emitter.isTreeBorrow(s.localId)) &&
         b.kind === "local" &&
         !emitter.valueBindings.has(s.localId)
       ) {
-        // Rebinding a borrowed walk pointer releases nothing.
+        // Rebinding a borrowed walk or tree pointer releases nothing.
         B.line(`store ptr ${emitter.emitReadReceiver(s.value).name}, ptr ${b.slot}`);
         break;
       }
@@ -646,6 +658,14 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       const v = emitter.emitExpr(s.value);
       if (s.arr.type.kind !== "array")
         throw new InternalCompilerError("llvm emitter bug: arraySet on non-array");
+      const guardIdx =
+        idx.type.kind === "f64" || emitter.publishedTypes?.containerGuarded(s.arr.type) !== true
+          ? idx.name
+          : indexAsDouble(emitter, idx);
+      const inBounds = s.inBounds === true;
+      if (inBounds && emitter.verifyCheckedFacts) {
+        emitDenseBoundsFactGuard(emitter, arr.name, idx, s.index);
+      }
       if (emitter.checkedInt32Array(s.arr)) {
         // An int32 array with checked stores: the int32 arm stores an int32
         // value, and widens the array for any other first.
@@ -653,13 +673,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           arr.name,
           s.arr.type,
           0,
-          idx.name,
+          guardIdx,
           f64Lit(0),
           null,
           emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
         );
         const elem = s.arr.type.elem;
-        const proven = emitter.provenDenseIndex(s.arr, s.index);
+        const proven = inBounds || emitter.provenDenseIndex(s.arr, s.index);
         emitter.emitByElementKind(arr.name, null, (acc, widened) => {
           if (acc === "i32") emitter.emitCheckedInt32Store(arr.name, v.name, s.value, widened);
           emitDenseArraySet(emitter, arr.name, idx, s.index, acc, elem, v.name, proven);
@@ -673,7 +693,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         arr.name,
         s.arr.type,
         0,
-        idx.name,
+        guardIdx,
         f64Lit(0),
         null,
         emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
@@ -688,7 +708,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           acc,
           s.arr.type.elem,
           v.name,
-          emitter.provenDenseIndex(s.arr, s.index),
+          inBounds || emitter.provenDenseIndex(s.arr, s.index),
           int32,
         );
         break;
@@ -1290,6 +1310,40 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitVersionedLoop(emitter, s, version);
         break;
       }
+      const whileDenseShape = LOOPS.of(emitter).denseLoopsEnabled
+        ? matchNativeIntDenseWhileShape(s, emitter.numericLocals, emitter.captureIds)
+        : null;
+      const whileDense = whileDenseShape
+        ? matchDenseArrayLoop(
+            s,
+            whileDenseShape,
+            emitter.numericLocals,
+            LOOPS.of(emitter).unaliasedArrays,
+            LOOPS.of(emitter).denseLoopEntries.get(s) ?? new Set(),
+          )
+        : null;
+      if (whileDense) {
+        const valid = emitDenseLoopGuard(emitter, whileDense);
+        const fast = B.newLabel("dense.loop.fast"),
+          slow = B.newLabel("dense.loop.slow"),
+          done = B.newLabel("dense.loop.done");
+        B.condBr(valid, fast, slow);
+        LOOPS.of(emitter).denseLoopsEnabled = false;
+        try {
+          B.startBlock(slow);
+          emitSlowCopy(emitter, s);
+          B.br(done);
+          B.startBlock(fast);
+          LOOPS.of(emitter).denseLoop = whileDense;
+          emitter.emitStmt(s);
+          B.br(done);
+        } finally {
+          LOOPS.of(emitter).denseLoop = null;
+          LOOPS.of(emitter).denseLoopsEnabled = true;
+        }
+        B.startBlock(done);
+        break;
+      }
       const workerBudget = emitter.workerLoopBudget(s);
       const le = B.newLabel("loop.e");
       emitter.emitLoopCopies(s, true, le, (exit) => {
@@ -1424,7 +1478,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             ? countedDenseShape(s, countedLoop)
             : pairedLoop
               ? pairedDenseShape(pairedLoop)
-              : null;
+              : matchNativeIntDenseShape(s, emitter.numericLocals, emitter.captureIds);
       const dense =
         denseShape && !window
           ? matchDenseArrayLoop(
@@ -2879,7 +2933,9 @@ function emitVersionedLoop(
     originalRanges = emitter.integerRanges,
     originalUnitReads = emitter.stringUnitReads,
     originalLengthReads = emitter.stringLengthReads,
-    originalScopes = emitter.bytesAliasScopes;
+    originalScopes = emitter.bytesAliasScopes,
+    originalInt32 = emitter.int32Locals,
+    originalInt32Writes = emitter.int32LocalWrites;
   LOOPS.of(emitter).bytesLoopVersioning.add(s);
   try {
     B.startBlock(slow);
@@ -2902,6 +2958,40 @@ function emitVersionedLoop(
     B.startBlock(fast);
     declareAliasScopes(emitter, scoped?.scopes ?? []);
     emitter.bytesBounds = new Set([...originalBounds, ...version.bounds]);
+    // The guard proves these ranges, so a local the loop body declares and
+    // writes only within them keeps its value in an i32 slot of its own in
+    // the fast copy; the checked copy keeps its double, where a read the
+    // guard does not cover can still be NaN.
+    if (emitter.debug === null && version.ranges.size > 0) {
+      // A local an enclosing version already keeps in an i32 slot keeps that
+      // slot: a second alloca would shadow it, and one function cannot name
+      // two values alike.
+      const taken = new Set(
+        [...originalInt32].filter(([, local]) => local.slot !== undefined).map(([id]) => id),
+      );
+      const proven = findLoopInt32Locals(
+        s,
+        emitter.currentFunctionBody,
+        emitter.currentLocals,
+        // The fast copy's facts: the guard proves every range the version
+        // adds, so a local written only within them is an exact integer here
+        // even when the function-wide analysis left it a double.
+        emitter.integerRanges,
+        new Set([...originalInt32.keys(), ...taken, ...emitter.integerLoopBindings.keys()]),
+      );
+      if (proven.locals.size > 0) {
+        const locals = new Map(originalInt32);
+        for (const [id, local] of proven.locals) {
+          const slot = B.slot();
+          B.entryAllocas.push(
+            `${slot} = alloca i32 ; int32 ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
+          );
+          locals.set(id, { ...local, slot });
+        }
+        emitter.int32Locals = locals;
+        emitter.int32LocalWrites = new Set([...originalInt32Writes, ...proven.values]);
+      }
+    }
     // Each fast copy reads the string's length its side of the guard took.
     const lengthReads = (length: string | null | undefined): void => {
       if (length != null && version.unitLengths.size > 0)
@@ -2942,6 +3032,8 @@ function emitVersionedLoop(
   } finally {
     emitter.bytesBounds = originalBounds;
     emitter.bytesOwned = originalOwned;
+    emitter.int32Locals = originalInt32;
+    emitter.int32LocalWrites = originalInt32Writes;
     emitter.integerRanges = originalRanges;
     emitter.stringUnitReads = originalUnitReads;
     emitter.stringLengthReads = originalLengthReads;
@@ -3746,10 +3838,14 @@ export function emitStringSelfConcatAssign(
   const parts = stringParts(suffix);
   const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
   const charCode = mixed ? null : emitter.emitSingleCharCode(suffix);
-  const inputs = mixed ? emitConcatInputs(emitter, parts) : [];
-  // The concat only reads the suffix; relinquishing the binding below
-  // runs no code that could rebind a borrowed local.
-  const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
+  // Relinquishing `localId` below clears and releases its post-suffix slot
+  // before the runtime reads the operands, so suffix operands that read from
+  // `localId` (directly or through a borrowed-return helper) must retain
+  // their own frame-owned snapshots rather than borrowing the slot.
+  const relinquished = left.kind === "varRef" ? left : undefined;
+  const inputs = mixed ? emitConcatInputs(emitter, parts, relinquished) : [];
+  const right =
+    mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix], relinquished)[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
   if (b.kind === "boxed") {
@@ -3772,11 +3868,15 @@ export function emitStringSelfConcatAssign(
       `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${snapshot.name}, double ${charCode.name})`,
     );
   } else if (right === null) {
-    raw = emitMixedConcat(emitter, snapshot.name, inputs);
+    // Transfer snapshot ownership into scr_str_concat_mixed_move so unique
+    // module-level and boxed builders grow in place without an extra release.
+    emitter.toFrame(snapshot);
+    raw = emitMixedConcat(emitter, snapshot.name, inputs, true);
   } else {
-    emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
+    emitter.toFrame(snapshot);
+    emitter.declare(`declare ptr @scr_str_concat_move(ptr, ptr)`);
     raw = B.tmp();
-    B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
+    B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${snapshot.name}, ptr ${right.name})`);
   }
   const result = emitter.own({ name: raw, type: left.type });
   if (retainForYield) {

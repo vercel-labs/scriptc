@@ -30,8 +30,16 @@ const ALLOWED = new Map<string, string>([
     "node:test's diagnostics-channel table (the unit links only for node:test)",
   ],
   [
-    "scr_dyn_builtin_methods.c:bm_install_function_members_hook",
-    "the hook the core function-member read consults before the program's first static Function.prototype value interns it: one pointer store, and the function it names is in the same unit",
+    "scr_dgram_dyn.c:scr_dgram_dyn_optional",
+    "the dgram optional dynamic-value conversion hook (one pointer store, unit links only with dgram)",
+  ],
+  [
+    "scr_dyn_builtin_methods.c:bm_install_member_hooks",
+    "the function-member and RegExp-method hooks consulted before static values intern them: two pointer stores in the same unit",
+  ],
+  [
+    "scr_dyn_builtin_stream.c:scr_dyn_builtin_stream_install",
+    "the stream class-prototype and view-attach hooks (keeps the stream unit independent)",
   ],
   [
     "scr_dyn_collections.c:scr_dyn_collection_install_proto_hook",

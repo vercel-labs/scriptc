@@ -37,6 +37,7 @@ import {
   type IrLocal,
   type IrType,
   STRING,
+  SYMBOL_T,
   type SrcLoc,
   UNDEFINED_T,
   arrayOf,
@@ -1038,6 +1039,9 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       // the same value the property read answers.
       if (bi.module === "events" && bi.member === "captureRejectionSymbol") {
         return captureRejectionSymbolValue(loc);
+      }
+      if (bi.module === "http2" && bi.member === "sensitiveHeaders") {
+        return { kind: "libCall", fn: "http2.sensitiveSymbol", args: [], type: SYMBOL_T, loc };
       }
       // node:cluster: a named import reads the same runtime values the
       // namespace member does (isPrimary/isWorker/isMaster, the policy,

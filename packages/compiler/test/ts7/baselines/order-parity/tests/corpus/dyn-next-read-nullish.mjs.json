@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dyn-next-read-nullish.mjs"
+ ],
+ "diags": []
+}

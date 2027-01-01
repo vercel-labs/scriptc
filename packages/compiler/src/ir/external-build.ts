@@ -58,6 +58,9 @@ export interface IrBuildOptions {
   readonly entryPath?: string;
   readonly optimization?: NativeOptimization;
   readonly sanitize?: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time instead of eliding checks. Always active when `sanitize` is true. */
+  readonly verifyCheckedFacts?: boolean;
   readonly strip?: boolean;
   readonly staticLink?: boolean;
   readonly windowsSubsystem?: WindowsSubsystem;
@@ -90,6 +93,7 @@ export interface PreparedIrBuild {
   readonly compileOptions: {
     readonly optimization?: NativeOptimization;
     readonly sanitize?: boolean;
+    readonly verifyCheckedFacts?: boolean;
     readonly strip?: boolean;
     readonly staticLink?: boolean;
     readonly windowsSubsystem?: WindowsSubsystem;
@@ -240,6 +244,9 @@ function prepareIrBuildUnsafe(
       compileOptions: {
         ...(options.optimization === undefined ? {} : { optimization: options.optimization }),
         ...(options.sanitize === undefined ? {} : { sanitize: options.sanitize }),
+        ...(options.verifyCheckedFacts === undefined
+          ? {}
+          : { verifyCheckedFacts: options.verifyCheckedFacts }),
         ...(options.strip === undefined ? {} : { strip: options.strip }),
         ...(options.staticLink === undefined ? {} : { staticLink: options.staticLink }),
         ...(options.windowsSubsystem === undefined

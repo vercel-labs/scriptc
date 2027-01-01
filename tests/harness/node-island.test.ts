@@ -2103,3 +2103,279 @@ console.log(list.length, typeof os.EOL);
   expect(result.diagnostics[0]!.message).toContain("an array that holds generators");
   rmSync(dir, { recursive: true, force: true });
 }, 300_000);
+
+// An N-API addon in an island receives the program's arrays as Proxies over
+// the native arrays (issue #5648: node-pty's spawn failed with its usage
+// error). The bridge answers napi_is_array and napi_get_array_length for
+// them as Node answers for an array, and the addon reads and writes the
+// elements through the Proxy, so the run prints what Node prints.
+describe.skipIf(skip || process.platform !== "linux")("an N-API addon in an island", () => {
+  test("takes the program's arrays as arrays, as under Node", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-island-napi-arrays-"));
+    const pkg = join(dir, "node_modules/ptyish");
+    mkdirSync(join(pkg, "build/Release"), { recursive: true });
+    await execFileAsync("clang", [
+      "-O2",
+      "-shared",
+      "-fPIC",
+      join(repoRoot, "tests/napi/pty.c"),
+      "-o",
+      join(pkg, "build/Release/pty.node"),
+    ]);
+    writeFileSync(
+      join(pkg, "package.json"),
+      `{ "name": "ptyish", "version": "1.0.0", "main": "index.js", "types": "index.d.ts" }\n`,
+    );
+    // node-pty's shape: a static .node require (an island, R1.3), and a
+    // spawn that hands the caller's args array to the native fork beside an
+    // env array of its own.
+    writeFileSync(
+      join(pkg, "index.js"),
+      `"use strict";
+const native = require("./build/Release/pty.node");
+exports.spawn = function spawn(file, args, opts) {
+  const env = Object.keys(opts.env).map((key) => key + "=" + opts.env[key]);
+  return native.fork(file, args, env, opts.cwd, opts.cols, opts.rows, -1, -1, true, "helper", () => {});
+};
+exports.forkShort = (file, args) => native.fork(file, args);
+exports.describe = native.describe;
+exports.append = native.append;
+// On a Node worker the overrides leave every value to libnode: a worker's
+// own array is an array and its Proxy is not, as under Node.
+exports.describeInWorker = () =>
+  new Promise((resolve, reject) => {
+    const { Worker } = require("node:worker_threads");
+    const worker = new Worker(
+      \`const { parentPort } = require("node:worker_threads");
+const native = require(\${JSON.stringify(require.resolve("./build/Release/pty.node"))});
+parentPort.postMessage([native.describe(["w"]), native.describe(new Proxy([], {}))].join(" | "));\`,
+      { eval: true },
+    );
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  });
+`,
+    );
+    writeFileSync(
+      join(pkg, "index.d.ts"),
+      `export interface SpawnOptions { env: Record<string, string>; cwd: string; cols: number; rows: number }
+export function spawn(file: string, args: string[], opts: SpawnOptions): string;
+export function forkShort(file: string, args: string[]): string;
+export function describe(value: unknown): string;
+export function append(array: unknown[], value: unknown): void;
+export function describeInWorker(): Promise<string>;
+`,
+    );
+    writeFileSync(
+      join(dir, "main.ts"),
+      `import { spawn, forkShort, describe, append, describeInWorker } from "ptyish";
+
+console.log(spawn("echo", ["PTY_OK"], { env: { TERM: "xterm" }, cwd: "/tmp", cols: 80, rows: 24 }));
+console.log(describe(["a", "b", "c"]));
+console.log(describe([1, 2.5]));
+console.log(describe([]));
+console.log(describe([["x"], [1, 2]]));
+console.log(describe({ length: 1 }));
+const xs = ["a"];
+append(xs, "b");
+console.log(xs.length, xs.join(","));
+try {
+  forkShort("echo", ["PTY_OK"]);
+} catch (error) {
+  console.log((error as Error).message);
+}
+console.log(await describeInWorker());
+`,
+    );
+    const result = await compile(join(dir, "main.ts"), {
+      outPath: join(dir, "main"),
+      outDir: dir,
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const expected = [
+      `args 1["PTY_OK"] env 1["TERM=xterm"]`,
+      `3["a","b","c"]`,
+      `2[1,2.5]`,
+      `0[]`,
+      `2[array:1["x"],array:2[1,2]]`,
+      `not an array (length status 8)`,
+      `2 a,b`,
+      `Usage: pty.fork(file, args, env, cwd, cols, rows, uid, gid, utf8, helperPath, onexit)`,
+      `1["w"] | not an array (length status 8)`,
+      ``,
+    ].join("\n");
+    const oracle = await run(process.execPath, [join(dir, "main.ts")]);
+    expect(oracle).toEqual({ stdout: expected, stderr: "", code: 0 });
+    expect(await run(result.binaryPath, [])).toEqual(oracle);
+    rmSync(dir, { recursive: true, force: true });
+  }, 300_000);
+});
+
+// A write from island code to an index the native array does not have meets
+// what the array inherits first, as a write to a Node array does: a setter on
+// Array.prototype takes it, and when it throws, the native array keeps its
+// length. An index the array has is its own element and never reaches the
+// setter.
+describe.skipIf(skip)("an island write to a native array", () => {
+  test("meets an inherited setter before the native array, as under Node", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-island-array-setter-"));
+    const pkg = join(dir, "node_modules/setterish");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(
+      join(pkg, "package.json"),
+      `{ "name": "setterish", "version": "1.0.0", "main": "index.js", "types": "index.d.ts" }\n`,
+    );
+    // An island module (its 'vm' import, R1.1), so the writes run in Node.
+    writeFileSync(
+      join(pkg, "index.js"),
+      `"use strict";
+require("node:vm");
+exports.writeThrough = function writeThrough(array, index, value) {
+  const calls = [];
+  Object.defineProperty(Array.prototype, String(index), {
+    set(v) {
+      calls.push(v);
+      throw new Error("setter refused " + v);
+    },
+    configurable: true,
+  });
+  let outcome = "stored";
+  try {
+    array[index] = value;
+  } catch (error) {
+    outcome = error.message;
+  } finally {
+    delete Array.prototype[index];
+  }
+  return outcome + " calls=" + calls.length + " length=" + array.length;
+};
+exports.writeKept = function writeKept(array, index, value) {
+  const kept = [];
+  Object.defineProperty(Array.prototype, String(index), {
+    set(v) {
+      kept.push(v);
+    },
+    configurable: true,
+  });
+  try {
+    array[index] = value;
+  } finally {
+    delete Array.prototype[index];
+  }
+  return "kept=" + JSON.stringify(kept) + " length=" + array.length;
+};
+`,
+    );
+    writeFileSync(
+      join(pkg, "index.d.ts"),
+      `export function writeThrough(array: string[], index: number, value: string): string;
+export function writeKept(array: string[], index: number, value: string): string;
+`,
+    );
+    writeFileSync(
+      join(dir, "main.ts"),
+      `import { writeThrough, writeKept } from "setterish";
+
+const xs = ["a"];
+console.log(writeThrough(xs, 1, "x"));
+console.log(xs.length, JSON.stringify(xs));
+console.log(writeThrough(xs, 0, "z"));
+console.log(xs.length, JSON.stringify(xs));
+console.log(writeKept(xs, 1, "y"));
+console.log(xs.length, JSON.stringify(xs));
+`,
+    );
+    const result = await compile(join(dir, "main.ts"), {
+      outPath: join(dir, "main"),
+      outDir: dir,
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    expect(result.islands?.packages).toEqual(["setterish"]);
+    const expected = [
+      `setter refused x calls=1 length=1`,
+      `1 ["a"]`,
+      `stored calls=0 length=1`,
+      `1 ["z"]`,
+      `kept=["y"] length=1`,
+      `1 ["z"]`,
+      ``,
+    ].join("\n");
+    const oracle = await run(process.execPath, [join(dir, "main.ts")]);
+    expect(oracle).toEqual({ stdout: expected, stderr: "", code: 0 });
+    expect(await run(result.binaryPath, [])).toEqual(oracle);
+    rmSync(dir, { recursive: true, force: true });
+  }, 300_000);
+});
+
+// A write from island code to the length of a native array truncates or
+// extends it, and the Proxy target util.inspect formats keeps up with it: an
+// array truncated to one element inspects as one element, and an extended one
+// shows the holes a Node array does. That target's own length is an Array's
+// length, which no data property can replace, so the mirror takes a length the
+// way the array does (ArrayProxy's MirrorSet).
+describe.skipIf(skip)("an island write to the length of a native array", () => {
+  test("resizes it as Node resizes an array", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-island-array-length-"));
+    const pkg = join(dir, "node_modules/lengthish");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(
+      join(pkg, "package.json"),
+      `{ "name": "lengthish", "version": "1.0.0", "main": "index.js", "types": "index.d.ts" }\n`,
+    );
+    // An island module (its 'vm' import, R1.1), so the write runs in Node and
+    // what Node prints of the array comes from the Proxy's target.
+    writeFileSync(
+      join(pkg, "index.js"),
+      `"use strict";
+require("node:vm");
+const { inspect } = require("node:util");
+exports.resize = function resize(array, length) {
+  array.length = length;
+  return inspect(array) + " length " + array.length;
+};
+`,
+    );
+    writeFileSync(
+      join(pkg, "index.d.ts"),
+      `export function resize(array: string[], length: number): string;\n`,
+    );
+    writeFileSync(
+      join(dir, "main.ts"),
+      `import { resize } from "lengthish";
+
+const xs = ["a", "b", "c"];
+console.log(resize(xs, 1));
+console.log(xs.length, JSON.stringify(xs));
+const ys = ["a"];
+console.log(resize(ys, 3));
+console.log(ys.length, ys.join(","));
+`,
+    );
+    const result = await compile(join(dir, "main.ts"), {
+      outPath: join(dir, "main"),
+      outDir: dir,
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    expect(result.islands?.packages).toEqual(["lengthish"]);
+    const expected = [
+      `[ 'a' ] length 1`,
+      `1 ["a"]`,
+      `[ 'a', <2 empty items> ] length 3`,
+      `3 a,,`,
+      ``,
+    ].join("\n");
+    const oracle = await run(process.execPath, [join(dir, "main.ts")]);
+    expect(oracle).toEqual({ stdout: expected, stderr: "", code: 0 });
+    expect(await run(result.binaryPath, [])).toEqual(oracle);
+    rmSync(dir, { recursive: true, force: true });
+  }, 300_000);
+});

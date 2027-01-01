@@ -151,15 +151,10 @@ test.each([
 test.each([
   ["rest declaration", "const { name, ...copy } = value; console.log(copy);"],
   ["rest assignment", "let copy = {}; let name; ({ name, ...copy } = value); console.log(copy);"],
+  // The copy is typed as the class itself, and a plain object holding the
+  // instance's fields has no form as an instance: the checked cast the type
+  // promises would throw at run time.
   ["Object.assign", "const copy = Object.assign({}, value); console.log(copy);"],
-  [
-    "Object.assign with several sources",
-    "const copy = Object.assign({}, value, { extra: 1 }); console.log(copy);",
-  ],
-  [
-    "Object.assign with spread sources",
-    "const copy = Object.assign({}, ...[value]); console.log(copy);",
-  ],
 ])("refuses %s copies of symbol fields", (_name, copy) => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-symbol-copy-"));
   try {
@@ -170,10 +165,11 @@ test.each([
     );
     const { coverage } = analyze(entry);
     const diagnostics = [...coverage.diagnostics, ...(coverage.runtimeFences ?? [])];
+    // The refusal names the class it copies ("copying a 'C' instance"), so the
+    // class's spelling is not part of what this pins: the phrases that stay
+    // fixed are the rest-binding, the plain-object copy and the spread ones.
     expect(
-      diagnostics.some((d) =>
-        /rest bindings|copying class instances|object spread/.test(d.message),
-      ),
+      diagnostics.some((d) => /rest bindings|copying a .+ instance|object spread/.test(d.message)),
       JSON.stringify(coverage, null, 2),
     ).toBe(true);
   } finally {
@@ -186,6 +182,17 @@ test.each([
   [
     "computed-key spread",
     'let name = "extra"; const copy = { [name]: 1, ...value }; console.log(copy[key]);',
+  ],
+  // A copy into a checked-dynamic object carries the class's symbol fields
+  // through its checked-dynamic form, as Node's CopyDataProperties does, and
+  // the result is not typed as the class, so the copy is not refused.
+  [
+    "Object.assign with several sources",
+    "const copy = Object.assign({}, value, { extra: 1 }); console.log(copy[key]);",
+  ],
+  [
+    "Object.assign with spread sources",
+    "const copy = Object.assign({}, ...[value]); console.log(copy[key]);",
   ],
 ])("accepts %s copies of symbol fields", (_name, copy) => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-symbol-copy-"));

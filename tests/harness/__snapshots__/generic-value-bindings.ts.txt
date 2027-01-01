@@ -64,16 +64,16 @@ generic-value-bindings.ts:37:10 - error SC2004: uses of 'inner' inherit the bloc
 
   hint: the declaration of 'inner' did not compile — fix the diagnostic reported there and these sites clear with it
 
-generic-value-bindings.ts:46:10 - error SC1090: generic arrow/function-expression bindings declared inside functions as values (each call of the enclosing function makes a new 'same' function object, while its compiled instances are shared module functions — call 'same' directly, or declare it at module scope) are not supported yet
-
-  45 |   const same = <T>(x: T): T => x;
-  46 |   return same<number>;
-     |          ^~~~~~~~~~~~
-  47 | }
-
 generic-value-bindings.ts:83:32 - error SC1090: generic arrow/function-expression bindings declared inside functions that code can call before their declaration runs (the binding 'picked' is a 'var' in a branch or block, or is called from a place that can run first — declare it with const before its uses) are not supported yet
 
   82 |   }
   83 |   const invoke = (): number => picked(1);
      |                                ^~~~~~
   84 |   return invoke();
+
+generic-value-bindings.ts:93:12 - error SC1090: generic arrow/function-expression bindings declared inside functions as values in this position (each call of the enclosing function makes a new 'rest' function object, while its compiled instances are shared module functions — call 'rest' directly, or declare it at module scope) is not supported yet
+
+  92 |   const rest = <T>(...xs: T[]): number => xs.length;
+  93 |   return { rest };
+     |            ^~~~
+  94 | }

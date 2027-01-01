@@ -335,7 +335,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
  * the ipv6Only/reusePort flags). `fence` reports the parts still
  * unmodeled (an adopted handle) after their validation. `cb` moves. */
 void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, const ScrDyn *a2,
-                        ScrClosure *cb /*moves, nullable*/,
+                        double argc, ScrClosure *cb /*moves, nullable*/,
                         ScrDyn *(*add_abort)(ScrDyn *, ScrDyn *), const ScrStr *fence);
 /* The port of listen(arg[, ...]) for a checked-dynamic first argument
  * (Node's normalizeArgs and validatePort): 0 for a function, undefined or
@@ -416,9 +416,13 @@ void scr_net_resolve_async(ScrStr *host /*borrowed*/, ScrNetResolveFn answered,
 ScrNetSocket *scr_net_connect_resolved(double port, ScrStr *name /*borrowed*/,
                                        ScrStr **ips, size_t n); /* +1 */
 ScrNetSocket *scr_net_connect_lookup_dyn(double port, ScrStr *host /*borrowed*/, const ScrDyn *lookup /*borrowed*/, const ScrDyn *attempt /*borrowed, nullable*/); /* +1, NULL on throw */
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
+void scr_net_missing_args(void);
 /* A client socket for the Unix socket at `path`, dialed now or (deferred)
  * by scr_net_sock_dial_start. A failure is the deferred 'error'. */
 ScrNetSocket *scr_net_connect_path(ScrStr *path /*borrowed*/, bool deferred); /* +1 */
+/* Node's isPipeName: a string that does not read as a number names a Unix socket path. */
+bool scr_net_dyn_pipe_name(const ScrDyn *v);
 /* net.connect(path[, cb]) and connect({ path }): with `pipe_name_rule`, a
  * numeric string is a localhost port, as in Node. */
 ScrNetSocket *scr_net_connect_path_checked(ScrStr *path /*borrowed*/, bool pipe_name_rule,

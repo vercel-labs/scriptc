@@ -491,7 +491,7 @@ static void scr_rl_feed_bytes(ScrRl *rl, const char *p, size_t n) {
     return;
   }
   /* ASCII with no held bytes decodes to itself: split it in place. */
-  if (rl->n_held == 0 && scr_bytes_ascii_span(p, n) == n) {
+  if (rl->n_held == 0 && scr_bytes_all_ascii(p, n)) {
     scr_rl_feed_text(rl, p, n);
     return;
   }

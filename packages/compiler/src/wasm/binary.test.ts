@@ -140,6 +140,41 @@ describe("analyzeWasm", () => {
     expect(isTranslatableFeature(feature)).toBe(true);
   });
 
+  test("reads a block type index above 63 as a multi-byte signed LEB128", () => {
+    // Types 0 through 64 are empty functions, so the block's type index 64
+    // starts with 0xc0 and continues in 0x00; type 65 answers the function's
+    // i32 result.
+    const empty = Array.from({ length: 65 }, () => funcType([], []));
+    const s = check(
+      module(
+        types(...empty, funcType([], [I32])),
+        funcs(65),
+        code(body([0x02, 0xc0, 0x00, 0x0b, 0x41, 0x2a])),
+      ),
+    );
+    expect(s.status).toBe("valid");
+    expect(s.error).toBeNull();
+    expect(s.features).toEqual(["multi-value"]);
+  });
+
+  test("reads a try_table block type index above 63 as a multi-byte signed LEB128", () => {
+    // The exception-handling try_table names the same operand: the block
+    // type here is index 64, encoded as 0xc0 0x00. The proposal itself is
+    // outside the translated set, so the module is unsupported rather than
+    // malformed.
+    const empty = Array.from({ length: 65 }, () => funcType([], []));
+    const s = check(
+      module(
+        types(...empty, funcType([], [I32])),
+        funcs(65),
+        code(body([0x1f, 0xc0, 0x00, 0x00, 0x0b, 0x41, 0x2a])),
+      ),
+    );
+    expect(s.status).toBe("unsupported");
+    expect(s.error).toBeNull();
+    expect(s.unsupported).toEqual(["exceptions"]);
+  });
+
   test("types SIMD instructions and reports the subopcodes a body uses", () => {
     // (func (param v128 v128) (result v128) local.get 0 local.get 1 i8x16.add)
     const s = check(

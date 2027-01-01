@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/native-proxy-revocable-lifetimes.ts"
+ ],
+ "diags": []
+}

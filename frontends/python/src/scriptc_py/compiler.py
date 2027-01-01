@@ -16,7 +16,7 @@ from . import ir, lower, mypy_adapter
 from .errors import FrontendError
 
 Json = dict[str, Any]
-__version__ = "0.6.1"
+__version__ = "0.5.2"
 
 DIFFERENTIAL_ENV = "SCRIPTC"
 

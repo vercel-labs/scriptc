@@ -1321,11 +1321,11 @@ function lowerConsoleTable(
   }
   if (props !== null) {
     const pt = props.type;
-    if (!(pt.kind === "array" && pt.elem.kind === "string")) {
+    if (pt.kind !== "dyn" && !lowerer.dynConvertible(pt)) {
       lowerer.noLowering(
         `console.table with a '${lowerer.fmt(pt)}' properties argument`,
         propsNode!,
-        "pass an array of property names",
+        "the properties argument has no checked-dynamic form, which the runtime's array check reads",
       );
     }
   }

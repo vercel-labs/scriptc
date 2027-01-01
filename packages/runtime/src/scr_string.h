@@ -6,6 +6,14 @@
 
 #include "scr_rc.h"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 /* ── strings ──────────────────────────────────────────────────────────
  * UTF-8 bytes, refcounted, immutable. rc == SIZE_MAX marks an immortal
  * interned literal (emitted as a static object; retain/release are no-ops).
@@ -143,37 +151,85 @@ static inline void scr_copy_bytes(char *dst, const char *src, size_t n) {
   memcpy(dst, src, n);
 }
 
-/* Whether a byte span is all ASCII: 32 bytes per step, stopping at the
- * first chunk with a high bit. */
-static inline bool scr_bytes_all_ascii(const char *p, size_t n) {
-  const uint64_t high = UINT64_C(0x8080808080808080);
-  size_t i = 0;
-  for (; n - i >= 32; i += 32) {
-    uint64_t w[4];
-    memcpy(w, p + i, sizeof w);
-    if ((w[0] | w[1] | w[2] | w[3]) & high) return false;
-  }
-  uint64_t acc = 0;
-  for (; n - i >= 8; i += 8) {
-    uint64_t w;
-    memcpy(&w, p + i, 8);
-    acc |= w;
-  }
-  for (; i < n; i++) acc |= (unsigned char)p[i];
-  return (acc & high) == 0;
-}
+/* Long-span ASCII prefix scan (n > 32), defined in scr_string.c with SIMD and
+ * lazy runtime AVX2 detection on x86-64. */
+size_t scr_bytes_ascii_span_long(const char *p, size_t n);
 
-/* Length of a byte span's ASCII prefix: 32 bytes per step through long
- * ASCII runs, then the chunk holding a high bit word by word. */
+#if defined(__ARM_NEON) && defined(__aarch64__)
+static inline size_t scr_neon_first_non_ascii(uint8x16_t v) {
+  uint8x16_t high = vcgeq_u8(v, vdupq_n_u8(0x80));
+  uint64_t mask =
+      vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(high), 4)), 0);
+  return (size_t)__builtin_ctzll(mask) >> 2;
+}
+#endif
+
+/* Length of a byte span's ASCII prefix: inline overlapping loads for spans up
+ * to 32 bytes, and the SIMD scanner in scr_string.c beyond that. */
 static inline size_t scr_bytes_ascii_span(const char *p, size_t n) {
+  if (__builtin_expect(n > 32, 0)) return scr_bytes_ascii_span_long(p, n);
+#if defined(__SSE2__)
+  if (n >= 16) {
+    __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+    __m128i v1 = _mm_loadu_si128((const __m128i *)(p + n - 16));
+    if (__builtin_expect(_mm_movemask_epi8(_mm_or_si128(v0, v1)) == 0, 1)) return n;
+    uint32_t m0 = (uint32_t)_mm_movemask_epi8(v0);
+    if (m0) return (size_t)__builtin_ctz(m0);
+    return (n - 16) + (size_t)__builtin_ctz((uint32_t)_mm_movemask_epi8(v1));
+  }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  if (n >= 16) {
+    uint8x16_t v0 = vld1q_u8((const uint8_t *)p);
+    uint8x16_t v1 = vld1q_u8((const uint8_t *)(p + n - 16));
+    if (__builtin_expect(vmaxvq_u8(vorrq_u8(v0, v1)) < 0x80, 1)) return n;
+    if (vmaxvq_u8(v0) >= 0x80) return scr_neon_first_non_ascii(v0);
+    return (n - 16) + scr_neon_first_non_ascii(v1);
+  }
+#elif defined(__wasm_simd128__)
+  if (n >= 16) {
+    v128_t v0 = wasm_v128_load(p);
+    v128_t v1 = wasm_v128_load(p + n - 16);
+    if (__builtin_expect(wasm_i8x16_bitmask(wasm_v128_or(v0, v1)) == 0, 1)) return n;
+    uint32_t m0 = (uint32_t)wasm_i8x16_bitmask(v0);
+    if (m0) return (size_t)__builtin_ctz(m0);
+    return (n - 16) + (size_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(v1));
+  }
+#endif
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__clang__) || defined(__GNUC__))
   const uint64_t high = UINT64_C(0x8080808080808080);
   size_t i = 0;
-  while (n - i >= 32) {
-    uint64_t w[4];
-    memcpy(w, p + i, sizeof w);
-    if ((w[0] | w[1] | w[2] | w[3]) & high) break;
-    i += 32;
+  for (; n - i >= 16; i += 16) {
+    uint64_t w0, w1;
+    memcpy(&w0, p + i, 8);
+    memcpy(&w1, p + i + 8, 8);
+    if ((w0 | w1) & high) {
+      if (w0 & high) return i + ((size_t)__builtin_ctzll(w0 & high) >> 3);
+      return i + 8 + ((size_t)__builtin_ctzll(w1 & high) >> 3);
+    }
   }
+  if (n - i >= 8) {
+    uint64_t a, b;
+    memcpy(&a, p + i, 8);
+    memcpy(&b, p + n - 8, 8);
+    if (__builtin_expect(((a | b) & high) == 0, 1)) return n;
+    if (a & high) return i + ((size_t)__builtin_ctzll(a & high) >> 3);
+    return (n - 8) + ((size_t)__builtin_ctzll(b & high) >> 3);
+  }
+  if (n - i >= 4) {
+    uint32_t a, b;
+    memcpy(&a, p + i, 4);
+    memcpy(&b, p + n - 4, 4);
+    if (__builtin_expect(((a | b) & UINT32_C(0x80808080)) == 0, 1)) return n;
+    if (a & UINT32_C(0x80808080))
+      return i + ((size_t)__builtin_ctz(a & UINT32_C(0x80808080)) >> 3);
+    return (n - 4) + ((size_t)__builtin_ctz(b & UINT32_C(0x80808080)) >> 3);
+  }
+  while (i < n && (unsigned char)p[i] < 0x80) i++;
+  return i;
+#else
+  const uint64_t high = UINT64_C(0x8080808080808080);
+  size_t i = 0;
   while (n - i >= 8) {
     uint64_t w;
     memcpy(&w, p + i, 8);
@@ -182,6 +238,12 @@ static inline size_t scr_bytes_ascii_span(const char *p, size_t n) {
   }
   while (i < n && (unsigned char)p[i] < 0x80) i++;
   return i;
+#endif
+}
+
+/* Whether a byte span is all ASCII. */
+static inline bool scr_bytes_all_ascii(const char *p, size_t n) {
+  return scr_bytes_ascii_span(p, n) == n;
 }
 
 ScrStr *scr_str_new(const char *bytes, size_t len); /* returns +1 */

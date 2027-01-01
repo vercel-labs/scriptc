@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -22,7 +23,12 @@ import {
   partitionNativeObject,
   runNativeToolAsync,
 } from "../backend/native-tools.js";
-import { LINUX_X64_GNU_TARGET, MACOS_ARM64_TARGET } from "../backend/targets.js";
+import {
+  LINUX_X64_GNU_TARGET,
+  MACOS_ARM64_TARGET,
+  WASM32_WASI_TARGET,
+  WASM32_WASIP2_TARGET,
+} from "../backend/targets.js";
 import { F64, VOID, type IrFunction, type IrModule } from "../ir/ir.js";
 import { SANITIZER_FLAG } from "../backend/sanitizer-checks.js";
 import { contentDigest, NativeCache } from "./cache.js";
@@ -72,6 +78,8 @@ const runtimePack = vi.hoisted(() => ({
 vi.mock("../backend/runtime-pack-native.js", () => ({
   selectNativeRuntimePack: vi.fn(() => runtimePack.selection),
   stageNativeRuntimeSelection: () => ({ runtimeObjects: [], archives: [], systemLibraries: [] }),
+  runtimePackManifest: (pack: { manifestText: string }) =>
+    pack.manifestText === "" ? { package: "@scriptc/runtime-test" } : JSON.parse(pack.manifestText),
 }));
 
 const directories: string[] = [];
@@ -941,3 +949,147 @@ test.skipIf(process.platform !== "linux")(
   },
   60_000,
 );
+
+test("native wasm32-wasip2 builds wrap the linked module into a component", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-native-wasip2-"));
+  directories.push(directory);
+  const packRoot = join(directory, "pack");
+  mkdirSync(join(packRoot, "wasi-adapters"), { recursive: true });
+  const adapterBytes = Buffer.from("preview1 command adapter");
+  const adapterRel = "wasi-adapters/wasi_snapshot_preview1.command.wasm";
+  writeFileSync(join(packRoot, adapterRel), adapterBytes);
+  writeFileSync(
+    join(packRoot, "wasi-adapters/adapters.json"),
+    JSON.stringify({
+      schema: "scriptc.wasi-adapters.v1",
+      wasmtime: "50.0.0",
+      adapters: {
+        command: {
+          path: adapterRel,
+          size: adapterBytes.length,
+          sha256: createHash("sha256").update(adapterBytes).digest("hex"),
+        },
+      },
+    }),
+  );
+  runtimePack.selection = {
+    root: packRoot,
+    licenses: [],
+    packageText: "",
+    manifestText: JSON.stringify({ package: "@scriptc/runtime-wasm32-wasi" }),
+    selected: {
+      runtime: [],
+      archives: [],
+      systemLibraries: [],
+      data: [],
+    },
+    flavor: "release",
+  };
+  const entry = join(directory, "entry.ts");
+  const output = join(directory, "entry.wasm");
+  writeFileSync(entry, "const x = 1;\n");
+  const module: IrModule = {
+    irVersion: 17,
+    sourceFile: entry,
+    entry: "%main",
+    functions: [
+      {
+        name: "%main",
+        params: [],
+        locals: [],
+        returnType: VOID,
+        body: [],
+        loc: { file: entry, start: 0, end: 0 },
+      },
+    ],
+  };
+  vi.mocked(runNativeFrontend).mockReturnValue({
+    preflight: [],
+    entryText: () => "const x = 1;\n",
+    entryExports: () => new Map(),
+    entryContract: () => {
+      throw new Error("unexpected contract request");
+    },
+    sourceTexts: () => new Map([[entry, "const x = 1;\n"]]),
+    npmStatic: [],
+    npmImportSites: new Map(),
+    dispose: () => {},
+    lower: () => ({
+      module,
+      diagnostics: [],
+      runtimeFences: [],
+      stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+    }),
+  });
+  vi.mocked(emitNativeObject).mockImplementation((options) => {
+    writeFileSync(options.outputPath, "wasm object");
+    return { outputs: [options.outputPath], profileMatch: null };
+  });
+  vi.mocked(openNativeExecutableCache).mockReturnValue(null);
+  const coreHeader = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const componentHeader = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    const list = args as string[];
+    const out = list.indexOf("-o");
+    if (out >= 0) writeFileSync(list[out + 1]!, coreHeader);
+    return "";
+  });
+  const wrapCalls: { command: string; args: string[] }[] = [];
+  vi.mocked(spawnSync).mockImplementation((command, args) => {
+    const list = (args ?? []) as string[];
+    wrapCalls.push({ command: String(command), args: list });
+    const out = list.indexOf("-o");
+    if (out >= 0) writeFileSync(list[out + 1]!, componentHeader);
+    return { pid: 1, status: 0, signal: null, output: [], stdout: "", stderr: "" };
+  });
+
+  const target = WASM32_WASIP2_TARGET;
+  const compiler = new NativeCompiler({
+    compilerVersion: "0.5.2",
+    target,
+    helper: target.helper,
+    ts7Executable: "unused",
+    helperExecutable: "unused",
+    helperPackageRoot: "unused",
+    runtimePackRoot: packRoot,
+    linker: "zig",
+    linkerArgs: ["cc"],
+    dsymutil: "unused",
+  });
+  const result = await compiler.compile(entry, {
+    outDir: directory,
+    outPath: output,
+    backend: "llvm",
+    optimization: "release",
+  });
+  expect(result).toMatchObject({ ok: true, binaryPath: output });
+  expect(wrapCalls).toHaveLength(1);
+  expect(wrapCalls[0]!.args.slice(0, 2)).toEqual(["component", "new"]);
+  expect(wrapCalls[0]!.args).toContain(`wasi_snapshot_preview1=${join(packRoot, adapterRel)}`);
+  expect(readFileSync(output)).toEqual(componentHeader);
+
+  // Core wasm32-wasi builds must not invoke the component wrapper.
+  wrapCalls.length = 0;
+  const coreOut = join(directory, "core.wasm");
+  const coreCompiler = new NativeCompiler({
+    compilerVersion: "0.5.2",
+    target: WASM32_WASI_TARGET,
+    helper: WASM32_WASI_TARGET.helper,
+    ts7Executable: "unused",
+    helperExecutable: "unused",
+    helperPackageRoot: "unused",
+    runtimePackRoot: packRoot,
+    linker: "zig",
+    linkerArgs: ["cc"],
+    dsymutil: "unused",
+  });
+  const coreResult = await coreCompiler.compile(entry, {
+    outDir: directory,
+    outPath: coreOut,
+    backend: "llvm",
+    optimization: "release",
+  });
+  expect(coreResult).toMatchObject({ ok: true, binaryPath: coreOut });
+  expect(wrapCalls).toHaveLength(0);
+  expect(readFileSync(coreOut)).toEqual(coreHeader);
+});

@@ -321,6 +321,99 @@ static void hosted_idle_handle_destroy_drains_without_timers(void) {
   printf("an idle handle's destroy drains without timers\n");
 }
 
+static double hosted_handoff_id;
+static size_t hosted_handoff_destroys;
+
+static void hosted_handoff_init(double id, const char *type, size_t type_len, double trigger,
+                                ScrDyn *resource) {
+  (void)id;
+  (void)type;
+  (void)type_len;
+  (void)trigger;
+  (void)resource;
+}
+
+static void hosted_handoff_destroy(double id) {
+  if (id == hosted_handoff_id) hosted_handoff_destroys++;
+}
+
+static const ScrAsyncHookOps hosted_handoff_ops = {hosted_handoff_init, NULL, NULL,
+                                                   hosted_handoff_destroy, NULL};
+
+static ScrDyn *hosted_handoff_resource(const char *name, size_t len) {
+  ScrStr *text = scr_str_new(name, len);
+  ScrDyn *type = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *resource = scr_ar_new(type, NULL);
+  scr_dyn_release(type);
+  assert(resource != NULL);
+  return resource;
+}
+
+static ScrDyn *hosted_handoff_count_destroy(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  if (argc > 0 && args[0]->kind == SCR_DYN_NUM && args[0]->v.num == hosted_handoff_id)
+    hosted_handoff_destroys++;
+  return scr_dyn_undefined();
+}
+
+static size_t hosted_nested_ran;
+
+static void hosted_nested_handoff(void) {
+  scr_loop_host(&hosted_bridge, 0);
+  hosted_nested_ran++;
+}
+
+static void hosted_nested_tail(void) { hosted_nested_ran++; }
+
+static void hosted_destroy_notifications_survive_the_handoff(void) {
+  assert(!scr_loop_is_hosted());
+  scr_async_hook_ops = &hosted_handoff_ops;
+  ScrDyn *destroy = scr_dyn_new_func(scr_closure_new(NULL, 0), hosted_handoff_count_destroy, 1,
+                                     "(asyncId)", "destroy");
+  ScrDyn *hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
+  scr_dyn_release(destroy);
+  scr_dyn_release(scr_ah_enable(hook));
+
+  ScrDyn *first = hosted_handoff_resource("HANDOFF1", 8);
+  hosted_handoff_id = scr_ar_async_id(first);
+  scr_dyn_release(scr_ar_emit_destroy(first));
+  scr_dyn_release(first);
+  assert(hosted_handoff_destroys == 0);
+  assert(hosted_tick_count == 0);
+
+  scr_set_check_raw(hosted_nested_handoff);
+  scr_set_check_raw(hosted_nested_tail);
+  scr_check_raw_flush();
+  assert(scr_check_raw_len == 0);
+  assert(hosted_handoff_destroys == 1);
+  assert(hosted_nested_ran == 1);
+  assert(hosted_tick_count == 1);
+  assert(scr_loop_is_hosted());
+
+  hosted_stub_checkpoint(0);
+  assert(hosted_nested_ran == 2);
+  assert(hosted_ticks_queued() == 0);
+
+  ScrDyn *second = hosted_handoff_resource("HANDOFF2", 8);
+  hosted_handoff_id = scr_ar_async_id(second);
+  scr_dyn_release(scr_ar_emit_destroy(second));
+  scr_dyn_release(second);
+  assert(hosted_handoff_destroys == 1);
+  assert(hosted_ticks_queued() == 1);
+
+  hosted_stub_checkpoint(0);
+  assert(hosted_handoff_destroys == 2);
+  assert(hosted_ticks_queued() == 0);
+
+  scr_dyn_release(scr_ah_disable(hook));
+  scr_dyn_release(hook);
+  scr_async_hook_ops = &hosted_ops;
+  hosted_tick_count = hosted_tick_run = 0;
+  hosted_tick_ids_len = 0;
+  printf("destroy notifications survive the switch to Node's loop\n");
+}
+
 static size_t hosted_ran;
 
 static void hosted_tick_callback(ScrClosure *cb) {
@@ -382,6 +475,7 @@ static void hosted_ticks_report_their_hooks(void) {
 }
 
 int main(void) {
+  hosted_destroy_notifications_survive_the_handoff();
   hosted_promise_destroy_waits_for_a_dispatch();
   hosted_promise_destroys_share_one_drain();
   hosted_idle_handle_destroy_drains_without_timers();

@@ -16,6 +16,26 @@ __attribute__((weak)) bool scr_tty_console_auto_colors(bool is_tty) {
   return false;
 }
 
+__attribute__((weak)) void scr_process_emit_warning_text(ScrStr *message) {
+  if (message->len == 0) return;
+  static SCR_TL bool hint_shown;
+  ScrJsonBuf report;
+  scr_jb_init(&report);
+  char pid[32];
+  snprintf(pid, sizeof pid, "(node:%ld) ", (long)scr_process_pid());
+  scr_jb_puts(&report, pid);
+  scr_jb_puts(&report, "Warning: ");
+  scr_jb_put_str(&report, message);
+  if (!hint_shown) {
+    hint_shown = true;
+    scr_jb_puts(&report, "\n(Use `node --trace-warnings ...` to show where the warning was created)");
+  }
+  ScrLogArg line = {.tag = SCR_ARG_STR};
+  line.v.s = scr_jb_finish(&report);
+  scr_console_error(1, &line);
+  scr_str_release(line.v.s);
+}
+
 /* The console member and colorMode answers, defined below. */
 static int scr_console_member_index(const char *key, size_t len);
 static int scr_console_member_target(const char *key, size_t len);
@@ -137,11 +157,18 @@ static ScrDyn *scr_console_inspector_noop(ScrDyn *const *args, size_t argc) {
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
+static ScrDyn *scr_console_stored_method(const ScrConsoleMember *member, ScrDyn *const *args,
+                                         size_t argc);
+static ScrStr *scr_console_assert_line(ScrDyn *pack, ScrDyn *inspect_options, int colors_mode);
+
 static ScrDyn *scr_console_method_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   const ScrConsoleMember *member = &scr_console_members[(size_t)scr_box_get_f64(closure->caps[0])];
   if (member->target == 2) return scr_console_create_task(args, argc);
   if (member->target == 3) return scr_console_inspector_noop(args, argc);
   if (member->target < 0) {
+    ScrDyn *stored = scr_console_stored_method(member, args, argc);
+    if (stored != NULL) return stored;
+    if (scr_exc_pending()) return NULL;
     char message[96];
     int len = snprintf(message, sizeof message,
                        "Calling %s through a stored value has no lowering; call it directly",
@@ -996,6 +1023,149 @@ static void scr_console_clear_tty(int fd) {
 
 void scr_console_clear(void) { scr_console_clear_tty(1); }
 
+static ScrStr *scr_console_stored_line(ScrDyn *const *args, size_t argc, const char *surface,
+                                       int which) {
+  return scr_insp_console_format_argv(args, argc, NULL, surface,
+                                      scr_console_target_colors_mode(2, scr_process_is_tty(which ? 2 : 1)));
+}
+
+static bool scr_console_stored_warn(ScrStr *text) {
+  if (text == NULL) return false;
+  if (text->len > 0) scr_process_emit_warning_text(text);
+  scr_str_release(text);
+  return !scr_exc_pending();
+}
+
+static void scr_console_stored_write(int which, ScrStr *line) {
+  if (which) {
+    ScrLogArg arg = {.tag = SCR_ARG_STR};
+    arg.v.s = line;
+    scr_console_error(1, &arg);
+    return;
+  }
+  scr_console_print(line);
+}
+
+static ScrDyn *scr_console_stored_method(const ScrConsoleMember *member, ScrDyn *const *args,
+                                         size_t argc) {
+  const char *name = member->name;
+  ScrDyn *undef = scr_dyn_undefined();
+  if (strcmp(name, "dir") == 0) {
+    ScrStr *line =
+        scr_insp_inspect_dir(argc > 0 ? args[0] : undef, argc > 1 ? args[1] : undef, (double)argc);
+    if (line == NULL) return NULL;
+    scr_console_print(line);
+    scr_str_release(line);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "dirxml") == 0) {
+    ScrStr *line = scr_console_stored_line(args, argc, member->surface, 0);
+    if (line == NULL) return NULL;
+    scr_console_print(line);
+    scr_str_release(line);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "table") == 0) {
+    scr_console_table(argc > 0 ? args[0] : undef, argc > 1 ? args[1] : undef);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "clear") == 0) {
+    scr_console_clear();
+    return scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "group") == 0 || strcmp(name, "groupCollapsed") == 0) {
+    if (argc > 0) {
+      ScrStr *line = scr_console_stored_line(args, argc, member->surface, 0);
+      if (line == NULL) return NULL;
+      scr_console_print(line);
+      scr_str_release(line);
+      if (scr_exc_pending()) return NULL;
+    }
+    scr_console_group(1);
+    return scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "groupEnd") == 0) {
+    scr_console_group(-1);
+    return scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "count") == 0) {
+    ScrStr *label = scr_console_label(argc > 0 ? args[0] : undef);
+    if (label == NULL) return NULL;
+    scr_console_count(label);
+    scr_str_release(label);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "countReset") == 0) {
+    if (!scr_console_stored_warn(scr_console_count_reset(argc > 0 ? args[0] : undef))) return NULL;
+    return scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "time") == 0) {
+    ScrStr *label = scr_console_label(argc > 0 ? args[0] : undef);
+    if (label == NULL) return NULL;
+    ScrStr *warning = scr_console_time(label);
+    scr_str_release(label);
+    if (!scr_console_stored_warn(warning)) return NULL;
+    return scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "timeEnd") == 0 || strcmp(name, "timeLog") == 0) {
+    bool ending = strcmp(name, "timeEnd") == 0;
+    ScrStr *label = scr_console_label(argc > 0 ? args[0] : undef);
+    if (label == NULL) return NULL;
+    ScrStr *elapsed = ending ? scr_console_time_end(label) : scr_console_time_log(label);
+    if (elapsed == NULL) {
+      scr_str_release(label);
+      return NULL;
+    }
+    if (elapsed->len == 0) {
+      scr_str_release(elapsed);
+      ScrStr *warning = scr_console_message(
+          "No such label '", label, ending ? "' for console.timeEnd()" : "' for console.timeLog()");
+      scr_str_release(label);
+      if (!scr_console_stored_warn(warning)) return NULL;
+      return scr_dyn_retain(undef);
+    }
+    ScrStr *sep = scr_str_new(": ", 2);
+    ScrStr *parts[3] = {label, sep, elapsed};
+    ScrStr *head = scr_str_concat_parts(parts, 3);
+    scr_str_release(sep);
+    scr_str_release(elapsed);
+    scr_str_release(label);
+    if (head == NULL) return NULL;
+    ScrDyn *pack = scr_dyn_new_arr();
+    scr_dyn_arr_push(pack, scr_dyn_new_str(head));
+    scr_str_release(head);
+    for (size_t i = 1; !ending && i < argc; i++) scr_dyn_arr_push(pack, scr_dyn_retain(args[i]));
+    ScrStr *line =
+        scr_console_stored_line(pack->v.arr.items, pack->v.arr.len, member->surface, 0);
+    scr_dyn_release(pack);
+    if (line == NULL) return NULL;
+    scr_console_print(line);
+    scr_str_release(line);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "trace") == 0) {
+    ScrStr *line = argc > 0 ? scr_console_stored_line(args, argc, member->surface, 1) : NULL;
+    if (argc > 0 && line == NULL) return NULL;
+    ScrLogArg part = {.tag = SCR_ARG_STR};
+    part.v.s = line;
+    scr_console_trace(line != NULL ? 1 : 0, line != NULL ? &part : NULL);
+    scr_str_release(line);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+  }
+  if (strcmp(name, "assert") == 0) {
+    ScrDyn *pack = scr_dyn_new_arr();
+    for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(pack, scr_dyn_retain(args[i]));
+    ScrStr *line = scr_console_assert_line(
+        pack, NULL, scr_console_target_colors_mode(2, scr_process_is_tty(2)));
+    scr_dyn_release(pack);
+    if (line == NULL) return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+    scr_console_stored_write(1, line);
+    scr_str_release(line);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
+  }
+  return NULL;
+}
+
 /* ── the same members on a Console instance ───────────────────────────
  * Node's Console keeps its own counters, timers and group indentation and
  * writes every line to its own streams; each entry here reads the
@@ -1353,33 +1523,7 @@ void scr_console_inst_group_args(ScrDyn *console, ScrDyn *pack, bool collapsed) 
 /* console.dir over a dyn value: inspect with custom inspection off. The
  * only custom inspection the dyn walk applies is a Buffer's <Buffer ..>
  * form, so a Buffer anywhere inside is refused. */
-static bool scr_console_holds_buffer(const ScrDyn *d) {
-  switch (d->kind) {
-    case SCR_DYN_BYTES:
-      return d->buffer;
-    case SCR_DYN_PROXY:
-      return scr_console_holds_buffer(d->v.proxy.target);
-    case SCR_DYN_ARR:
-      for (size_t i = 0; i < d->v.arr.len; i++)
-        if (scr_console_holds_buffer(d->v.arr.items[i])) return true;
-      return false;
-    case SCR_DYN_OBJ:
-      for (size_t i = 0; i < scr_dyn_obj_count(d); i++) {
-        const ScrDyn *value = scr_dyn_obj_value_at(d, i);
-        if (value && scr_console_holds_buffer(value)) return true;
-      }
-      return false;
-    default:
-      return false;
-  }
-}
-
 ScrStr *scr_console_dir_dyn(ScrDyn *value, double depth) {
-  if (scr_console_holds_buffer(value)) {
-    static const char message[] = "console.dir of a Buffer has no lowering";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return scr_str_new("", 0);
-  }
   /* console.dir is inspect with customInspect: false. */
   bool custom = scr_insp_custom_inspect(false);
   ScrStr *out = scr_insp_dyn(value, 0, depth);
@@ -1390,11 +1534,6 @@ ScrStr *scr_console_dir_dyn(ScrDyn *value, double depth) {
 /* console.dir with showHidden: the checked-dynamic walk's hidden entries,
  * with custom inspection still off (dir's default). */
 ScrStr *scr_console_dir_hidden(ScrDyn *value, double depth) {
-  if (scr_console_holds_buffer(value)) {
-    static const char message[] = "console.dir of a Buffer has no lowering";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return scr_str_new("", 0);
-  }
   return scr_insp_dyn_hidden_as(value, depth, "console.dir", false, 0);
 }
 
@@ -1456,9 +1595,24 @@ static void scr_table_key_order(const char *const *keys, const size_t *lens, siz
 }
 
 static ScrDyn *scr_table_view(ScrDyn *d) {
-  while (d->kind == SCR_DYN_PROXY) d = d->v.proxy.target;
   if (d->kind == SCR_DYN_TYPED_REF) return scr_dyn_typed_ref_materialize(d);
   return scr_dyn_retain(d);
+}
+
+static ScrDyn *scr_table_properties_view(ScrDyn *d) {
+  ScrDyn *view = scr_table_view(d);
+  while (view != NULL && view->kind == SCR_DYN_PROXY) {
+    ScrDyn *target = scr_dyn_proxy_target(view, "IsArray");
+    if (target == NULL) {
+      scr_dyn_release(view);
+      return NULL;
+    }
+    target = scr_dyn_retain(target);
+    scr_dyn_release(view);
+    view = scr_table_view(target);
+    scr_dyn_release(target);
+  }
+  return view;
 }
 
 static bool scr_table_primitive(const ScrDyn *d) {
@@ -1493,6 +1647,20 @@ static ScrStr **scr_table_own_keys(const ScrDyn *item, size_t *count) {
     *count = len;
     return keys;
   }
+  if (item->kind == SCR_DYN_PROXY) {
+    ScrDyn *names = scr_dyn_obj_keys(item);
+    if (!names) return NULL;
+    size_t len = names->v.arr.len;
+    ScrStr **keys = calloc(len ? len : 1, sizeof *keys);
+    if (!keys) scr_trap("scriptc: out of memory\n");
+    for (size_t i = 0; i < len; i++) {
+      ScrDyn *name = names->v.arr.items[i];
+      keys[i] = name->kind == SCR_DYN_STR ? scr_str_retain(name->v.str) : scr_str_new("", 0);
+    }
+    scr_dyn_release(names);
+    *count = len;
+    return keys;
+  }
   if (item->kind != SCR_DYN_OBJ) return NULL;
   size_t len = scr_dyn_obj_count(item);
   const char **names = calloc(len ? len : 1, sizeof *names);
@@ -1519,14 +1687,13 @@ static ScrStr **scr_table_own_keys(const ScrDyn *item, size_t *count) {
 
 /* item[key] when it is an own property; NULL otherwise. +1. */
 static ScrDyn *scr_table_own_value(const ScrDyn *item, const ScrStr *key) {
+  if (item->kind == SCR_DYN_PROXY)
+    return scr_dyn_has_own(item, key) ? scr_dyn_obj_read(item, key->data, key->len) : NULL;
   if (item->kind == SCR_DYN_OBJ) {
     size_t i = scr_dyn_obj_index_of(item, key->data, key->len);
     if (i == SIZE_MAX) return NULL;
     ScrDynProp prop = scr_dyn_obj_prop_at(item, i);
-    if (prop.accessor) {
-      scr_table_fence("console.table rows with accessor properties have no lowering");
-      return NULL;
-    }
+    if (prop.accessor) return scr_dyn_obj_read(item, key->data, key->len);
     return scr_dyn_retain(prop.value);
   }
   if (item->kind == SCR_DYN_ARR || item->kind == SCR_DYN_BYTES) {
@@ -1545,6 +1712,11 @@ static ScrDyn *scr_table_own_value(const ScrDyn *item, const ScrStr *key) {
 #endif
   }
   return NULL;
+}
+
+static ScrDyn *scr_table_enumerated_value(const ScrDyn *item, const ScrStr *key) {
+  if (item->kind == SCR_DYN_PROXY) return scr_dyn_obj_read(item, key->data, key->len);
+  return scr_table_own_value(item, key);
 }
 
 static ScrTableColumn *scr_table_column(ScrTable *t, ScrStr *key) {
@@ -1670,8 +1842,21 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
                         ? scr_console_inst_colors_mode(inst, 0)
                         : scr_console_target_colors_mode(2, scr_process_is_tty(1));
   ScrDyn *data = scr_table_view(data_in);
+  ScrDyn *props = properties->kind == SCR_DYN_UNDEF ? NULL : scr_table_properties_view(properties);
+  if (scr_exc_pending()) {
+    scr_dyn_release(props);
+    scr_dyn_release(data);
+    return;
+  }
+  if (props != NULL && props->kind != SCR_DYN_ARR) {
+    scr_dyn_arg_type_fail("properties", "an instance of Array", props);
+    scr_dyn_release(props);
+    scr_dyn_release(data);
+    return;
+  }
   /* `tabularData === null || typeof tabularData !== 'object'`: log it. */
-  if (data->kind != SCR_DYN_OBJ && data->kind != SCR_DYN_ARR && data->kind != SCR_DYN_BYTES) {
+  if (data->kind != SCR_DYN_OBJ && data->kind != SCR_DYN_ARR && data->kind != SCR_DYN_BYTES &&
+      data->kind != SCR_DYN_PROXY) {
     if (data->kind == SCR_DYN_HANDLE || data->kind == SCR_DYN_PROMISE) {
       scr_table_fence("console.table of this value has no lowering");
     } else {
@@ -1679,25 +1864,9 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
       if (!scr_exc_pending()) scr_console_emit(inst, text);
       scr_str_release(text);
     }
+    if (props) scr_dyn_release(props);
     scr_dyn_release(data);
     return;
-  }
-  if (data->kind == SCR_DYN_OBJ && scr_dyn_obj_get(data, "%error", 6) != NULL) {
-    scr_table_fence("console.table of an Error value has no lowering");
-    scr_dyn_release(data);
-    return;
-  }
-  ScrDyn *props = properties->kind == SCR_DYN_UNDEF ? NULL : scr_table_view(properties);
-  if (props) {
-    bool names = props->kind == SCR_DYN_ARR;
-    for (size_t i = 0; names && i < props->v.arr.len; i++)
-      names = props->v.arr.items[i]->kind == SCR_DYN_STR;
-    if (!names) {
-      scr_table_fence("console.table with a properties argument other than an array of strings has no lowering");
-      scr_dyn_release(props);
-      scr_dyn_release(data);
-      return;
-    }
   }
   size_t rows = 0;
   ScrStr **index = scr_table_own_keys(data, &rows);
@@ -1706,14 +1875,13 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
   if (!values) scr_trap("scriptc: out of memory\n");
   bool has_primitives = false;
   for (size_t i = 0; i < rows && !scr_exc_pending(); i++) {
-    ScrDyn *raw = scr_table_own_value(data, index[i]);
+    ScrDyn *raw = scr_table_enumerated_value(data, index[i]);
     if (!raw) break;
     ScrDyn *item = scr_table_view(raw);
     scr_dyn_release(raw);
     bool primitive = scr_table_primitive(item);
     if (!primitive && (item->kind == SCR_DYN_HANDLE || item->kind == SCR_DYN_PROMISE ||
-                       (item->kind == SCR_DYN_FUNC && props) ||
-                       (item->kind == SCR_DYN_OBJ && scr_dyn_obj_get(item, "%error", 6) != NULL))) {
+                       (item->kind == SCR_DYN_FUNC && props))) {
       scr_table_fence("console.table rows of this kind have no lowering");
       scr_dyn_release(item);
       break;
@@ -1723,13 +1891,17 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
       values[i] = scr_insp_table_cell(item, inspect_options, colors_mode);
     } else if (props) {
       for (size_t k = 0; k < props->v.arr.len && !scr_exc_pending(); k++) {
-        ScrStr *key = props->v.arr.items[k]->v.str;
+        ScrDyn *raw = props->v.arr.items[k];
+        ScrStr *key = raw->kind == SCR_DYN_STR ? scr_str_retain(raw->v.str)
+                                               : scr_dyn_string_coerce_js(raw);
+        if (!key) break;
         ScrTableColumn *col = scr_table_column(&t, key);
         ScrDyn *value = primitive ? NULL : scr_table_own_value(item, key);
         if (col->cells[i]) scr_str_release(col->cells[i]);
         col->cells[i] = value ? scr_insp_table_cell(value, inspect_options, colors_mode)
                               : scr_str_new("", 0);
         if (value) scr_dyn_release(value);
+        scr_str_release(key);
       }
     } else {
       size_t nkeys = 0;

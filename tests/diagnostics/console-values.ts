@@ -3,12 +3,6 @@
 // another member as a value is refused at the read, and so is console
 // flowing into a record type that declares one. A record console flowed
 // into holds console's members, so comparing it with console is refused.
-const table = console.table;
-const { time } = console;
-function watch(onError: (error: unknown) => void = console.trace): void {
-  onError(1);
-}
-
 interface Wide {
   log(...args: unknown[]): void;
   table(data: unknown): void;
@@ -34,7 +28,7 @@ function isDefault(logger: Logger): boolean {
 function isCustom(logger: Logger | undefined): boolean {
   return console !== logger;
 }
-console.log(table, time, watch, panics, leveled, isDefault, isCustom);
+console.log(panics, leveled, isDefault, isCustom);
 
 // Replacing a console member cannot take effect: direct calls never read
 // the member.

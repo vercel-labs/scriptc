@@ -2,6 +2,7 @@ import { keyedHelperName } from "./stable-names.js";
 import { perKeyOrder } from "./key-order-witness.js";
 import { elementMayBeForeign } from "./array-values.js";
 import { classPrototypeView } from "./class-prototypes.js";
+import { classStaticsRepresentable } from "./class-static-tables.js";
 import { dynUndefinedExpr, boolLit, helperLoc, numLit, strLit, varRef } from "../../ir/build.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { builtinClassDynValueOf, builtinClassKindOf } from "./builtins/builtin-class-dyn.js";
@@ -22,6 +23,7 @@ import {
   type IrLocal,
   type IrStmt,
   type IrStrIntrinsicMethod,
+  type IrLibFn,
   type IrType,
   RUNTIME_ERROR_CLASSES,
   STRING,
@@ -47,7 +49,7 @@ import {
   typeKey,
   canBoxFuncIntoDyn,
 } from "../../ir/ir.js";
-import { accessorCall, findMethodOn, type ClassInfo } from "./lower-classes.js";
+import { accessorCall, findMethodOn, localOverrideBelow, type ClassInfo } from "./lower-classes.js";
 import { isSafeToDiscard, isSafeToRepeat } from "./expressions/evaluation-safety.js";
 import {
   INSPECT_CUSTOM_MEMBER,
@@ -1529,15 +1531,18 @@ function inspectSupport(
         current,
         ...current.subclasses.flatMap(family),
       ];
-      const withStatics = family(info).find((member) => member.staticFields.length > 0);
+      const withStatics = family(info).find(
+        (member) => member.staticFields.length > 0 && !classStaticsRepresentable(lowerer, member),
+      );
       return withStatics
-        ? `'${lowerer.fmt(t)}' values have no inspect lowering (class '${withStatics.def.name}' has static fields, which Node prints after the class tag)`
+        ? `'${lowerer.fmt(t)}' values have no inspect lowering (class '${withStatics.def.name}' has static fields the class's property table cannot hold)`
         : null;
     }
     // Generator objects print through their checked capsule: Node's
     // `Object [Generator] {}`, or the tag of the iterator they implement.
     // URLs and URLSearchParams print through their handles.
     case "generator":
+    case "promise":
     case "url":
     case "searchParams":
       return null;
@@ -1665,6 +1670,7 @@ function inspectMayRefuse(lowerer: Lowerer, t: IrType): boolean {
   const seen = new Set<string>();
   const walk = (u: IrType): boolean => {
     if (u.kind === "dyn" || u.kind === "generator") return true;
+    if (u.kind === "promise") return true;
     if (u.kind === "record") {
       const shape = lowerer.shapes.get(u.shapeId);
       if (shape && isDirentShape(shape)) return true;
@@ -1795,7 +1801,20 @@ function inspectExprBody(
         type: STRING,
         loc,
       };
+    case "promise": {
+      const name = promiseInspectHelper(lowerer, t, loc);
+      return { kind: "call", callee: name, args: [value, recurse, depth], type: STRING, loc };
+    }
     case "object":
+      if (customInspectBelow(lowerer, t.className)) {
+        return {
+          kind: "libCall",
+          fn: "insp.dyn",
+          args: [lowerer.coerceToExpected(value, DYN), recurse, depth],
+          type: STRING,
+          loc,
+        };
+      }
       if (!ownRendering && customInspectMethodOf(lowerer, t.className)) {
         return {
           kind: "call",
@@ -1952,6 +1971,8 @@ function typeConstituents(lowerer: Lowerer, u: IrType): IrType[] {
       return [u.elem];
     case "map":
       return [u.key, u.value];
+    case "promise":
+      return [u.inner];
     case "union":
       return lowerer.unions.get(u.unionId)?.arms.slice() ?? [];
     case "object": {
@@ -2012,9 +2033,99 @@ function classInspectsAddedProperties(lowerer: Lowerer, info: ClassInfo): boolea
 
 /** The `[util.inspect.custom]` method a class's instances have, declared
  * on the class or a base; null when they have none. */
+function promiseInspectHelper(
+  lowerer: Lowerer,
+  t: IrType & { kind: "promise" },
+  loc: SrcLoc,
+): string {
+  const key = `inspPromise:${typeKey(t)}`;
+  const existing = lowerer.inspectHelpers.get(key);
+  if (existing) return existing;
+  const name = keyedHelperName(lowerer, "%util.inspPromise", key);
+  lowerer.inspectHelpers.set(key, name);
+  const v = (): IrExpr => varRef("v.0", t, loc);
+  const r = (): IrExpr => varRef("r.0", F64, loc);
+  const d = (): IrExpr => varRef("d.0", F64, loc);
+  const rPlus1 = (): IrExpr => ({
+    kind: "bin",
+    op: "+",
+    left: r(),
+    right: numLit(1, loc),
+    type: F64,
+    loc,
+  });
+  const call = (fn: IrLibFn, args: IrExpr[], type: IrType): IrExpr => ({
+    kind: "libCall",
+    fn,
+    args,
+    type,
+    loc,
+  });
+  const returns = (fn: IrLibFn, args: IrExpr[]): IrStmt => ({
+    kind: "return",
+    value: call(fn, args, STRING),
+    loc,
+  });
+  const guarded = (test: IrLibFn, testArgs: IrExpr[], fn: IrLibFn, args: IrExpr[]): IrStmt => ({
+    kind: "if",
+    cond: call(test, testArgs, BOOL),
+    then: [returns(fn, args)],
+    else_: null,
+    loc,
+  });
+  const payload = (): IrExpr => {
+    const inner = t.inner;
+    if (inner.kind === "f64" || inner.kind === "procStream")
+      return call("promise.payloadF64", [v()], F64);
+    if (inner.kind === "bool") return call("promise.payloadBool", [v()], BOOL);
+    if (inner.kind === "string") return call("promise.payloadStr", [v()], STRING);
+    return call("promise.payloadRef", [v()], inner);
+  };
+  lowerer.liftedFns.push({
+    name,
+    params: [
+      { localId: "v.0", name: "v", type: t },
+      { localId: "r.0", name: "r", type: F64 },
+      { localId: "d.0", name: "d", type: F64 },
+    ],
+    returnType: STRING,
+    locals: [
+      { id: "v.0", name: "v", type: t, mutable: false },
+      { id: "r.0", name: "r", type: F64, mutable: false },
+      { id: "d.0", name: "d", type: F64, mutable: false },
+    ],
+    body: [
+      guarded("insp.promiseIsPending", [v()], "insp.promisePending", [v(), r(), d()]),
+      guarded("insp.promiseIsRejected", [v()], "insp.promiseRejected", [v(), r(), d()]),
+      guarded("insp.promiseBlocks", [v(), r(), d()], "insp.promiseBlocked", [v(), r(), d()]),
+      returns("insp.promiseFulfilled", [
+        v(),
+        t.inner.kind === "void" || t.inner.kind === "undefinedT"
+          ? strLit("undefined", loc)
+          : t.inner.kind === "nullT"
+            ? strLit("null", loc)
+            : inspectExpr(lowerer, t.inner, payload(), rPlus1(), d(), loc),
+        r(),
+        d(),
+      ]),
+    ],
+    loc,
+  });
+  return name;
+}
+
 function customInspectMethodOf(lowerer: Lowerer, className: string) {
   const info = lowerer.classes.get(className);
   return info ? (lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER) ?? null) : null;
+}
+
+function customInspectBelow(lowerer: Lowerer, className: string): boolean {
+  const info = lowerer.classes.get(className);
+  if (!info) return false;
+  const below = (c: ClassInfo): boolean =>
+    c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s)) ||
+    (c.decl !== null && localOverrideBelow(lowerer, c.decl, INSPECT_CUSTOM_MEMBER));
+  return below(info);
 }
 
 /** Why instances of a class with a custom inspect method have no static
@@ -2023,13 +2134,7 @@ function customInspectMethodOf(lowerer: Lowerer, className: string) {
  * checked-dynamic values, and its result renders in the instance's place. */
 function customInspectReason(lowerer: Lowerer, info: ClassInfo): string | null {
   const found = lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER);
-  if (!found) {
-    const below = (c: ClassInfo): boolean =>
-      c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s));
-    return below(info)
-      ? "classes whose subclasses declare [util.inspect.custom] have no inspect lowering yet (declare the method on the class itself)"
-      : null;
-  }
+  if (!found) return null;
   if (found.sig.params.length > 3)
     return "[util.inspect.custom] methods with more than three parameters have no inspect lowering";
   for (const param of found.sig.params) {
@@ -2078,7 +2183,23 @@ export function typeReachesCustomInspect(lowerer: Lowerer, t: IrType): boolean {
     const k = typeKey(u);
     if (seen.has(k)) return false;
     seen.add(k);
-    if (u.kind === "object" && customInspectMethodOf(lowerer, u.className)) return true;
+    if (
+      u.kind === "object" &&
+      (customInspectMethodOf(lowerer, u.className) || customInspectBelow(lowerer, u.className))
+    )
+      return true;
+    return typeConstituents(lowerer, u).some(walk);
+  };
+  return walk(t);
+}
+
+function typeReachesBytes(lowerer: Lowerer, t: IrType): boolean {
+  const seen = new Set<string>();
+  const walk = (u: IrType): boolean => {
+    const k = typeKey(u);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    if (u.kind === "bytes") return true;
     return typeConstituents(lowerer, u).some(walk);
   };
   return walk(t);
@@ -4435,6 +4556,7 @@ function directCallableInspect(lowerer: Lowerer, node: ts.Expression, loc: SrcLo
       // Node's Error constructors are native functions, not classes.
       return strLit(`[Function: ${cls.def.name.replace(/^%/, "")}]`, loc);
     }
+    if (cls.staticFields.length > 0) return null;
     // The printed name is the class object's JavaScript name, not the
     // internal one: a class declared inside a function has a scoped
     // internal name (`%cx…Point`) that Node never prints.
@@ -4692,15 +4814,8 @@ export function lowerInspectValue(
       lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(valueNode)),
     );
     const isBuffer = isBufferTypeName(tname);
-    if (dir && isBuffer) {
-      lowerer.noLowering(
-        `console.dir of '${tname}' values`,
-        valueNode,
-        "console.dir disables custom inspection, and the typed-array rendering it falls back to has no lowering yet — use console.log",
-      );
-    }
     const options = parseInspectOptions(lowerer, optionsNode, false, dir);
-    if (!isBuffer) {
+    if (!isBuffer || dir) {
       // A numeric typed array or a DataView: Uint8Array(n) [ ... ] and
       // DataView { ... } under the depth and layout options.
       return withInspectLayout(
@@ -4712,7 +4827,9 @@ export function lowerInspectValue(
           kind: "libCall",
           fn:
             value.type.kind === "bytes" && value.type.elem === "u8"
-              ? "insp.bytes"
+              ? dir
+                ? "insp.bytesPlain"
+                : "insp.bytes"
               : "insp.typedArray",
           args: [input, numLit(0, loc), numLit(options.depth, loc)],
           type: STRING,
@@ -4747,7 +4864,8 @@ export function lowerInspectValue(
   const reachesCustom =
     typeReachesCustomInspect(lowerer, value.type) ||
     typeReachesDyn(lowerer, value.type) ||
-    typeReachesTextCodec(lowerer, value.type);
+    typeReachesTextCodec(lowerer, value.type) ||
+    typeReachesBytes(lowerer, value.type);
   const depthContext = reachesCustom && depth === Infinity && options.depthKind !== 1;
   const customContext = reachesCustom && !options.customInspect;
   if (depthContext || customContext) {

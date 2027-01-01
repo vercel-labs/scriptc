@@ -5126,37 +5126,19 @@ static const char *const scr_http_srv_dc_names[SCR_HTTP_SRV_DC_CHANNELS] = {
   "http.server.response.finish",
 };
 
-static SCR_TL double scr_http_srv_dc_handles[SCR_HTTP_SRV_DC_CHANNELS];
-static SCR_TL bool scr_http_srv_dc_resolved[SCR_HTTP_SRV_DC_CHANNELS];
+static SCR_TL ScrDcHandleCache scr_http_srv_dc_cache[SCR_HTTP_SRV_DC_CHANNELS];
 
 /* The channel's handle, or NaN when the unit is not linked. */
 static double scr_http_srv_dc_handle(int index) {
-  if (!scr_http_srv_dc_resolved[index]) {
-    scr_http_srv_dc_resolved[index] = true;
-    scr_http_srv_dc_handles[index] = NAN;
-    if (scr_optional_dc != NULL) {
-      const char *name = scr_http_srv_dc_names[index];
-      ScrStr *text = scr_str_new(name, strlen(name));
-      ScrDyn *key = scr_dyn_new_str(text);
-      scr_str_release(text);
-      double handle = scr_optional_dc->channel(key);
-      scr_dyn_release(key);
-      if (handle == handle) scr_http_srv_dc_handles[index] = handle;
-    }
-  }
-  return scr_http_srv_dc_handles[index];
+  return scr_dc_channel_handle(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index]);
 }
 
 static bool scr_http_srv_dc_active(int index) {
-  double handle = scr_http_srv_dc_handle(index);
-  return handle == handle && scr_optional_dc != NULL &&
-         scr_optional_dc->chan_has_subscribers(handle);
+  return scr_dc_channel_active(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index]);
 }
 
 static void scr_http_srv_dc_publish(int index, ScrDyn *message /*+1*/) {
-  double handle = scr_http_srv_dc_handle(index);
-  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index], message);
 }
 
 /* The message's first two fields, in Node's key order: the request and the
@@ -8576,6 +8558,7 @@ struct ScrHttpClientReq {
   bool socket_emitted;
   bool socket_emit_owed; /* queued for an agent slot: the socket is assigned
                           * (and announced) when the queue starts it */
+  bool dc_start_published;
   bool pre_flushing; /* a flush of the pre-socket writes is in progress */
   bool finish_queued;
   bool writable_finished;
@@ -8633,6 +8616,7 @@ struct ScrHttpClientReq {
   ScrClosure *abort_listener; /* its closure (borrowed); caps[0] points back here */
   struct ScrHttpAgentEnt *agent_ent; /* its entry in the agent's list while listed */
   bool in_registry;
+  bool internal_transport;
   struct ScrHttpClientReq *prev, *next;
 };
 
@@ -8640,6 +8624,81 @@ struct ScrHttpClientReq {
  * pointer make registering and unregistering constant-time */
 static SCR_TL ScrHttpClientReq *scr_http_clients = NULL;
 static SCR_TL ScrHttpClientReq *scr_http_clients_last = NULL;
+
+enum {
+  SCR_HTTP_CLI_DC_CREATED,
+  SCR_HTTP_CLI_DC_START,
+  SCR_HTTP_CLI_DC_ERROR,
+  SCR_HTTP_CLI_DC_RESPONSE_FINISH,
+  SCR_HTTP_CLI_DC_CHANNELS,
+};
+
+static const char *const scr_http_cli_dc_names[SCR_HTTP_CLI_DC_CHANNELS] = {
+  "http.client.request.created",
+  "http.client.request.start",
+  "http.client.request.error",
+  "http.client.response.finish",
+};
+
+static SCR_TL ScrDcHandleCache scr_http_cli_dc_cache[SCR_HTTP_CLI_DC_CHANNELS];
+
+static double scr_http_cli_dc_handle(int index) {
+  return scr_dc_channel_handle(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index]);
+}
+
+static bool scr_http_cli_dc_active(int index) {
+  return scr_dc_channel_active(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index]);
+}
+
+static void scr_http_cli_dc_publish(int index, ScrDyn *message) {
+  scr_dc_channel_publish(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index], message);
+}
+
+/* { request }: the ClientRequest the program holds, as its own listeners
+ * receive it. */
+static void scr_http_cli_dc_request(int index, ScrHttpClientReq *c) {
+  if (c->internal_transport || !scr_http_cli_dc_active(index)) return;
+  if (!scr_dyn_handle_installed(SCR_DYNH_HTTP_CLIENT)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_http_cli_dc_publish(index, message);
+}
+
+/* The end of the ClientRequest constructor. */
+static void scr_http_cli_dc_created(ScrHttpClientReq *c) {
+  scr_http_cli_dc_request(SCR_HTTP_CLI_DC_CREATED, c);
+}
+
+/* _finish: end() has run and the message holds nothing more for the socket. */
+static void scr_http_cli_dc_maybe_start(ScrHttpClientReq *c) {
+  if (c->dc_start_published || !c->ended || !c->socket_emitted || c->sock == NULL) return;
+  if (c->cork_len != 0 || c->held_head != NULL || c->tunnel_pending) return;
+  c->dc_start_published = true;
+  scr_http_cli_dc_request(SCR_HTTP_CLI_DC_START, c);
+}
+
+/* { request, error }: the error the request's own 'error' listeners get,
+ * built by the caller when the message has no system-error shape. */
+static void scr_http_cli_dc_error(ScrHttpClientReq *c, ScrError *err) {
+  if (c->internal_transport || !scr_http_cli_dc_active(SCR_HTTP_CLI_DC_ERROR)) return;
+  if (!scr_dyn_handle_installed(SCR_DYNH_HTTP_CLIENT)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_dyn_obj_set(message, "error", 5, scr_dyn_from_error(err));
+  scr_http_cli_dc_publish(SCR_HTTP_CLI_DC_ERROR, message);
+}
+
+/* { request, response } in parserOnIncomingClient. */
+static void scr_http_cli_dc_response_finish(ScrHttpClientReq *c, ScrHttpReq *res) {
+  if (c->internal_transport || !scr_http_cli_dc_active(SCR_HTTP_CLI_DC_RESPONSE_FINISH)) return;
+  if (!scr_dyn_handle_installed(SCR_DYNH_HTTP_CLIENT) ||
+      !scr_dyn_handle_installed(SCR_DYNH_HTTP_REQ))
+    return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_dyn_obj_set(message, "response", 8, scr_dyn_new_handle(res, SCR_DYNH_HTTP_REQ));
+  scr_http_cli_dc_publish(SCR_HTTP_CLI_DC_RESPONSE_FINISH, message);
+}
 
 ScrHttpClientReq *scr_http_client_retain(ScrHttpClientReq *c) {
   if (c->rc != SIZE_MAX) c->rc++;
@@ -8951,6 +9010,7 @@ static void scr_http_client_emit_socket(ScrHttpClientReq *c) {
    * answered false drains here even while its corked bytes wait in the
    * message (they do not hold the socket's 'drain' back). */
   scr_http_client_maybe_drain(c, true);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 /* 'drain' from the sweep: the write that answered false has returned, so a
@@ -9041,6 +9101,7 @@ static void scr_http_client_error(ScrHttpClientReq *c, ScrStr *msg /*borrowed*/)
     /* Node emits the error destroy() was given instead of the teardown's */
     ScrError *saved = scr_event_error_payload;
     scr_event_error_payload = c->destroy_error;
+    scr_http_cli_dc_error(c, c->destroy_error);
     scr_net_fire_err(&c->err_ls, c->destroy_error->message);
     scr_event_error_payload = saved;
     return;
@@ -9049,7 +9110,13 @@ static void scr_http_client_error(ScrHttpClientReq *c, ScrStr *msg /*borrowed*/)
    * error (errno, syscall, address and port, or hostname), unless the
    * caller already built the error for this message. */
   ScrError *system = scr_event_error_payload == NULL ? scr_net_system_error(msg) : NULL;
+  if (system == NULL && scr_event_error_payload == NULL) {
+    system = scr_error_new(SCR_ERR_ERROR, msg);
+    const char *code = scr_error_event_code(msg);
+    if (code != NULL) scr_error_set_code(system, code);
+  }
   if (system != NULL) scr_event_error_payload = system;
+  if (scr_event_error_payload != NULL) scr_http_cli_dc_error(c, scr_event_error_payload);
   scr_net_fire_err(&c->err_ls, msg);
   if (system != NULL) {
     scr_event_error_payload = NULL;
@@ -9845,6 +9912,7 @@ static void scr_http_client_cork_flush(ScrHttpClientReq *c) {
   c->ended = was_ended;
   scr_http_client_fire_write_flush(c);
   scr_http_client_maybe_drain(c, true);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 void scr_http_client_cork(ScrHttpClientReq *c) { c->corked++; }
@@ -10020,6 +10088,7 @@ static void scr_http_client_end_raw(ScrHttpClientReq *c, const char *data, size_
   }
   c->ended = true;
   scr_http_client_queue_finish(c);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 void scr_http_client_end(ScrHttpClientReq *c) { scr_http_client_end_raw(c, "", 0); }
@@ -10600,6 +10669,8 @@ static bool scr_http_client_parse_head(ScrHttpConn *conn, size_t head_len, ScrHt
   } else {
     conn->state = SCR_HTTP_BODY_EOF;
   }
+
+  scr_http_cli_dc_response_finish(c, res);
 
   /* 'response' fires NOW (macrotask, main stack — Node emits it from the
    * socket's data path too) */
@@ -11640,7 +11711,8 @@ static ScrHttpClientReq *scr_http_request_impl(ScrStr *host /*borrowed*/, double
                                                 ScrHttpRespFn fn, int default_port,
                                                 void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx,
                                                 bool env_proxy,
-                                                ScrNetSocket *presock /*moves, nullable*/) {
+                                                ScrNetSocket *presock /*moves, nullable*/,
+                                                bool transport_internal) {
   /* Node's ClientRequest constructor checks; moved-in arguments release
    * when they fail — the request never exists. The entry points that take
    * an options record check its headers before they take a socket. */
@@ -11711,6 +11783,7 @@ static ScrHttpClientReq *scr_http_request_impl(ScrStr *host /*borrowed*/, double
   ScrHttpClientReq *c = calloc(1, sizeof *c);
   if (!c) scr_http_oom();
   c->rc = 1;
+  c->internal_transport = transport_internal;
   c->hwm = scr_stream_get_default_hwm(false);
   c->als = scr_als_capture();
 #ifdef SCR_RC_AUDIT
@@ -11888,6 +11961,7 @@ static ScrHttpClientReq *scr_http_client_constructed(ScrHttpClientReq *c, bool a
   if (c == NULL) return NULL;
   if (!c->head_sent && !c->destroyed && scr_http_client_has_header(c, "expect"))
     scr_http_client_send_head(c, -1);
+  scr_http_cli_dc_created(c);
   if (auto_end) scr_http_client_end(c);
   return c;
 }
@@ -11902,10 +11976,11 @@ static ScrHttpClientReq *scr_http_request_ex_impl(ScrStr *host /*borrowed*/, dou
                                                   ScrClosure *cb /*moves, nullable*/,
                                                   ScrHttpRespFn fn, int default_port,
                                                   void (*wrap)(ScrNetSocket *, void *),
-                                                  void *wrap_ctx, bool env_proxy) {
+                                                  void *wrap_ctx, bool env_proxy,
+                                                  bool transport_internal) {
   return scr_http_client_constructed(
       scr_http_request_impl(host, port, path, method, timeout_ms, header_pairs, cb, fn,
-                            default_port, wrap, wrap_ctx, env_proxy, NULL),
+                            default_port, wrap, wrap_ctx, env_proxy, NULL, transport_internal),
       auto_end);
 }
 
@@ -11914,9 +11989,10 @@ ScrHttpClientReq *scr_http_request_ex(ScrStr *host /*borrowed*/, double port,
                                        double timeout_ms, ScrArr *header_pairs /*borrowed*/,
                                        bool auto_end, ScrClosure *cb /*moves, nullable*/,
                                        ScrHttpRespFn fn, int default_port,
-                                       void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx) {
+                                       void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx,
+                                       bool transport_internal) {
   return scr_http_request_ex_impl(host, port, path, method, timeout_ms, header_pairs, auto_end, cb,
-                                  fn, default_port, wrap, wrap_ctx, true);
+                                  fn, default_port, wrap, wrap_ctx, true, transport_internal);
 }
 
 ScrHttpClientReq *scr_http_request_ex_direct(ScrStr *host /*borrowed*/, double port,
@@ -11926,7 +12002,7 @@ ScrHttpClientReq *scr_http_request_ex_direct(ScrStr *host /*borrowed*/, double p
                                               ScrHttpRespFn fn, int default_port,
                                               void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx) {
   return scr_http_request_ex_impl(host, port, path, method, timeout_ms, header_pairs, auto_end, cb,
-                                  fn, default_port, wrap, wrap_ctx, false);
+                                  fn, default_port, wrap, wrap_ctx, false, true);
 }
 
 /* Whether the module's proxy policy routes a request for this host through a
@@ -11952,7 +12028,7 @@ ScrHttpClientReq *scr_http_request_ex_socket(ScrStr *host /*borrowed*/, double p
                                               ScrNetSocket *sock /*moves, nullable*/) {
   return scr_http_client_constructed(
       scr_http_request_impl(host, port, path, method, timeout_ms, header_pairs, cb, fn,
-                            default_port, wrap, wrap_ctx, false, sock),
+                            default_port, wrap, wrap_ctx, false, sock, true),
       auto_end);
 }
 
@@ -11984,7 +12060,7 @@ ScrHttpClientReq *scr_http_request_conn(ScrClosure *conn_cb /*moves*/, ScrStr *p
   }
   ScrStr *host = scr_str_new("localhost", 9);
   ScrHttpClientReq *c = scr_http_request_impl(host, 80, path, method, timeout_ms, header_pairs,
-                                               cb, fn, 80, NULL, NULL, false, sock);
+                                               cb, fn, 80, NULL, NULL, false, sock, false);
   scr_str_release(host);
   return scr_http_client_constructed(c, auto_end);
 }
@@ -12996,7 +13072,7 @@ static ScrHttpClientReq *scr_http_request_pooled(ScrHttpAgent *ag, ScrStr *host 
                                                  void (*wrap)(ScrNetSocket *, void *),
                                                  void *wrap_ctx, ScrStr *pool_key /*borrowed*/,
                                                  ScrStr *socket_path /*borrowed*/,
-                                                 bool option_headers) {
+                                                 bool option_headers, bool transport_internal) {
   /* the constructor's checks come before the agent takes or dials a socket;
    * option_headers says the pairs are an options record's, not fetch()'s */
   if (!scr_http_request_checks(option_headers ? host : NULL, path, method,
@@ -13061,7 +13137,8 @@ static ScrHttpClientReq *scr_http_request_pooled(ScrHttpAgent *ag, ScrStr *host 
   }
   ScrHttpClientReq *c = scr_http_request_impl(host, p, path, method, timeout_ms, header_pairs,
                                                cb, fn, default_port, wrap, wrap_ctx,
-                                               env_proxy && socket_path == NULL, presock);
+                                               env_proxy && socket_path == NULL, presock,
+                                               transport_internal);
   if (c == NULL) { /* a constructor check threw: nothing registered */
     if (reuse != NULL) scr_http_agent_free_untake(ag, reuse); /* back to the list it came from */
     scr_str_release(name);
@@ -13124,7 +13201,7 @@ ScrHttpClientReq *scr_http_request_agent_ex(ScrStr *host /*borrowed*/, double po
     ScrNetSocket *presock = socket_path != NULL ? scr_http_socket_dialer(socket_path, false) : NULL;
     ScrHttpClientReq *c = scr_http_request_impl(host, p, path, method, timeout_ms, header_pairs,
                                                  cb, fn, default_port, wrap, wrap_ctx, false,
-                                                 presock);
+                                                 presock, false);
     if (c != NULL) c->one_shot = true;
     return scr_http_client_constructed(c, auto_end);
   }
@@ -13135,7 +13212,7 @@ ScrHttpClientReq *scr_http_request_agent_ex(ScrStr *host /*borrowed*/, double po
   }
   return scr_http_request_pooled((ScrHttpAgent *)agent->v.handle.ptr, host, port, path, method,
                                  timeout_ms, header_pairs, auto_end, cb, fn, default_port, wrap,
-                                 wrap_ctx, pool_key, socket_path, true);
+                                 wrap_ctx, pool_key, socket_path, true, false);
 }
 
 /* http.request's `protocol` option before the request is built: Node's
@@ -13190,7 +13267,7 @@ ScrHttpClientReq *scr_http_fetch_request(bool secure, ScrStr *host /*borrowed*/,
     (*slot)->idle_ms = 4000;
   }
   return scr_http_request_pooled(*slot, host, port, path, method, 0, header_pairs, false, NULL, NULL,
-                                 default_port, wrap, wrap_ctx, pool_key, NULL, false);
+                                 default_port, wrap, wrap_ctx, pool_key, NULL, false, true);
 }
 
 ScrHttpClientReq *scr_http_request_agent(ScrStr *host /*borrowed*/, double port,
@@ -15531,7 +15608,7 @@ ScrHttpClientReq *scr_http_request_url(ScrStr *url /*borrowed*/, ScrStr *method 
   }
   ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, 0); /* request_impl reads the pairs array */
   ScrHttpClientReq *c = scr_http_request_ex(host, port, path, method, 0, pairs, auto_end,
-                                             cb, fn, 80, NULL, NULL);
+                                             cb, fn, 80, NULL, NULL, false);
   scr_arr_release(pairs);
   scr_str_release(host);
   scr_str_release(path);

@@ -16,56 +16,47 @@ console-fences.ts:8:15 - error SC2020: 'console.table of 'Set<number>' values' i
 
   hint: arrays, plain objects, and their JSON-shaped contents are the lowered tables
 
-console-fences.ts:10:13 - error SC2020: 'console.dir of 'Buffer<ArrayBufferLike>' values' is part of the standard library types but has no scriptc lowering yet
+console-fences.ts:11:23 - error SC2020: 'console.dir with a non-literal options argument' is part of the standard library types but has no scriptc lowering yet
 
-   9 | 
-  10 | console.dir(Buffer.from([1, 2]));
-     |             ^~~~~~~~~~~~~~~~~~~
-  11 | const options = { depth: 1 };
-
-  hint: console.dir disables custom inspection, and the typed-array rendering it falls back to has no lowering yet — use console.log
-
-console-fences.ts:12:23 - error SC2020: 'console.dir with a non-literal options argument' is part of the standard library types but has no scriptc lowering yet
-
-  11 | const options = { depth: 1 };
-  12 | console.dir({ a: 1 }, options);
+  10 | const options = { depth: 1 };
+  11 | console.dir({ a: 1 }, options);
      |                       ^~~~~~~
-  13 | console.dir({ a: 1 }, { customInspect: true });
+  12 | console.dir({ a: 1 }, { customInspect: true });
 
   hint: the options must be an object literal ({ depth, colors: false, ... }) so the knobs resolve at compile time
 
-console-fences.ts:13:40 - error SC2020: 'console.dir with customInspect: true' is part of the standard library types but has no scriptc lowering yet
+console-fences.ts:12:40 - error SC2020: 'console.dir with customInspect: true' is part of the standard library types but has no scriptc lowering yet
 
-  12 | console.dir({ a: 1 }, options);
-  13 | console.dir({ a: 1 }, { customInspect: true });
+  11 | console.dir({ a: 1 }, options);
+  12 | console.dir({ a: 1 }, { customInspect: true });
      |                                        ^~~~
-  14 | console.dir({ a: 1 }, { showHidden: true });
+  13 | console.dir({ a: 1 }, { showHidden: true });
 
   hint: only customInspect: false (console.dir's default) is lowered
 
-console-fences.ts:19:35 - error SC2020: 'console.assert with a format string and computed arguments' is part of the standard library types but has no scriptc lowering yet
+console-fences.ts:18:35 - error SC2020: 'console.assert with a format string and computed arguments' is part of the standard library types but has no scriptc lowering yet
 
-  18 | }
-  19 | console.assert(false, "value %d", computed());
+  17 | }
+  18 | console.assert(false, "value %d", computed());
      |                                   ^~~~~~~~~~
-  20 | const format = process.argv.length > 99 ? "%s" : "plain %s";
+  19 | const format = process.argv.length > 99 ? "%s" : "plain %s";
 
   hint: evaluate the argument first (const v = ...) and pass the binding
 
-console-fences.ts:21:23 - error SC2020: 'console.assert with a runtime format string and further arguments' is part of the standard library types but has no scriptc lowering yet
+console-fences.ts:20:23 - error SC2020: 'console.assert with a runtime format string and further arguments' is part of the standard library types but has no scriptc lowering yet
 
-  20 | const format = process.argv.length > 99 ? "%s" : "plain %s";
-  21 | console.assert(false, format, "argument");
+  19 | const format = process.argv.length > 99 ? "%s" : "plain %s";
+  20 | console.assert(false, format, "argument");
      |                       ^~~~~~
-  22 | const message: string | number = process.argv.length > 99 ? "text" : 1;
+  21 | const message: string | number = process.argv.length > 99 ? "text" : 1;
 
   hint: the %-substitution positions are runtime-dependent — use a string literal
 
-console-fences.ts:23:23 - error SC2020: 'console.assert with a first message argument that may be a string' is part of the standard library types but has no scriptc lowering yet
+console-fences.ts:22:23 - error SC2020: 'console.assert with a first message argument that may be a string' is part of the standard library types but has no scriptc lowering yet
 
-  22 | const message: string | number = process.argv.length > 99 ? "text" : 1;
-  23 | console.assert(false, message);
+  21 | const message: string | number = process.argv.length > 99 ? "text" : 1;
+  22 | console.assert(false, message);
      |                       ^~~~~~~
-  24 | 
+  23 | 
 
   hint: Node prefixes string messages and inserts a separate prefix otherwise — narrow the message type

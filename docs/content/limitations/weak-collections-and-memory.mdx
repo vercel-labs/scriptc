@@ -1,4 +1,5 @@
 `WeakMap` and `WeakSet` accept checked native objects and arrays, functions, numeric typed arrays, ArrayBuffers, native weak collections, and typed records, arrays, tuples, and classes that preserve identity through checked storage.
+A `WebSocket`, `net.Socket`, or `net.Server` handle is a key too, and its entries end with the native object.
 A promise is a key too: the same promise is one key whether it is held through its typed binding, a wider promise type, or an untyped value.
 Entries keyed by a promise are released some time after the promise is gone, when later promise keys are added.
 Copied values, other native handles, and symbol keys are unsupported.

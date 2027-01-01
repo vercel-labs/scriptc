@@ -554,6 +554,9 @@ declare module "node:fs" {
     readonly ctime: Date;
     readonly birthtime: Date;
   }
+  /** The class value `x instanceof fs.Stats` tests against; a BigIntStats
+   * instance is not an instance of it. */
+  export const Stats: Function;
   /* Node's BigIntStats: the same snapshot under the bigint member table.
    * Every number member of Stats — including the *Ms millisecond members —
    * answers a bigint, and the *Ns nanosecond members sit beside them; the

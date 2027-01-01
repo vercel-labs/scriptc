@@ -568,7 +568,8 @@ ScrHttpClientReq *scr_http_request_ex(ScrStr *host /*borrowed*/, double port,
                                        double timeout_ms, ScrArr *header_pairs /*borrowed*/,
                                        bool auto_end, ScrClosure *cb /*moves, nullable*/,
                                        ScrHttpRespFn fn, int default_port,
-                                       void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx);
+                                       void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx,
+                                       bool transport_internal);
 /* The same, for a caller that already chose its transport (fetch's proxy):
  * the module's proxy policy does not apply to it. */
 ScrHttpClientReq *scr_http_request_ex_direct(ScrStr *host /*borrowed*/, double port,

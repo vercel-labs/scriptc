@@ -977,6 +977,7 @@ async function compileExecutableNative(
     fetch: features.fetch,
     ...(features.eventTarget ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    ...(features.wasmStreaming ? { wasmStreaming: true } : {}),
     ...(features.wasmJspi ? { wasmJspi: true } : {}),
     // The Node-API addon host (scr_napi.c), and the executable's exported
     // napi_* symbol table: the C-source path (sanitized builds) selects the
@@ -987,11 +988,14 @@ async function compileExecutableNative(
     ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),
     ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
     ...(features.fsFlags ? { fsFlags: true } : {}),
+    ...(features.inspPromise ? { inspPromise: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
+    ...(features.nativeProxy ? { nativeProxy: true } : {}),
     ...(features.fsBytesWrites ? { fsBytesWrites: true } : {}),
+    ...(features.fspAsync ? { fspAsync: true } : {}),
     ...(features.strdecDyn ? { strdecDyn: true } : {}),
     ...(features.processExtras ? { processExtras: true } : {}),
     ...(features.streamWriteErrors ? { streamWriteErrors: true } : {}),
@@ -1551,6 +1555,9 @@ async function prepareExecutableInput(
         ...debugOptions,
         positionSources: sourceTexts,
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
+        ...(opts.verifyCheckedFacts === true || opts.sanitize === true
+          ? { verifyCheckedFacts: true }
+          : {}),
         ...traceOptions,
         ...(await readFunctionLayout(opts)),
         pointerBits: buildPlatform === "wasi" ? 32 : 64,
@@ -1656,6 +1663,9 @@ async function prepareExecutableInput(
       ...debugOptions,
       positionSources: sourceTexts,
       ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
+      ...(opts.verifyCheckedFacts === true || opts.sanitize === true
+        ? { verifyCheckedFacts: true }
+        : {}),
       ...traceOptions,
       ...(await readFunctionLayout(opts)),
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
@@ -2409,10 +2419,12 @@ async function compileTracked(
       emitIr: opts.emitIr ?? false,
       ...(opts.fromModule === undefined ? {} : { moduleDigest: opts.fromModule.digest }),
       sanitize: opts.sanitize ?? false,
+      ...(opts.verifyCheckedFacts === true ? { verifyCheckedFacts: true as const } : {}),
       backend: "llvm",
       ...optimizationField(opts.optimization),
       ...(opts.debugInfo === undefined ? {} : { debugInfo: opts.debugInfo }),
       ...(opts.strip ? { strip: true as const } : {}),
+      ...(opts.strict === true ? { strict: true as const } : {}),
       ...(opts.staticLink === true ? { staticLink: true as const } : {}),
       ...(opts.windowsSubsystem === "gui" ? { windowsSubsystem: "gui" as const } : {}),
       ...(opts.detachedExit === true ? { detachedExit: true as const } : {}),
@@ -2900,6 +2912,12 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // archive must carry the unit or the embedder's link fails on
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
+  if (features.dynAsync) out.dynAsync = true;
+  // A promise inspection reads a rejected promise's reason through
+  // scr_async_dyn.c (scr_inspect.c), so an archive whose only checked-dynamic
+  // promise work is the inspection carries the unit too.
+  if (features.inspPromise) out.inspPromise = true;
+  if (features.fspAsync) out.fspAsync = true;
   // A library that can create a proxy links the proxy unit and its
   // initializer installs the table (scr_dyn_proxy_ops.h); the executable
   // lane selects the same unit from the same fact.
@@ -2939,6 +2957,7 @@ async function compileLibraryNative(
         cPath: llvmPath,
         outPath: archivePath,
         optimization: profile.optimization,
+        ...(profile.hostLoop !== null ? { hostLoop: true } : {}),
         ...features,
       },
       wasmTarget,
@@ -3003,6 +3022,7 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
+    ...(profile.hostLoop !== null ? { hostLoop: true } : {}),
   };
   // The record's link features are turned on here; their names live in the
   // interface (and in noLinkFeatures()), not as a list in this literal.
@@ -3019,6 +3039,12 @@ async function compileLibraryNative(
   archiveOptions.textDecoderLegacy = features.textDecoderLegacy;
   archiveOptions.bigintBytes = features.bigintBytes;
   archiveOptions.dynInvoke = features.dynInvoke;
+  if (features.dynAsync === true) archiveOptions.dynAsync = true;
+  // A promise inspection's scr_inspect.c build reads a rejected promise's
+  // reason through scr_async_dyn.c, so the archive carries the unit even when
+  // the program has no other checked-dynamic promise work.
+  if (features.inspPromise === true) archiveOptions.inspPromise = true;
+  if (features.fspAsync === true) archiveOptions.fspAsync = true;
   if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
   if (features.processFeatures === true) archiveOptions.processFeatures = true;
   if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;

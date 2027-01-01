@@ -1,0 +1,11 @@
+The static archives libcompiler_rt.a, libzigc.a and libunwind.a in
+artifacts/sysroot are built by Zig 0.16.0 from LLVM's compiler-rt and
+libunwind sources.
+
+Source: https://github.com/llvm/llvm-project
+License: Apache License 2.0 with LLVM Exceptions
+
+Copyright (c) 2003-2026 University of Illinois at Urbana-Champaign.
+All rights reserved.
+
+See https://llvm.org/LICENSE.txt for the full license text.

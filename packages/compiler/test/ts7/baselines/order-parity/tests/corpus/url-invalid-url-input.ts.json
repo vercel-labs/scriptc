@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/url-invalid-url-input.ts"
+ ],
+ "diags": []
+}

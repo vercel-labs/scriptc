@@ -6,6 +6,7 @@ import { describe, expect, test, vi } from "vitest";
 import { compilerReleaseVersion } from "../library/sidecar.js";
 import { snapshotNativeArtifactDependencies } from "./native-toolchain.js";
 import { nativeArtifactDependenciesStillMatch } from "./native/artifact-stamps.js";
+import { libraryArchiveFeatures } from "./library-pack.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { noLinkFeatures } from "./native-link-info-core.js";
 import {
@@ -405,6 +406,65 @@ describe("runtime pack manifests", () => {
     // A program without the object model links neither variant.
     const plain = selectRuntimePackArtifacts(pack, BASE, "release");
     expect(plain.runtime.map((variant) => variant.path)).not.toContain("artifacts/dynInvoke.o");
+  });
+
+  test("a promise inspection links the promise unit and its map build", async () => {
+    // A host-loop library whose only checked-dynamic promise work is a
+    // promise inspection reads a rejected promise's reason through
+    // scr_async_dyn.c (scr_inspect.c), and the archive's link features carry
+    // the fact. The unit's predicate names inspPromise, and the map keys a
+    // boxed promise by the identity cell the unit's adapters share, so the
+    // program needs the SCR_DYN_PROMISE_KEYS build of scr_map.c even with no
+    // dynAsync or dynInvoke fact of its own.
+    const features = libraryArchiveFeatures({
+      cPath: "program.ll",
+      outPath: "library.lib.a",
+      hostLoop: true,
+      inspPromise: true,
+    });
+    expect(features.inspPromise).toBe(true);
+    // An archive that inspects nothing keeps both off.
+    const nothing = libraryArchiveFeatures({ cPath: "program.ll", outPath: "library.lib.a" });
+    expect(nothing.inspPromise).toBeUndefined();
+    const { manifest } = await fixture();
+    const release = manifest.flavors.release;
+    if (release === undefined) throw new Error("fixture has no release flavor");
+    const pack: RuntimePackManifest = {
+      ...manifest,
+      flavors: {
+        ...manifest.flavors,
+        release: {
+          ...release,
+          runtime_units: [
+            ...release.runtime_units,
+            {
+              source: "scr_async_dyn.c",
+              predicate: { any: ["dynAsync", "dynInvoke", "inspPromise"] },
+              variants: [
+                {
+                  id: "default",
+                  when: {},
+                  defines: [],
+                  path: "artifacts/asyncDyn.o",
+                  sha256: "asyncDyn",
+                  size: 1,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const inspected = selectRuntimePackArtifacts(
+      pack,
+      effectiveRuntimeFeatures(features),
+      "release",
+    );
+    expect(inspected.runtime.map((variant) => variant.path)).toContain("artifacts/asyncDyn.o");
+    expect(effectiveRuntimeFeatures(features).dynPromiseKeys).toBe(true);
+    const plain = selectRuntimePackArtifacts(pack, effectiveRuntimeFeatures(nothing), "release");
+    expect(plain.runtime.map((variant) => variant.path)).not.toContain("artifacts/asyncDyn.o");
+    expect(effectiveRuntimeFeatures(nothing).dynPromiseKeys).toBe(false);
   });
 
   test("the tty color tables serve the stream methods and the console unit", () => {
@@ -1251,6 +1311,56 @@ test("speed selects the pack's speed flavor and falls back to release objects wi
   expect(() => parseRuntimePackManifest({ ...f.manifest, flavors: withoutExecutable })).toThrow(
     "malformed",
   );
+});
+
+describe("runtime pack sysroot", () => {
+  const artifact = (id: string, path: string) => ({
+    id,
+    path: `artifacts/sysroot/${path}`,
+    sha256: "a".repeat(64),
+    size: 1,
+  });
+
+  test("a pack's sysroot is parsed and selected with the link", async () => {
+    const { manifest } = await fixture(LINUX_X64_GNU_TARGET);
+    const sysroot = {
+      libc: "glibc" as const,
+      version: "2.34",
+      interpreter: "/lib64/ld-linux-x86-64.so.2",
+      files: [artifact("Scrt1.o", "Scrt1.o"), artifact("libc.so.6", "libc.so.6")],
+    };
+    const parsed = parseRuntimePackManifest({ ...manifest, sysroot });
+    expect(parsed.sysroot).toEqual(sysroot);
+    const selected = selectRuntimePackArtifacts(parsed, BASE, "release");
+    expect(selected.sysroot).toEqual(sysroot);
+    // A pack built without Zig carries no sysroot and selects none.
+    expect(selectRuntimePackArtifacts(manifest, BASE, "release").sysroot).toBeUndefined();
+  });
+
+  test("a malformed sysroot is refused", async () => {
+    const { manifest } = await fixture(LINUX_X64_GNU_TARGET);
+    const files = [artifact("Scrt1.o", "Scrt1.o"), artifact("libc.so.6", "libc.so.6")];
+    const valid = { libc: "glibc", version: "2.34", files };
+    expect(() => parseRuntimePackManifest({ ...manifest, sysroot: valid })).not.toThrow();
+    expect(() =>
+      parseRuntimePackManifest({ ...manifest, sysroot: { ...valid, libc: "uclibc" } }),
+    ).toThrow("malformed");
+    expect(() =>
+      parseRuntimePackManifest({ ...manifest, sysroot: { ...valid, version: "" } }),
+    ).toThrow("malformed");
+    expect(() =>
+      parseRuntimePackManifest({
+        ...manifest,
+        sysroot: { ...valid, files: [artifact("Scrt1.o", "Scrt1.o"), artifact("Scrt1.o", "x.o")] },
+      }),
+    ).toThrow("malformed");
+    expect(() =>
+      parseRuntimePackManifest({
+        ...manifest,
+        sysroot: { ...valid, files: [{ ...files[0], sha256: "not-a-digest" }] },
+      }),
+    ).toThrow("malformed");
+  });
 });
 
 describe("runtime pack Intl capability", () => {

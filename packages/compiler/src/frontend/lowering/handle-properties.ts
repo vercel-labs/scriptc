@@ -126,6 +126,42 @@ const CHILD_MEMBERS: ReadonlySet<string> = new Set([
   "unref",
 ]);
 
+/** The `Object` or `Reflect` static member `callee` names, spelled
+ * `<owner>.<member>` or with a literal bracket key (`Reflect['ownKeys']`),
+ * followed through a const alias (`const names = Object.keys`) and chains of
+ * them; null when the callee is anything else. */
+function builtinStaticOf(lowerer: Lowerer, callee: ts.Expression): string | null {
+  let node: ts.Expression = callee;
+  for (let hops = 0; hops < 8; hops++) {
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const owner = node.expression;
+      const member = literalKeyOf(node);
+      if (
+        member !== null &&
+        ts.isIdentifier(owner) &&
+        (owner.text === "Object" || owner.text === "Reflect")
+      )
+        return `${owner.text}.${member}`;
+      return null;
+    }
+    if (!ts.isIdentifier(node)) return null;
+    let declaration: ts.Node | undefined;
+    try {
+      declaration = lowerer.checker.getSymbolAtLocation(node)?.valueDeclaration;
+    } catch {
+      return null;
+    }
+    if (
+      declaration === undefined ||
+      !ts.isVariableDeclaration(declaration) ||
+      declaration.initializer === undefined
+    )
+      return null;
+    node = declaration.initializer;
+  }
+  return null;
+}
+
 interface ChildAdditions {
   /** Names JavaScript assigns or defines onto typed children. */
   written: ReadonlySet<string>;
@@ -300,6 +336,11 @@ const HANDLE_CLASSES: ReadonlySet<string> = new Set([
   "SharedArrayBuffer",
   "FinalizationRegistry",
   "WeakRef",
+  "Cipheriv",
+  "Decipheriv",
+  "DiffieHellman",
+  "DiffieHellmanGroup",
+  "ECDH",
 ]);
 
 /** The read-only interfaces the checker gives a handle class's instances,
@@ -313,6 +354,58 @@ const READONLY_HANDLE_ALIASES: ReadonlyMap<string, string> = new Map([
 /** The grant that opens every member name of a class (the runtime's `*`):
  * a definition whose key the census cannot resolve can name any member. */
 const ANY_MEMBER = "*";
+
+/** Object's and Reflect's own-name walks: they read a handle's own
+ * properties, whose DiffieHellman entry (verifyError) the class seeds at
+ * construction. */
+const OWN_NAME_WALKS: ReadonlySet<string> = new Set([
+  "keys",
+  "values",
+  "entries",
+  "hasOwn",
+  "getOwnPropertyNames",
+  "getOwnPropertyDescriptor",
+  "getOwnPropertyDescriptors",
+  "ownKeys",
+]);
+
+/** The handle classes a crypto factory answers (a cipher, a DiffieHellman,
+ * an ECDH). Only a program that builds one has a handle an untyped
+ * receiver can carry an own property onto: a program that imports
+ * node:crypto for its hashes builds none. */
+const CRYPTO_HANDLE_CLASSES: ReadonlySet<string> = new Set([
+  "Cipheriv",
+  "Decipheriv",
+  "DiffieHellman",
+  "DiffieHellmanGroup",
+  "ECDH",
+]);
+
+/** Whether a receiver value can be a crypto handle: a type the census cannot
+ * see a class in, or one that names a crypto handle class. A Map or Set in a
+ * program that builds a DiffieHellman is neither. */
+function mayCarryCryptoHandle(lowerer: Lowerer, node: ts.Node): boolean {
+  return typeCarriesClass(lowerer, lowerer.typeOf(node), CRYPTO_HANDLE_CLASSES, true);
+}
+
+/** Whether a site in the program builds a crypto handle class: the type of
+ * the call or `new` that builds it names the class. */
+function buildsCryptoHandle(lowerer: Lowerer, files: readonly ts.SourceFile[]): boolean {
+  for (const sf of files) {
+    let built = false;
+    walkFile(sf, (node) => {
+      if (
+        !built &&
+        (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+        typeCarriesClass(lowerer, lowerer.typeOf(node), CRYPTO_HANDLE_CLASSES, false)
+      )
+        built = true;
+      return true;
+    });
+    if (built) return true;
+  }
+  return false;
+}
 
 /** Visits the file's nodes outermost first, iteratively: these censuses
  * walk every body before reachability is known, and a recursively nested
@@ -376,21 +469,43 @@ function deletedAccess(
 /** The handle class `node`'s checker type names (a union names one only
  * when every constituent is that class), or null. A read-only interface of a
  * class (`ReadonlyMap`) names the class. */
+function collectHandleClasses(lowerer: Lowerer, type: ts.Type, names: Set<string>): boolean {
+  if (type.flags & ts.TypeFlags.Union)
+    return constituentTypes(type).every((t) => collectHandleClasses(lowerer, t, names));
+  const sym = type.getAliasSymbol() ?? type.getSymbol();
+  if (!sym) return false;
+  const symbolName = ts.symbolName(sym);
+  const name = READONLY_HANDLE_ALIASES.get(symbolName) ?? symbolName;
+  if (!HANDLE_CLASSES.has(name)) return false;
+  if (!sym.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))) return false;
+  names.add(name);
+  return true;
+}
+
 export function handleClassOf(lowerer: Lowerer, node: ts.Node): string | null {
   const names = new Set<string>();
-  const visit = (t: ts.Type): boolean => {
-    if (t.flags & ts.TypeFlags.Union) return constituentTypes(t).every(visit);
-    const sym = t.getAliasSymbol() ?? t.getSymbol();
-    if (!sym) return false;
-    const symbolName = ts.symbolName(sym);
-    const name = READONLY_HANDLE_ALIASES.get(symbolName) ?? symbolName;
-    if (!HANDLE_CLASSES.has(name)) return false;
-    if (!sym.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d))))
-      return false;
-    names.add(name);
+  return collectHandleClasses(lowerer, lowerer.typeOf(node), names) && names.size === 1
+    ? [...names][0]!
+    : null;
+}
+
+function typeCarriesClass(
+  lowerer: Lowerer,
+  type: ts.Type,
+  classes: ReadonlySet<string>,
+  opaque: boolean,
+): boolean {
+  if (
+    opaque &&
+    (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0
+  )
     return true;
-  };
-  return visit(lowerer.typeOf(node)) && names.size === 1 ? [...names][0]! : null;
+  if (type.flags & ts.TypeFlags.Union)
+    return constituentTypes(type).some((t) => typeCarriesClass(lowerer, t, classes, opaque));
+  const names = new Set<string>();
+  if (!collectHandleClasses(lowerer, type, names)) return false;
+  for (const name of names) if (classes.has(name)) return true;
+  return false;
 }
 
 /** Member names a grant never opens (the runtime's deny list,
@@ -524,9 +639,28 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
   if (known) return known;
   const grants = new Map<string, Set<string>>();
   let any = false;
-  const files = lowerer.program
-    .getImplementationSourceFiles()
-    .filter((sf) => !sf.isDeclarationFile && isJsSourceFile(sf));
+  const sourceFiles = lowerer.program.getImplementationSourceFiles();
+  const dynamicFiles = sourceFiles.filter((sf) => !sf.isDeclarationFile);
+  const files = dynamicFiles.filter((sf) => isJsSourceFile(sf));
+  const cryptoSpecifier = (node: ts.Expression | undefined): boolean =>
+    node !== undefined && ts.isStringLiteralLike(node) && /^(node:)?crypto$/.test(node.text);
+  const usesCrypto = sourceFiles.some((sf) => {
+    let found = false;
+    walkFile(sf, (node) => {
+      if (found) return false;
+      if (ts.isImportDeclaration(node) && cryptoSpecifier(node.moduleSpecifier)) found = true;
+      else if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "require" &&
+        node.arguments.nodes.length === 1 &&
+        cryptoSpecifier(node.arguments.nodes[0])
+      )
+        found = true;
+      return !found;
+    });
+    return found;
+  });
   const integrity = new Set([
     "defineProperty",
     "defineProperties",
@@ -599,6 +733,7 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
   // (collectLocalClassForType leaves it reported instead of poisoning the
   // compile).
   lowerer.speculativeTypeQueries(() => {
+    const cryptoHandles = usesCrypto && buildsCryptoHandle(lowerer, dynamicFiles);
     for (const sf of files) {
       walkFile(sf, (node) => {
         const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
@@ -627,15 +762,16 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
             record(cls, name, false);
         } else if (
           ts.isCallExpression(node) &&
-          ts.isPropertyAccessExpression(node.expression) &&
-          integrity.has(node.expression.name.text) &&
+          (ts.isPropertyAccessExpression(node.expression) ||
+            ts.isElementAccessExpression(node.expression)) &&
+          integrity.has(literalKeyOf(node.expression) ?? "") &&
           staticObjectOf(lowerer, node.expression.expression) !== null
         ) {
+          const method = literalKeyOf(node.expression);
           const [target, second] = node.arguments.nodes;
           if (!target) return true;
           const cls = handleClassOf(lowerer, target);
           if (!cls) return true;
-          const method = node.expression.name.text;
           if (method !== "defineProperty" && method !== "defineProperties") {
             any = true;
             return true;
@@ -649,6 +785,43 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
               if (nameNode !== undefined) recordDescriptorName(cls, target, nameNode);
             }
           }
+        }
+        return true;
+      });
+    }
+    for (const sf of cryptoHandles ? dynamicFiles : []) {
+      walkFile(sf, (node) => {
+        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+          const written = (
+            access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+          ): void => {
+            if (handleClassOf(lowerer, access.expression) !== null) return;
+            if (mayCarryCryptoHandle(lowerer, access.expression)) any = true;
+          };
+          if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
+            written(node.left);
+          else destructuredTargets(node.left, written);
+        } else if (
+          ts.isDeleteExpression(node) &&
+          (ts.isPropertyAccessExpression(node.expression) ||
+            ts.isElementAccessExpression(node.expression))
+        ) {
+          const target = node.expression.expression;
+          if (handleClassOf(lowerer, target) !== null) return true;
+          if (mayCarryCryptoHandle(lowerer, target)) any = true;
+        } else if (ts.isCallExpression(node)) {
+          const operation = builtinStaticOf(lowerer, node.expression);
+          const member = operation === null ? null : operation.slice(operation.indexOf(".") + 1);
+          if (
+            member === null ||
+            (member !== "deleteProperty" &&
+              member !== "defineProperty" &&
+              member !== "defineProperties" &&
+              !OWN_NAME_WALKS.has(member))
+          )
+            return true;
+          const receiver = node.arguments.nodes[0];
+          if (receiver !== undefined && mayCarryCryptoHandle(lowerer, receiver)) any = true;
         }
         return true;
       });

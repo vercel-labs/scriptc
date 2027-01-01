@@ -698,19 +698,19 @@ function runLanes(event: string, tier = "full", onlyLane = "") {
 test("pushes to main and merge queue groups run every lane except macos, and the macOS smoke job, and say which tier they run; the nightly sweep runs every lane but macos, and manual runs every lane", () => {
   // A push to main runs the global lanes the merge queue leaves out; a merge queue group runs the fast gate.
   expect(runLanes("push")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nqueue=false\npost=true\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\ngate_build=false\nqueue=false\npost=true\n",
   );
   expect(runLanes("merge_group")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nqueue=true\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\ngate_build=false\nqueue=true\npost=false\n",
   );
   // The workflow starts on a merge queue group, which is what would become main.
   expect("merge_group" in workflow.on).toBe(true);
   // The complete macOS suite runs in the post-merge lanes (postmerge.yml), not in the nightly sweep.
   expect(runLanes("schedule")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\nqueue=false\npost=false\n",
   );
   expect(runLanes("workflow_dispatch")).toBe(
-    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\nqueue=false\npost=false\n",
   );
   expect(workflow.on.workflow_dispatch.inputs["macos_suite"]).toEqual({
     description: "The test suite to run on macOS",
@@ -720,11 +720,10 @@ test("pushes to main and merge queue groups run every lane except macos, and the
   });
 });
 
-test("a pull request's fast tier turns every lane off and runs the fast tests", () => {
-  // The self-build is the one lane the fast tier may turn on: it follows the
-  // pull request's own diff, which this harness may or may not resolve
-  // (ci.yml reads it directly). Every other lane is off and the fast tests
-  // run either way.
+test("a pull request's fast tier turns every heavy lane off and keeps only path-gated zero-LLVM checks", () => {
+  // Only the zero-LLVM contract/frontend checks (ir_contract, frontend_go) can turn on from the pull request's diff;
+  // every LLVM, native-package, self-build, corpus, Python-frontend, Windows and macOS lane stays off until push to
+  // main or a ci:full opt-in.
   const outputs = Object.fromEntries(
     runLanes("pull_request", "fast")
       .trim()
@@ -738,25 +737,79 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
     bootstrap: "false",
     profile: "false",
     islands: "false",
-    ir_contract: "false",
+    self_build: "false",
     frontend_python: "false",
-    frontend_go: "false",
     macos_smoke: "false",
-    fast: "true",
+    fast: "false",
+    gate_build: "false",
     queue: "false",
     post: "false",
   });
-  expect(["true", "false"]).toContain(outputs.self_build);
+  for (const lane of ["ir_contract", "frontend_go"])
+    expect(["true", "false"], lane).toContain(outputs[lane]);
+  // If the pull-request files API fails, the light gate fails closed on the zero-LLVM contract and Go checks
+  // rather than silently disabling them.
+  const runFastWithStubGh = (ghBody: string) => {
+    const directory = mkdtempSync(join(tmpdir(), "ci-lanes-gh-"));
+    try {
+      const bin = join(directory, "bin");
+      const output = join(directory, "output");
+      spawnSync("mkdir", ["-p", bin]);
+      writeFileSync(join(bin, "gh"), `#!/bin/sh\n${ghBody}\n`, { mode: 0o755 });
+      writeFileSync(output, "");
+      const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", lanesScript], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          EVENT: "pull_request",
+          TIER: "fast",
+          ONLY_LANE: "",
+          PR: "5843",
+          GITHUB_REPOSITORY: "vercel-labs/scriptc",
+          GITHUB_OUTPUT: output,
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      return Object.fromEntries(
+        readFileSync(output, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("=") as [string, string]),
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  };
+  expect(runFastWithStubGh("exit 1")).toMatchObject({
+    ir_contract: "true",
+    frontend_go: "true",
+    linux: "false",
+    self_build: "false",
+    fast: "false",
+  });
+  expect(runFastWithStubGh("printf 'README.md\\n'")).toMatchObject({
+    ir_contract: "false",
+    frontend_go: "false",
+  });
+  expect(runFastWithStubGh("printf 'frontends/go/main.go\\n'")).toMatchObject({
+    ir_contract: "false",
+    frontend_go: "true",
+  });
+  expect(runFastWithStubGh("printf 'packages/compiler/src/ir/ir.ts\\n'")).toMatchObject({
+    ir_contract: "true",
+    frontend_go: "true",
+  });
   // Its expensive tier is a dispatch on the pull request's branch, which selects lanes as the pull request would.
   const step = workflow.jobs["lanes"]!.steps.find((candidate) => candidate.id === "lanes")!;
   expect(step.env!["EVENT"]).toBe("${{ inputs.pr != '' && 'pull_request' || github.event_name }}");
   expect(step.env!["TIER"]).toBe("${{ needs.validation_scope.outputs.tier }}");
 });
 
-test("a canary merge queue or post-merge run takes the fast jobs, not the full lanes", () => {
+test("a canary merge queue or post-merge run takes the light gate, not the full lanes", () => {
   for (const event of ["push", "merge_group"])
     expect(runLanes(event, "canary"), event).toBe(
-      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n",
+      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nir_contract=false\nfrontend_python=false\nfrontend_go=false\nmacos_smoke=false\nfast=false\ngate_build=false\nqueue=false\npost=false\n",
     );
 });
 

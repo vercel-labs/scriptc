@@ -1,0 +1,24 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-inspect-promise",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "hip_",
+    "init_symbol": "hip_init",
+    "sink_register_symbol": "hip_set_panic_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null
+  },
+  "host_loop": {
+    "init_symbol": "hip_loop_init",
+    "step_symbol": "hip_loop_step",
+    "next_deadline_symbol": "hip_loop_next_deadline",
+    "poll_fds_symbol": "hip_loop_poll_fds",
+    "wait_handles_symbol": null,
+    "shutdown_symbol": "hip_loop_shutdown"
+  },
+  "exports": [
+    { "export": "show", "symbol": "hip_show", "params": [], "returns": "void" }
+  ]
+}

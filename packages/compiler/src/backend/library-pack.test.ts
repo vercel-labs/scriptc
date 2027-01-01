@@ -66,6 +66,7 @@ describe("library archive runtime gates", () => {
       "assert",
       "inspect",
       "dynInvoke",
+      "inspPromise",
       "emitter",
       "symbol",
       "bigint",

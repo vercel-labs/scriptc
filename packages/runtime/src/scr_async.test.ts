@@ -27,6 +27,10 @@ beforeAll(async () => {
     join(import.meta.dirname, "scr_async.test.c"),
     // The gated async unit: the AsyncResource handle and its payload.
     join(import.meta.dirname, "scr_async_dyn.c"),
+    // The dyn unit's assert.rejects and assert.match entries answer through
+    // the assert unit, which a program links when it uses node:assert. This
+    // link keeps no function sections to drop the references.
+    join(import.meta.dirname, "scr_assert.c"),
     // Its process introspection entry points answer through the events
     // unit's registries. A compiled program links that unit when it uses
     // process events; this link has no --gc-sections to drop the references.

@@ -21,7 +21,8 @@ const scopeScript = scopeJob.steps!.find((step) => step.id === "scope")!.run!;
 // required check (the shape overlay over the real-package suites).
 const nightlyJobs = ["shape_overlay_native", "shape_overlay"];
 const heavyJobs = Object.keys(workflow.jobs).filter(
-  (name) => !["validation_scope", "code_quality", "test", ...nightlyJobs].includes(name),
+  (name) =>
+    !["validation_scope", "code_quality", "registry_claims", "test", ...nightlyJobs].includes(name),
 );
 
 const repository = "vercel-labs/scriptc";
@@ -264,15 +265,21 @@ test("every CI job is gated and included in the required test check", () => {
     expect(workflow.jobs.test!.needs, name).toContain(name);
   }
   expect(workflow.jobs.lanes!.if).toBe(`\${{ ${full} }}`);
-  expect(workflow.jobs.queue_plan!.if).toBe(`\${{ ${full} }}`);
+  expect(workflow.jobs.queue_plan!.if).toBe(
+    `\${{ ${full} && needs.lanes.outputs.linux == 'true' }}`,
+  );
   expect(workflow.jobs.code_quality!.if).toBeUndefined();
+  expect(workflow.jobs.registry_claims!.if).toBe(
+    "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}",
+  );
   expect(workflow.jobs.test!.needs).toContain("validation_scope");
   expect(workflow.jobs.test!.needs).toContain("code_quality");
+  expect(workflow.jobs.test!.needs).toContain("registry_claims");
   // A skipped required job reports success, so aggregate even on cancellation.
   expect(workflow.jobs.test!.if).toBe("${{ always() }}");
 });
 
-test("the queue runs the fast gate, and a push to main runs the global lanes it leaves out", () => {
+test("the queue runs the fast gate, and a push to main runs the full suite including plain and sanitized shards", () => {
   // Every job whose lane the queue no longer runs is switched off there; the plain shards, their build and the
   // checks above them are what is left.
   const postOnly = [
@@ -298,12 +305,13 @@ test("the queue runs the fast gate, and a push to main runs the global lanes it 
   ];
   for (const name of postOnly)
     expect(workflow.jobs[name]!.if, name).toContain("needs.lanes.outputs.queue != 'true'");
-  // The merge queue runs the plain flavor only, with the shard list the plan job reports; a push to main runs the
-  // sanitized flavor the queue leaves out.
+  // The merge queue runs the plain flavor only, with the shard list the plan job reports; a push to main runs both
+  // the 20 plain shards and the 30 sanitized shards.
   const tests = workflow.jobs.tests!;
   expect(tests.if).not.toContain("post != 'true'");
   expect(tests.strategy!.matrix!.flavor).toContain("needs.lanes.outputs.queue == 'true'");
-  expect(tests.strategy!.matrix!.flavor).toContain("needs.lanes.outputs.post == 'true'");
+  expect(tests.strategy!.matrix!.flavor).not.toContain("needs.lanes.outputs.post == 'true'");
+  expect(tests.strategy!.matrix!.flavor).toContain('fromJSON(\'["plain", "san"]\')');
   expect(tests.strategy!.matrix!.shard).toContain("needs.queue_plan.outputs.plain_shards");
   expect(tests.needs).toContain("queue_plan");
   // The full parity sweep is off in the queue; the baseline completeness pass runs in code_quality, which every
@@ -328,6 +336,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "fast",
     "frontend_go",
     "frontend_python",
+    "gate_build",
     "ir_contract",
     "islands",
     "linux",
@@ -506,7 +515,55 @@ test("the required test check passes only after full validation", () => {
   ).toBe(1);
 });
 
-test("the fast tier passes the required check on its own jobs, with every lane off", () => {
+test("the light PR tier passes the required check on code_quality and registry_claims with every heavy lane off", () => {
+  const lightTier = {
+    linux: "false",
+    macos: "false",
+    effects: "false",
+    bootstrap: "false",
+    profile: "false",
+    islands: "false",
+    macos_smoke: "false",
+    fast: "false",
+    self_build: "false",
+    gate_build: "false",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
+  };
+  expect(runGate("true", {}, lightTier, "fast").status).toBe(0);
+  // queue_plan is skipped when linux is off, and failing or cancelled registry_claims fails the gate.
+  expect(runGate("true", { queue_plan: "skipped" }, lightTier, "fast").status).toBe(0);
+  for (const result of ["failure", "cancelled"])
+    expect(runGate("true", { registry_claims: result }, lightTier, "fast").status, result).toBe(1);
+  // Path-selected zero-LLVM checks still fail the gate when selected and red.
+  const irPr = { ...lightTier, ir_contract: "true", frontend_go: "true" };
+  expect(runGate("true", {}, irPr, "fast").status).toBe(0);
+  expect(runGate("true", { ir_contract: "failure" }, irPr, "fast").status).toBe(1);
+  expect(runGate("true", { frontend_go: "failure" }, irPr, "fast").status).toBe(1);
+});
+
+test("the canary tier passes on the light gate without heavy lanes", () => {
+  const canaryTier = {
+    linux: "false",
+    macos: "false",
+    effects: "false",
+    bootstrap: "false",
+    profile: "false",
+    islands: "false",
+    macos_smoke: "false",
+    fast: "false",
+    self_build: "false",
+    gate_build: "false",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
+  };
+  expect(runGate("true", {}, canaryTier, "canary").status).toBe(0);
+  expect(runGate("true", { code_quality: "failure" }, canaryTier, "canary").status).toBe(1);
+});
+
+test("the fast tier's gate requires its Linux smoke and its parity sweep, and reports its corpus sample", () => {
   const fastTier = {
     linux: "false",
     macos: "false",
@@ -514,20 +571,57 @@ test("the fast tier passes the required check on its own jobs, with every lane o
     bootstrap: "false",
     profile: "false",
     islands: "false",
+    macos_smoke: "false",
     fast: "true",
     self_build: "false",
+    gate_build: "true",
     ir_contract: "false",
     frontend_python: "false",
     frontend_go: "false",
   };
   expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
   for (const result of ["failure", "cancelled", "skipped"])
-    expect(runGate("true", { fast_tests: result }, fastTier, "fast").status, result).toBe(1);
+    expect(runGate("true", { gate_smoke_linux: result }, fastTier, "fast").status, result).toBe(1);
+  // The corpus sample and the parity sweep run after a merge until canary is green: a red corpus and the two
+  // parity cases at the base make them fail for reasons a change did not cause, so the aggregate accepts either
+  // result and a pull request pays neither. Putting them back in the gate is one condition each in ci.yml.
+  for (const job of ["gate_sample", "gate_ts7"])
+    for (const result of ["failure", "cancelled", "skipped"])
+      expect(runGate("true", { [job]: result }, fastTier, "fast").status, `${job}: ${result}`).toBe(
+        0,
+      );
+  // The Windows smoke is not the gate's: it stays on the Linux lane, which a fast-tier pull request turns off, so
+  // its usual result there is a skip, which the lane helper forgives. It does not forgive a failed or cancelled
+  // job whose lane is off - and a cancelled one is what a 30-minute-timeout job leaves on a cold cache, which is
+  // why the fast tier must not turn this lane on.
+  for (const result of ["failure", "cancelled"])
+    expect(runGate("true", { windows_cli: result }, fastTier, "fast").status, result).toBe(1);
+  // The gate's Linux packages are built for it when no other lane asks for them.
+  expect(runGate("true", { native_linux: "failure" }, fastTier, "fast").status).toBe(1);
+  // A run with every lane on leaves the gate's own jobs off and requires their suites instead.
+  const fullRun = {
+    linux: "true",
+    macos: "true",
+    effects: "true",
+    bootstrap: "true",
+    profile: "true",
+    islands: "true",
+    macos_smoke: "true",
+    fast: "false",
+    self_build: "true",
+    gate_build: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
+  };
+  for (const job of ["gate_sample", "gate_smoke_linux", "gate_ts7"])
+    expect(runGate("true", { [job]: "skipped" }, fullRun).status, job).toBe(0);
 });
 
 test("full validation rejects any failed, cancelled or skipped expensive job", () => {
-  // The queue's baseline pass is off in a full run, so its skip there is expected.
-  for (const job of heavyJobs)
+  // gate_sample and gate_ts7 report until canary is green (the comments above them say why), so their results do
+  // not decide a merge; every other job does.
+  for (const job of heavyJobs.filter((name) => name !== "gate_sample" && name !== "gate_ts7"))
     for (const result of ["failure", "cancelled", "skipped"])
       expect(runGate("true", { [job]: result }).status, `${job}: ${result}`).toBe(1);
 });

@@ -28,6 +28,10 @@ export interface CompileBaseOptions {
    * The CLI's deprecated --emit-ir flag supplies this option. */
   emitIr?: boolean;
   sanitize?: boolean;
+  /** Verify frontend-asserted checked facts (`inBounds`, `uncheckedTag`) at
+   * run time with explicit trap assertions instead of eliding checks. Always
+   * active when `sanitize` is enabled. */
+  verifyCheckedFacts?: boolean;
   /** LLVM is the production code generator. */
   backend?: "llvm";
   /** Native optimization posture. Release is the shipped -O2 default; dev
@@ -260,7 +264,7 @@ export interface CompileLibraryOptions {
   profilePath: string;
   /** Where the archive and the kept program TU land. */
   outDir: string;
-  /** Artifact path. Default: <stem>.lib.a, or <stem>.wasm for wasm32-wasi. */
+  /** Artifact path. Default: <stem>.lib.a, or <stem>.wasm for the WASI targets. */
   outPath?: string;
   emitIr?: boolean;
   sanitize?: boolean;

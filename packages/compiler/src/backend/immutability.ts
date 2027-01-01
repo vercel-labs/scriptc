@@ -221,7 +221,11 @@ export function computeConstructionFacts(mod: IrModule, nodes?: IrNodeIndex): Co
     };
     const loopWrites = (loop: IrStmt): void => {
       const inner = (e: IrExpr): boolean => {
-        if (e.kind === "fieldIncDec" && isOwn(e.obj)) write(e.field);
+        if (
+          (e.kind === "fieldIncDec" || (e.kind === "fieldGet" && e.take === true)) &&
+          isOwn(e.obj)
+        )
+          write(e.field);
         return everyExprChild(e, inner, innerStmt);
       };
       const innerStmt = (s: IrStmt): boolean => {
@@ -232,7 +236,8 @@ export function computeConstructionFacts(mod: IrModule, nodes?: IrNodeIndex): Co
     };
     const expr = (e: IrExpr): boolean => {
       everyExprChild(e, expr, stmt);
-      if (e.kind === "fieldIncDec" && isOwn(e.obj)) write(e.field);
+      if ((e.kind === "fieldIncDec" || (e.kind === "fieldGet" && e.take === true)) && isOwn(e.obj))
+        write(e.field);
       return true;
     };
     const stmt = (s: IrStmt): boolean => {

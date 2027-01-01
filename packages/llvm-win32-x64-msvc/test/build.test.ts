@@ -31,6 +31,7 @@ test("the Windows build enables every production object target", async () => {
   expect(targets[0]!.split("=")[1]!.split(",")).toEqual(
     expect.arrayContaining([
       "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc",
       "x86_64-unknown-linux-gnu",
       "aarch64-unknown-linux-gnu",
       "wasm32-unknown-wasi",

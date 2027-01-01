@@ -208,7 +208,7 @@ function hop(loc: SrcLoc): IrStmt {
 
 /** A value whose await takes one microtask without calling user code:
  * primitives, arrays and records without a `then` field. */
-function nonThenable(lowerer: Lowerer, type: IrType): boolean {
+export function nonThenable(lowerer: Lowerer, type: IrType): boolean {
   if (type.kind === "union") {
     const arms = lowerer.unions.get(type.unionId)?.arms;
     return arms !== undefined && arms.every((arm) => nonThenable(lowerer, arm));

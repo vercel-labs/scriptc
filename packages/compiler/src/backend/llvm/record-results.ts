@@ -15,7 +15,12 @@ import { everyExpr, everyStmtList, transformStmtList } from "../../ir/traverse.j
 import { InlineUnionFields } from "./inline-unions.js";
 import { RESULT_DST_ID, resultEntryName } from "../result-slots.js";
 
-const RECORD_WRITE_KINDS: readonly IrNodeKind[] = ["recordSet", "recordKeySet", "recordKeyDelete"];
+const RECORD_WRITE_KINDS: readonly IrNodeKind[] = [
+  "recordSet",
+  "recordKeySet",
+  "recordKeyDelete",
+  "recordGet",
+];
 
 export { RESULT_DST_ID, RESULT_ENTRY_PREFIX, resultEntryName } from "../result-slots.js";
 
@@ -35,7 +40,11 @@ export function scalarRecordShape(
     !shape.tuple &&
     shape.fields.every(
       (field) =>
-        field.type.kind === "f64" || field.type.kind === "bool" || inline.record(field.type),
+        field.type.kind === "f64" ||
+        field.type.kind === "i64" ||
+        field.type.kind === "u64" ||
+        field.type.kind === "bool" ||
+        inline.record(field.type),
     )
   );
 }
@@ -85,6 +94,8 @@ export function scalarStandaloneClass(
     !cls.fields.every(
       (field) =>
         field.type.kind === "f64" ||
+        field.type.kind === "i64" ||
+        field.type.kind === "u64" ||
         field.type.kind === "bool" ||
         inline.classField(cls.name, field.name),
     )
@@ -160,7 +171,8 @@ export function addRecordResultEntries(mod: IrModule, nodes?: IrNodeIndex): IrMo
       if (
         node.kind === "recordSet" ||
         node.kind === "recordKeySet" ||
-        node.kind === "recordKeyDelete"
+        node.kind === "recordKeyDelete" ||
+        (node.kind === "recordGet" && node.take === true)
       )
         written.add(node.shapeId);
     });

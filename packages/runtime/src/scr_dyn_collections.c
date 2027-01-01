@@ -116,6 +116,7 @@ static bool scr_collection_is(const ScrDyn *value, const ScrCollectionClass *cls
 /* %Set.prototype%, %Map.prototype%, %WeakMap.prototype% and
  * %WeakSet.prototype%, created on first use (the object section below). */
 static SCR_TL ScrDyn *scr_collection_prototypes[SCR_COLLECTION_CLASS_COUNT];
+static ScrDyn *scr_collection_prototype_build(const ScrCollectionClass *cls);
 
 /* A property read the set-like protocol makes on a value that may be a
  * native Set or Map HANDLE (`set.size`, `set.has`), a compiled generator
@@ -1033,7 +1034,13 @@ ScrDyn *scr_dyn_collection_construct(const ScrStr *klass, ScrDyn *seed) {
   /* A program that never materialized %<Class>.prototype% cannot have
    * replaced the adder, so the native constructor's bulk insert runs. */
   ScrDyn *prototype = scr_collection_prototypes[cls - scr_collection_classes];
-  if (!prototype) return scr_collection_new(cls, seed);
+  if (!prototype) {
+    if (scr_dyn_seed_packs_natively(seed)) return scr_collection_new(cls, seed);
+    ScrDyn *built = scr_collection_prototype_build(cls);
+    if (!built) return NULL;
+    scr_dyn_release(built);
+    prototype = scr_collection_prototypes[cls - scr_collection_classes];
+  }
   /* Map/Set ( [ iterable ] ) creates the collection and then reads the adder
    * off it, so a getter-installed `set`/`add` runs with the new collection as
    * `this`. */

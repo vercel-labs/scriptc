@@ -25,12 +25,20 @@ import type {
 } from "../compile-types.js";
 import { LlvmUnsupportedError } from "../backend/llvm/emitter.js";
 import { executableLinkInputs, systemLibraryLinkerArgs } from "../backend/link-plan-core.js";
+import {
+  bundledLinkPlan,
+  bundledLinkRefusal,
+  bundledLinkerMode,
+  useBundledLinker,
+} from "../backend/bundled-link.js";
 import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
   emitNativeObject,
+  nativeHelperLinks,
   helperHasFeature,
   partitionNativeObject,
   requireNativeArtifact,
+  runNativeHelperLink,
   runNativeTool,
   runNativeToolAsync,
   verifyNativeHelper,
@@ -72,6 +80,9 @@ import { clearFenceEvalCaches } from "../library/fence-eval.js";
 import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
 import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
 import { setIslandBuildHost } from "../node-islands/host.js";
+import { scanModuleSyntax, sourceKindOf } from "../node-islands/tla-syntax.js";
+import { Ts7SourceParser } from "../frontend/ts7/source-parser.js";
+import { createNativeTs7Api } from "../frontend/ts7/native-api.js";
 import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
 import {
@@ -107,12 +118,18 @@ import {
   lldFallbackWarning,
   lldLayoutFailure,
   lldLinkerArgs,
+  resolveCommandFile,
 } from "../backend/lld.js";
 import {
   hugeTextLinkerArgs,
   hugeTextProgram,
   rewriteHugeTextExecutable,
 } from "../backend/huge-text.js";
+import { WASI_ADAPTER_MANIFEST } from "../backend/wasi-component-core.js";
+import {
+  selectNativeWasiComponentAdapter,
+  wrapNativeWasiComponent,
+} from "../backend/wasi-component-native.js";
 import { openNativeExecutableCache } from "./executable-cache.js";
 import { LinkerJobs, runEmbeddedLink, traceLinkerJob } from "./linker-job.js";
 
@@ -249,10 +266,19 @@ export class NativeCompiler {
     );
     // Island builds (executable/islands.ts) find the libnode pack installed
     // with this compiler and build their probe host from its runtime sources.
+    // The island top-level-await scan parses package sources with the same
+    // syntax service the frontend uses, so it answers in this compiler too.
+    let syntaxParser: Ts7SourceParser | undefined;
     setIslandBuildHost({
       compilerPackage: (name) => compilerInstalledPackage(toolchain, name),
       runtimeSources: () =>
         toolchain.runtimeSourceRoot === undefined ? null : join(toolchain.runtimeSourceRoot, "src"),
+      moduleSyntax: (path, text) => {
+        syntaxParser ??= new Ts7SourceParser((options) =>
+          createNativeTs7Api({ ...options, executable: toolchain.ts7Executable }),
+        );
+        return scanModuleSyntax(syntaxParser.parse(path, text, sourceKindOf(path)));
+      },
     });
     const evaluator = toolchain.comptimeExecutable;
     const evaluateComptime =
@@ -848,6 +874,57 @@ export class NativeCompiler {
           "executable",
           this.runtimePackStore(),
         ));
+      // Whether this build links with the helper's lld instead of a compiler
+      // driver. `auto` falls back only when the driver is not installed;
+      // `1` forces it and `0` turns it off. A link the sysroot cannot serve
+      // keeps the driver, unless the build forced bundled linking.
+      const bundledMode = bundledLinkerMode(process.env);
+      if (bundledMode === null)
+        throw new NativeCodegenError("SC3002", "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0");
+      const driverFound =
+        process.env["SCRIPTC_LINKER"] !== undefined ||
+        resolveCommandFile(toolchain.linker) !== null;
+      const wantBundled =
+        outputKind === "exe" &&
+        (bundledMode === "force" || (bundledMode === "auto" && !driverFound));
+      let bundled = false;
+      if (wantBundled) {
+        const selection = selectPack();
+        const sysroot = selection.selected.sysroot;
+        let refusal =
+          sysroot === undefined
+            ? `the ${target.name} runtime pack has no sysroot`
+            : bundledLinkRefusal({
+                target,
+                sysroot,
+                inputs: [],
+                output: stagedOutput,
+                optimization,
+                strip: options.strip ?? false,
+                staticLink: options.staticLink ?? false,
+                hugeText: false,
+                sanitize: options.sanitize ?? false,
+                profileGenerate: profile?.generate !== undefined,
+                systemLibraries: ffi?.systemLibraries ?? [],
+                frameworks: ffi?.frameworks ?? [],
+              });
+        if (
+          refusal === null &&
+          !nativeHelperLinks({
+            executable: toolchain.helperExecutable,
+            compilerVersion: toolchain.compilerVersion,
+            target,
+            helper: toolchain.helper,
+            packageRoot: toolchain.helperPackageRoot,
+            server: this.codegenServer,
+          })
+        )
+          refusal =
+            "the LLVM helper in this installation has no in-process linker; reinstall scriptc";
+        const decision = useBundledLinker({ env: process.env, driverFound, refusal });
+        if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
+        bundled = decision.bundled;
+      }
       const executableCache =
         outputKind === "exe"
           ? openNativeExecutableCache(
@@ -864,6 +941,7 @@ export class NativeCompiler {
                 flavor: optimization,
                 select: selectPack,
               },
+              bundled,
             )
           : null;
       // An unchanged rebuild keeps the executable the last build left.
@@ -873,6 +951,7 @@ export class NativeCompiler {
       // The executable cache leaves out --profile-use builds, so this is set
       // whenever the build has a profile to report.
       let profileMatch: NativeProfileMatch | undefined;
+      let wasiAdapterPath: string | null = null;
       if (!restored) {
         // A missing or invalid runtime pack fails before code generation.
         if (outputKind === "exe") selectPack();
@@ -1019,45 +1098,80 @@ export class NativeCompiler {
           [...plan.inputs, stagedOutput, ...(mapArgs.length === 0 ? [] : [linkMap])],
           stage,
         );
-        const cacheable = executableCache?.trace(linkArgs, stage, job) ?? false;
-        timing("link-inputs");
-        // A successful dependency trace already produced this executable.
-        // Keep its verified output instead of asking the linker to repeat it.
-        if (!cacheable && (job?.run(linkArgs, true) ?? null) === null) {
-          const driver = options.sanitize ? sanitizerDriver(toolchain) : toolchain.linker;
-          try {
-            if (embedded) {
-              const traced = traceLinkerJob(driver, linkArgs);
-              const attempt =
-                traced === null ? null : runEmbeddedLink(toolchain.helperExecutable, traced);
-              if (attempt === null || attempt.status !== 0) {
-                const reason = `embedded ld.lld failed (${lldFailureLine(
-                  attempt?.output ?? "the driver produced no link job",
-                )})`;
-                const layoutFailure = lldLayoutFailure(reason, layoutLink);
-                if (layoutFailure !== null) throw new Error(layoutFailure);
-                process.stderr.write(lldFallbackWarning(reason));
-                runNativeTool(driver, linkArgsWith(false));
+        let cacheable = false;
+        if (bundled) {
+          const sysroot = runtime.sysroot;
+          if (sysroot === undefined)
+            throw new NativeCodegenError("SC3002", "the runtime pack has no sysroot");
+          const bundledPlan = bundledLinkPlan({
+            target,
+            sysroot,
+            inputs: plan.inputs,
+            output: stagedOutput,
+            optimization,
+            strip: options.strip ?? false,
+            staticLink: options.staticLink ?? false,
+            hugeText,
+            profileLayout: nativeProfileLayout(profile),
+            sanitize: options.sanitize ?? false,
+            profileGenerate: profile?.generate !== undefined,
+            systemLibraries: plan.systemLibraries,
+            frameworks: ffi?.frameworks ?? [],
+            ...(linkFeatures.napi === true ? { napi: true } : {}),
+          });
+          cacheable = executableCache?.recordBundled() ?? false;
+          runNativeHelperLink(
+            {
+              executable: toolchain.helperExecutable,
+              compilerVersion: toolchain.compilerVersion,
+              target,
+              helper: toolchain.helper,
+              packageRoot: toolchain.helperPackageRoot,
+              server: this.codegenServer,
+            },
+            [bundledPlan.flavor, "--", ...bundledPlan.args],
+          );
+        } else {
+          cacheable = executableCache?.trace(linkArgs, stage, job) ?? false;
+          timing("link-inputs");
+          // A successful dependency trace already produced this executable.
+          // Keep its verified output instead of asking the linker to repeat it.
+          if (!cacheable && (job?.run(linkArgs, true) ?? null) === null) {
+            const driver = options.sanitize ? sanitizerDriver(toolchain) : toolchain.linker;
+            try {
+              if (embedded) {
+                const traced = traceLinkerJob(driver, linkArgs);
+                const attempt =
+                  traced === null ? null : runEmbeddedLink(toolchain.helperExecutable, traced);
+                if (attempt === null || attempt.status !== 0) {
+                  const reason = `embedded ld.lld failed (${lldFailureLine(
+                    attempt?.output ?? "the driver produced no link job",
+                  )})`;
+                  const layoutFailure = lldLayoutFailure(reason, layoutLink);
+                  if (layoutFailure !== null) throw new Error(layoutFailure);
+                  process.stderr.write(lldFallbackWarning(reason));
+                  runNativeTool(driver, linkArgsWith(false));
+                }
+              } else {
+                try {
+                  runNativeTool(driver, linkArgs);
+                } catch (error) {
+                  // A failed link with lld runs again with the driver's default
+                  // linker, whose error (if any) is the one reported.
+                  if (lld.length === 0) throw error;
+                  process.stderr.write(
+                    lldFallbackWarning(
+                      `ld.lld failed (${lldFailureLine(error instanceof Error ? error.message : String(error))})`,
+                    ),
+                  );
+                  runNativeTool(driver, linkArgsWith(false));
+                }
               }
-            } else {
-              try {
-                runNativeTool(driver, linkArgs);
-              } catch (error) {
-                // A failed link with lld runs again with the driver's default
-                // linker, whose error (if any) is the one reported.
-                if (lld.length === 0) throw error;
-                process.stderr.write(
-                  lldFallbackWarning(
-                    `ld.lld failed (${lldFailureLine(error instanceof Error ? error.message : String(error))})`,
-                  ),
-                );
-                runNativeTool(driver, linkArgsWith(false));
-              }
+            } catch (error) {
+              const note = staticLinkFailureNote(target, options.staticLink === true);
+              if (note === "") throw error;
+              throw new Error(`${error instanceof Error ? error.message : String(error)}${note}`);
             }
-          } catch (error) {
-            const note = staticLinkFailureNote(target, options.staticLink === true);
-            if (note === "") throw error;
-            throw new Error(`${error instanceof Error ? error.message : String(error)}${note}`);
           }
         }
         timing("native-link");
@@ -1066,6 +1180,14 @@ export class NativeCompiler {
         if (mapArgs.length !== 0) {
           const refusal = staticExecutableRefusal(target, true, readFileSync(linkMap, "utf8"));
           if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
+        }
+        if (target.wasmComponent === true) {
+          wasiAdapterPath = wrapNativeWasiComponent({
+            packRoot: pack.root,
+            packageName: runtimePackManifest(pack).package,
+            kind: "command",
+            modulePath: stagedOutput,
+          }).path;
         }
         if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);
@@ -1126,10 +1248,23 @@ export class NativeCompiler {
           irPath: irPath ?? null,
           beside,
           packInputs: [
-            ...pack.selected.runtime,
-            ...pack.selected.archives,
-            ...(features.intl === true ? (pack.selected.data ?? []) : []),
-          ].map((artifact) => join(pack.root, artifact.path)),
+            ...[
+              ...pack.selected.runtime,
+              ...pack.selected.archives,
+              ...(features.intl === true ? (pack.selected.data ?? []) : []),
+            ].map((artifact) => join(pack.root, artifact.path)),
+            ...(target.wasmComponent === true
+              ? [
+                  join(pack.root, WASI_ADAPTER_MANIFEST),
+                  wasiAdapterPath ??
+                    selectNativeWasiComponentAdapter(
+                      pack.root,
+                      runtimePackManifest(pack).package,
+                      "command",
+                    ).path,
+                ]
+              : []),
+          ],
           ...(profileMatch === undefined ? {} : { profileMatch }),
         });
       }

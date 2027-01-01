@@ -24,6 +24,7 @@ import {
   type IrStmt,
   type SrcLoc,
 } from "../../../ir/ir.js";
+import { transferArgMayCarryBuffer } from "../buffers.js";
 import type { Lowerer } from "../lowerer.js";
 
 export function lowerWorkerMetadata(
@@ -615,6 +616,48 @@ export function lowerEnvironmentData(
     fn: member === "setEnvironmentData" ? "worker.setEnvironmentData" : "worker.getEnvironmentData",
     args: lowered,
     type: member === "setEnvironmentData" ? VOID : DYN,
+    loc,
+  };
+}
+
+export function lowerPostMessageToThread(lowerer: Lowerer, call: ts.CallExpression): IrExpr {
+  const args = call.arguments.nodes;
+  if (args.length > 4 || args.some(ts.isSpreadElement)) {
+    lowerer.noLowering(`postMessageToThread with ${args.length} arguments`, call);
+  }
+  if (lowerer.targetPlatform === "wasi") {
+    lowerer.noLowering(
+      "postMessageToThread in this target",
+      call,
+      "use a native static executable",
+    );
+  }
+  lowerer.usesWorkers = true;
+  const transferList = args[2];
+  const transferIsTimeout =
+    transferList !== undefined &&
+    (lowerer.typeOf(transferList).flags & ts.TypeFlags.NumberLike) !== 0;
+  if (!transferIsTimeout && transferArgMayCarryBuffer(lowerer, transferList))
+    lowerer.buffersMutable = true;
+  const loc = locOf(call);
+  const lowered: IrExpr[] = [];
+  for (let i = 0; i < 4; i++) {
+    lowered.push(
+      args[i]
+        ? lowerer.lowerExprExpecting(args[i]!, DYN)
+        : {
+            kind: "dynFrom",
+            value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+            type: DYN,
+            loc,
+          },
+    );
+  }
+  return {
+    kind: "libCall",
+    fn: "worker.postMessageToThread",
+    args: lowered,
+    type: { kind: "promise", inner: VOID },
     loc,
   };
 }

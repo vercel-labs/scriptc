@@ -24,9 +24,10 @@ It needs a built workspace (`pnpm build`), the platform's LLVM helper and runtim
 <tr><td><code>zlib</code></td><td>inflate, gunzip, raw inflate, brotli and zstd decompression of damaged streams</td></tr>
 <tr><td><code>http-server</code></td><td>the HTTP/1 server: request heads, <code>Content-Length</code> and chunked bodies, trailers, pipelining, from a raw socket</td></tr>
 <tr><td><code>http-client</code></td><td><code>http.get</code> and <code>fetch</code>: response heads, bodies, redirects and content codings, from a raw server; every request must settle</td></tr>
+<tr><td><code>http2</code></td><td>the HTTP/2 server: frame headers, <code>SETTINGS</code>, <code>PING</code>, <code>WINDOW_UPDATE</code>, <code>RST_STREAM</code>, <code>GOAWAY</code> and HPACK blocks, from a raw socket</td></tr>
 </table>
 
-The first seven generate and run their cases inside the program. The last two are the program's HTTP server and client; `scripts/fuzz-http.mjs` holds the raw client and raw server that drive them.
+The first seven generate and run their cases inside the program. The last three are the program's HTTP/1 server, HTTP/1 client and HTTP/2 server; `scripts/fuzz-http.mjs` holds the raw client and raw server that drive them.
 
 ## Cases, seeds and regressions
 
@@ -50,7 +51,7 @@ node scripts/fuzz-http.mjs serve case.json                  # http-client: print
 fuzz http-client <port> 0 6                                 # six requests: http.get and fetch, redirects followed and not
 ```
 
-For `http-server`, the driver writes the last 32 requests it sent; copy them into `regressions/http-server/` and run `node scripts/fuzz.mjs --targets=http-server --seconds=0` to find the one that matters.
+For `http-server` and `http2`, the driver writes the last 32 requests it sent; copy them into `regressions/<target>/` and run `node scripts/fuzz.mjs --targets=<target> --seconds=0` to find the one that matters.
 
 To keep a case as a test, copy its file into `regressions/<target>/` under a name that says what it is, and commit it with the fix.
 

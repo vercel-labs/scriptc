@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/detached-method-invalid-this.cjs"
+ ],
+ "diags": []
+}

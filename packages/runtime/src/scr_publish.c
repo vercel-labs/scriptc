@@ -57,6 +57,15 @@ typedef struct {
   ScrPubFn fn;
 } ScrPubItem;
 
+/* An array this walk validated against one element type, with the checked
+ * array walker that did it. scr_pub_arr_validated answers whether the pair is
+ * already here, so one walk scans a shared array's slots once even when many
+ * references reach it. */
+typedef struct ScrPubValidated {
+  uintptr_t array;
+  uintptr_t validator;
+} ScrPubValidated;
+
 /* Small graphs (an interned value whose children are already published)
  * walk within the inline buffers and allocate nothing. */
 #define SCR_PUB_INLINE 32
@@ -73,6 +82,11 @@ struct ScrPub {
   size_t dyns; /* logged dyn containers */
   size_t *big; /* counts SCR_PUB_RC_BIG stands for, in log order */
   size_t nbig, big_cap;
+  /* The arrays this walk already validated against one element type
+   * (scr_pub_arr_validated): a checked array walker scans an array's slots
+   * once per walk, not once per reference. */
+  struct ScrPubValidated *validated;
+  size_t nvalidated, validated_cap;
 #ifdef SCR_RC_AUDIT
   uint8_t *kinds; /* per logged mark, SCR_PUB_KIND_*: leaves the audit's live count */
   size_t kinds_cap;
@@ -227,6 +241,54 @@ static __attribute__((noinline)) void scr_pub_cref_elems(ScrArr *a, ScrPub *ctx,
       else if (state == SCR_ARR_FOREIGN)
         scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, scr_pub_dyn_fn);
     }
+}
+
+static size_t scr_pub_validated_slot(uintptr_t array, uintptr_t validator, size_t mask) {
+  uint64_t h = (uint64_t)array * UINT64_C(0x9e3779b97f4a7c15);
+  h ^= (uint64_t)validator * UINT64_C(0xc2b2ae3d27d4eb4f);
+  return (size_t)(h ^ (h >> 32)) & mask;
+}
+
+/* Answers whether this walk already validated the slots of `v` against the
+ * element type whose checked walker is `validator`, recording the pair when
+ * it has not. The emitted checked array walker (llvm/publish.ts) scans a
+ * shared array's slots for another union arm only when this answers false, so
+ * a graph that reaches one array through many references, such as a Map with
+ * many keys on it, scans it once. The array's published bit cannot stand in
+ * for the pair: a union view of the same array can mark it first, without
+ * checking it against the narrow type, and the narrow view that reaches it
+ * later must still scan. A pair is per walk, so the next publish scans
+ * again. */
+bool scr_pub_arr_validated(ScrPub *ctx, void *v, const void *validator) {
+  uintptr_t array = (uintptr_t)v, who = (uintptr_t)validator;
+  if (ctx->validated_cap == 0) {
+    ctx->validated = calloc(16, sizeof *ctx->validated);
+    if (!ctx->validated) scr_trap("scriptc: out of memory\n");
+    ctx->validated_cap = 16;
+  }
+  size_t mask = ctx->validated_cap - 1, slot = scr_pub_validated_slot(array, who, mask);
+  while (ctx->validated[slot].array != 0) {
+    if (ctx->validated[slot].array == array && ctx->validated[slot].validator == who) return true;
+    slot = (slot + 1) & mask;
+  }
+  ctx->validated[slot] = (ScrPubValidated){array, who};
+  ctx->nvalidated++;
+  if (ctx->nvalidated * 4 < ctx->validated_cap * 3) return false;
+  /* The next scan of this walk would crowd the table: it doubles, and the
+   * pairs move by the same hash. */
+  size_t cap = ctx->validated_cap * 2, new_mask = cap - 1;
+  ScrPubValidated *grown = calloc(cap, sizeof *grown);
+  if (!grown) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < ctx->validated_cap; i++) {
+    if (ctx->validated[i].array == 0) continue;
+    size_t at = scr_pub_validated_slot(ctx->validated[i].array, ctx->validated[i].validator, new_mask);
+    while (grown[at].array != 0) at = (at + 1) & new_mask;
+    grown[at] = ctx->validated[i];
+  }
+  free(ctx->validated);
+  ctx->validated = grown;
+  ctx->validated_cap = cap;
+  return false;
 }
 
 void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem) {
@@ -475,6 +537,8 @@ void scr_publish(void *root, ScrPubFn fn) {
   ctx.taken = 0;
   ctx.dyns = 0;
   ctx.refusal = NULL;
+  ctx.validated = NULL;
+  ctx.nvalidated = ctx.validated_cap = 0;
   int traced = atomic_load_explicit(&scr_pub_trace, memory_order_relaxed);
   if (traced < 0) {
     traced = scr_getenv("SCRIPTC_PUBLISH_TRACE") != NULL;
@@ -550,6 +614,7 @@ void scr_publish(void *root, ScrPubFn fn) {
     } else free(ctx.log);
   }
   free(ctx.big);
+  free(ctx.validated);
 #ifdef SCR_RC_AUDIT
   free(ctx.kinds);
 #endif

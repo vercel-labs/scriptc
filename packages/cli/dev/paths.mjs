@@ -5,9 +5,11 @@
 // A downloaded Node.js binary is code this command executes, so a cache is
 // only used when it is private to the current user. Directories this command
 // creates are 0700, and an existing one is repaired to 0700 when it belongs
-// to the user. An ancestor other than a sticky directory (such as /tmp) must
-// not be writable by other users, or another user could replace the cache
-// directory itself.
+// to the user. An ancestor must not be writable by other users unless it is a
+// sticky directory (such as /tmp), and it must belong to root or to the user,
+// sticky or not: the owner of a sticky directory can still replace what is
+// under it, so another user's sticky directory is no safer than their plain
+// one.
 
 import {
   chmodSync,
@@ -61,7 +63,9 @@ function currentUid() {
 
 /** Fails when an ancestor of `directory` can be renamed or replaced by
  * another user. A sticky directory such as /tmp is safe for the entry the
- * user owns there, and root-owned system directories are trusted. */
+ * user owns there, and root-owned system directories are trusted, but an
+ * ancestor another user owns is refused whether it is sticky or not: its
+ * owner may replace anything under it. */
 export function assertSafeAncestors(directory, { owner = currentUid(), hint } = {}) {
   if (process.platform === "win32") return directory;
   const set = hint ?? "SCRIPTC_CACHE_DIR or SCRIPTC_NODE_CACHE_DIR";
@@ -80,7 +84,10 @@ export function assertSafeAncestors(directory, { owner = currentUid(), hint } = 
     const sticky = (stats.mode & 0o1000) !== 0;
     const rootOwned = stats.uid === 0;
     const ownedByUser = !rootOwned && (owner === null || stats.uid === owner);
-    if (!sticky && !rootOwned && !ownedByUser)
+    // Stickiness keeps OTHER users from removing entries; the directory's own
+    // owner can still replace the cache root under it, so the owner must be
+    // root or this user.
+    if (!rootOwned && !ownedByUser)
       throw new Error(
         `scriptc will not use a cache under ${parent}: another user owns it; set ${set} to a private directory`,
       );

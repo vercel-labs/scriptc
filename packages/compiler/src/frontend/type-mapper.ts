@@ -8835,7 +8835,15 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       // representation wholesale, exactly as the `string | object` family
       // does, instead of refusing the program: undici's `RequestBody` is
       // `string | ArrayBuffer | … | AsyncIterable<Uint8Array>`.
-      if (arms.some((a) => a.kind === "generator") && !unions.recursivePending(widened)) {
+      //
+      // Only the ASYNC arm collapses. A synchronous iterable keeps its typed
+      // representation and the typed loop that consumes it: collapsing it
+      // would demote a loop that lowers natively today, and a strict build
+      // refuses the dynamic cursor instead (SC6107).
+      if (
+        arms.some((a) => a.kind === "generator" && a.async === true) &&
+        !unions.recursivePending(widened)
+      ) {
         return DYN;
       }
       // The `string | object`-family COLLAPSE (world unification lane 3):

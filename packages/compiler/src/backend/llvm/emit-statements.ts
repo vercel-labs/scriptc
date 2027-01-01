@@ -20,6 +20,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { emitStringSliceSnapshot } from "./string-slices.js";
+import { emitStringConcatSnapshot } from "./string-concats.js";
 import { emitDenseBoundsFactGuard } from "./narrow-guards.js";
 import {
   emitStringCursorAdvance,
@@ -275,6 +276,16 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         const snapshot = emitStringSliceSnapshot(emitter, slice);
         emitter.stringSlices.set(s.localId, snapshot);
         emitter.scopes[emitter.scopes.length - 1]!.push({ slot: snapshot.source, type: STRING });
+        break;
+      }
+      const concat = emitter.scalarStringConcats.get(s.localId);
+      if (concat) {
+        const snapshot = emitStringConcatSnapshot(emitter, s.localId, concat);
+        emitter.stringConcats.set(s.localId, snapshot);
+        emitter.scopes[emitter.scopes.length - 1]!.push(
+          { slot: snapshot.leftSlot, type: STRING },
+          { slot: snapshot.rightSlot, type: STRING },
+        );
         break;
       }
       const split = emitter.privateSplitLocals.get(s.localId);

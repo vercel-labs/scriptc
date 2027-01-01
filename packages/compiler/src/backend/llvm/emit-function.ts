@@ -33,6 +33,7 @@ import { constructorClass } from "../../ir/final-fields.js";
 import { findLoopArrayBorrows } from "./loop-array-borrows.js";
 import { findCallArrayReads, findLocalArrayReads } from "./local-array-reads.js";
 import { findScalarStringSlices, findScratchStringSlices } from "./string-slices.js";
+import { findScalarStringConcats } from "./string-concats.js";
 import { findStringCursorLoops } from "./string-cursor-loops.js";
 import {
   findMapReadBorrows,
@@ -206,6 +207,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.storedSplits.clear();
   emitter.splitSpans.clear();
   emitter.stringSlices.clear();
+  emitter.stringConcats.clear();
   const initializerBindings = emitter.initializerBindings.get(fn.name) ?? [];
   const numericFn = withInitializerBindings(fn, initializerBindings);
   emitter.numericLocals = new Map(numericFn.locals.map((l) => [l.id, l]));
@@ -295,6 +297,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   );
   emitter.scalarStringSlices =
     emitter.debug === null ? findScalarStringSlices(fn, emitter.callLifetimes) : new Map();
+  emitter.scalarStringConcats =
+    emitter.debug === null ? findScalarStringConcats(fn, emitter.callLifetimes) : new Map();
   emitter.scratchStringSlices =
     emitter.debug === null
       ? findScratchStringSlices(

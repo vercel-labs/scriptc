@@ -58,6 +58,15 @@ test("process.dlopen lowers to scr_process_dlopen and selects the napi feature",
   // and dense-array surface napi_set/get_element and define_properties
   // drive lives there.
   expect(jsObjectModelFact(features)).toBe(true);
+  // The addon can detach any buffer the program holds a view over, so the
+  // program links the buffer views registry and arms it at the top of the
+  // entry function.
+  expect(features.mutableBuffers).toBe(true);
+  const main = compiled.module!.functions.find((fn) => fn.name === "%main");
+  expect(main?.body[0]).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "arrayBuffer.armMutable" },
+  });
 });
 
 test("a program without process.dlopen selects no napi runtime", async () => {

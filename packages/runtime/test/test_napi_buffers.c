@@ -1,0 +1,288 @@
+/* Unit tests for the Node-API element and buffer surface (scr_napi.c).
+ * Built by napi-buffers.test.ts with ASan and the RC audit. The unit is
+ * included directly so the test can create an env without a shared object,
+ * and every case drives the same entry points an addon calls:
+ *
+ *   inherited element  a checked-dynamic array capsule answers an index its
+ *                      plain-object prototype holds
+ *   detach external    detaching an external ArrayBuffer keeps the external
+ *                      storage and its finalizer until the last view dies
+ *   detach views       detaching a buffer zeroes every typed array, DataView
+ *                      and Buffer view over it
+ *   external shared    the deleter of an external SharedArrayBuffer runs when
+ *                      the shared store's last reference is released
+ */
+#include "../src/scr_napi.c"
+
+#include <stdio.h>
+#include <string.h>
+
+static long total = 0, failed = 0;
+
+static void check(bool ok, const char *what) {
+  total++;
+  if (!ok) {
+    failed++;
+    fprintf(stderr, "FAIL: %s\n", what);
+  }
+}
+
+static ScrNapiEnv *test_env(void) {
+  char *name = (char *)calloc(1, 1);
+  ScrNapiEnv *env = scr_napi_env_new(name, 8);
+  check(env != NULL, "test env");
+  return env;
+}
+
+/* ── an inherited index of a checked-dynamic array capsule ───────────── */
+
+static ScrDyn *capsule_materialize(void *ptr) {
+  ScrArr *arr = (ScrArr *)ptr;
+  ScrDyn *view = scr_dyn_new_arr();
+  for (size_t i = 0; i < (size_t)scr_arr_len(arr); i++)
+    scr_dyn_arr_push(view, scr_dyn_new_num(scr_arr_get_f64(arr, i)));
+  return view;
+}
+
+static void *capsule_retain(void *ptr) { return scr_arr_retain((ScrArr *)ptr); }
+
+static void capsule_release(void *ptr) { scr_arr_release((ScrArr *)ptr); }
+
+static void test_inherited_element(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope");
+
+  /* The array the driver exports: one dense element, with a plain object as
+   * its prototype. The capsule is the boxed form the compiler gives a typed
+   * array it hands to a checked-dynamic value. */
+  ScrArr *arr = scr_arr_new(SCR_ELEM_F64, 1);
+  scr_arr_push_f64(arr, 1);
+  ScrDyn *proto = scr_dyn_new_obj();
+  scr_arr_set_prototype_override(arr, proto);
+  scr_dyn_release(proto);
+  ScrDyn *capsule =
+      scr_dyn_new_typed_ref(arr, capsule_retain, capsule_release, "array<number>", 13,
+                            capsule_materialize, NULL);
+  scr_arr_release(arr);
+  napi_value tail = scr_napi_handle(e, capsule);
+  scr_dyn_release(capsule);
+
+  napi_value prototype = NULL;
+  check(napi_get_prototype(e, tail, &prototype) == napi_ok, "read the array prototype");
+  napi_value text = NULL;
+  check(napi_create_string_utf8(e, "proto-two", 9, &text) == napi_ok, "create the value");
+  check(napi_set_element(e, prototype, 2, text) == napi_ok, "set index 2 on the prototype");
+
+  napi_value element = NULL;
+  napi_valuetype type = napi_undefined;
+  check(napi_get_element(e, tail, 2, &element) == napi_ok, "get_element status");
+  napi_typeof(e, element, &type);
+  check(type == napi_string, "an element read sees the prototype's index");
+
+  napi_value named = NULL;
+  type = napi_undefined;
+  check(napi_get_named_property(e, tail, "2", &named) == napi_ok, "get_named_property status");
+  napi_typeof(e, named, &type);
+  check(type == napi_string, "a named read sees the prototype's index");
+
+  napi_close_handle_scope(e, scope);
+}
+
+/* ── detaching an external ArrayBuffer ──────────────────────────────── */
+
+static int external_finalized = 0;
+static unsigned char external_memory[16];
+
+static void external_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  external_finalized++;
+}
+
+static void test_detach_external(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope");
+  memset(external_memory, 0xA5, sizeof external_memory);
+
+  napi_value ab = NULL;
+  check(napi_create_external_arraybuffer(e, external_memory, sizeof external_memory,
+                                         external_finalize, NULL, &ab) == napi_ok,
+        "create an external ArrayBuffer");
+  napi_value view = NULL;
+  check(napi_create_typedarray(e, napi_uint8_array, sizeof external_memory, ab, 0, &view) ==
+            napi_ok,
+        "create a view over it");
+
+  check(napi_detach_arraybuffer(e, ab) == napi_ok, "detach the external ArrayBuffer");
+  bool detached = false;
+  check(napi_is_detached_arraybuffer(e, ab, &detached) == napi_ok && detached,
+        "the external ArrayBuffer reads as detached");
+
+  size_t length = 99;
+  void *data = &length;
+  check(napi_get_typedarray_info(e, view, NULL, &length, &data, NULL, NULL) == napi_ok,
+        "read the view");
+  check(length == 0 && data == NULL, "the detached view is empty");
+  check(external_finalized == 0, "the finalizer waits for the last view");
+  check(external_memory[0] == 0xA5 && external_memory[sizeof external_memory - 1] == 0xA5,
+        "the external memory is untouched");
+
+  napi_close_handle_scope(e, scope);
+  check(external_finalized == 1, "the finalizer runs once the view is released");
+}
+
+/* ── detaching an owned ArrayBuffer zeroes its views ────────────────── */
+
+static void test_detach_views(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope");
+
+  void *storage = NULL;
+  napi_value ab = NULL;
+  check(napi_create_arraybuffer(e, 8, &storage, &ab) == napi_ok, "create an ArrayBuffer");
+  memset(storage, 0x11, 8);
+  napi_value typed = NULL, dataview = NULL, buffer = NULL;
+  check(napi_create_typedarray(e, napi_uint8_array, 8, ab, 0, &typed) == napi_ok,
+        "create a typed array view");
+  check(napi_create_dataview(e, 8, ab, 0, &dataview) == napi_ok, "create a DataView");
+  check(node_api_create_buffer_from_arraybuffer(e, ab, 0, 8, &buffer) == napi_ok,
+        "create a Buffer view");
+
+  check(napi_detach_arraybuffer(e, ab) == napi_ok, "detach the ArrayBuffer");
+
+  size_t typed_length = 99;
+  void *typed_data = &typed_length;
+  check(napi_get_typedarray_info(e, typed, NULL, &typed_length, &typed_data, NULL, NULL) ==
+            napi_ok,
+        "read the typed array");
+  check(typed_length == 0 && typed_data == NULL, "the typed array is empty");
+
+  size_t view_length = 99, view_offset = 99;
+  void *view_data = &view_length;
+  check(napi_get_dataview_info(e, dataview, &view_length, &view_data, NULL, &view_offset) ==
+            napi_ok,
+        "read the DataView");
+  check(view_length == 0 && view_data == NULL && view_offset == 0, "the DataView is empty");
+
+  size_t buffer_length = 99;
+  void *buffer_data = &buffer_length;
+  check(napi_get_buffer_info(e, buffer, &buffer_data, &buffer_length) == napi_ok,
+        "read the Buffer");
+  check(buffer_length == 0 && buffer_data == NULL, "the Buffer is empty");
+
+  napi_close_handle_scope(e, scope);
+}
+
+/* ── an external SharedArrayBuffer's deleter ────────────────────────── */
+
+static int shared_finalized = 0;
+static unsigned char shared_memory[16];
+
+static void shared_finalize(void *data, void *hint) {
+  (void)data;
+  (void)hint;
+  shared_finalized++;
+}
+
+static void test_external_shared(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope");
+  memset(shared_memory, 0x5A, sizeof shared_memory);
+
+  napi_value sab = NULL;
+  check(node_api_create_external_sharedarraybuffer(e, shared_memory, sizeof shared_memory,
+                                                   shared_finalize, NULL, &sab) == napi_ok,
+        "create an external SharedArrayBuffer");
+  ScrDyn *clone = scr_structured_clone((ScrDyn *)sab, NULL);
+  check(clone != NULL, "clone shares the store");
+  ScrSharedBytes *store = ((ScrDyn *)sab)->v.handle.ptr != NULL
+                              ? ((ScrBytes *)((ScrDyn *)sab)->v.handle.ptr)->shared
+                              : NULL;
+  check(store != NULL, "the store the wrapper presents is reachable");
+
+  /* Releasing the wrapper that presented the store must not run its
+   * deleter while the clone still holds the memory. */
+  napi_close_handle_scope(e, scope);
+  check(shared_finalized == 0, "the deleter waits for the clone");
+  check(shared_memory[0] == 0x5A && shared_memory[sizeof shared_memory - 1] == 0x5A,
+        "the shared memory is readable");
+
+  scr_dyn_release(clone);
+  check(shared_finalized == 1, "the deleter runs when the last store reference is released");
+  /* The record went with the store: its bucket in the process-wide registry
+   * holds nothing, so the next external shared buffer to land there links into
+   * a live head instead of this one. */
+  check(scr_napi_shared_buckets[scr_napi_shared_bucket(store)] == NULL,
+        "the record is unlinked from the shared registry when it runs");
+}
+
+/* ── a handle-scope growth failure ───────────────────────────────────── */
+
+/* Fills the open scope to its capacity, so the next handle a call hands out
+ * needs a growth. */
+static void fill_scope(napi_env e) {
+  ScrNapiHandleScope *scope = ((ScrNapiEnv *)e)->scope_top;
+  /* The inline slots are used without growing, so the capacity is their count
+   * until the scope has grown into a malloc'd table. */
+  while (scope != NULL && scope->count < (scope->slots != NULL ? scope->cap : 8)) {
+    ScrDyn *value = scr_dyn_new_obj();
+    if (value == NULL) return;
+    if (scr_napi_take(e, value) == NULL) return;
+  }
+}
+
+/* A creator that cannot grow the scope reports napi_generic_failure and
+ * leaves the caller's handle NULL, as every other creator does. */
+static void test_scope_growth_failure(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope for growth");
+  fill_scope(e);
+  napi_value ab = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(napi_create_arraybuffer(e, 8, NULL, &ab) == napi_generic_failure && ab == NULL,
+        "an array buffer reports a handle-scope growth failure");
+  napi_value sab = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(node_api_create_sharedarraybuffer(e, 8, NULL, &sab) == napi_generic_failure && sab == NULL,
+        "a shared array buffer reports a handle-scope growth failure");
+  napi_value buf = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(napi_create_buffer(e, 8, NULL, &buf) == napi_generic_failure && buf == NULL,
+        "a buffer reports a handle-scope growth failure");
+  const unsigned char seed[2] = { 1, 2 };
+  napi_value copy = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(napi_create_buffer_copy(e, 2, seed, NULL, &copy) == napi_generic_failure && copy == NULL,
+        "a buffer copy reports a handle-scope growth failure");
+  check(napi_close_handle_scope(e, scope) == napi_ok, "close scope for growth");
+}
+
+int main(int argc, char **argv) {
+  /* An argument runs one case, for a before/after check of one fix. */
+  const char *only = argc > 1 ? argv[1] : NULL;
+  /* The compiler emits this at the top of an addon program's entry. */
+  scr_js_buffers_arm();
+  if (only == NULL || strcmp(only, "element") == 0) test_inherited_element();
+  if (only == NULL || strcmp(only, "external") == 0) test_detach_external();
+  if (only == NULL || strcmp(only, "views") == 0) test_detach_views();
+  if (only == NULL || strcmp(only, "shared") == 0) test_external_shared();
+  if (only == NULL || strcmp(only, "growth") == 0) test_scope_growth_failure();
+  fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
+  return failed == 0 ? 0 : 1;
+}

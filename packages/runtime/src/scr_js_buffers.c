@@ -426,7 +426,11 @@ static ScrDyn *scr_js_buffer_transfer(ScrBytes *owner, bool has_length, double l
   }
   size_t old_length = (size_t)scr_bytes_byte_len(owner);
   uint8_t *data;
-  if (capacity <= state->capacity) {
+  /* External storage belongs to whoever handed it over, and its finalizer is
+   * attached to the buffer it came with: moving the pointer would leave that
+   * finalizer on the detached original, which would then free memory the
+   * transferred buffer reads. Node copies in this case. */
+  if (!owner->external && capacity <= state->capacity) {
     /* Move: the old allocation serves the new buffer. The bytes past the
      * new length are zeroed (a later resize must not expose them), and the
      * old owner stops counting and never frees the storage. */

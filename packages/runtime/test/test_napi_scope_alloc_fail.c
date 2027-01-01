@@ -109,6 +109,40 @@ int main(int argc, char **argv) {
     return 8;
   }
   scr_dyn_release(pad_res);
+
+  /* An external buffer whose handle-scope allocation fails: the creation runs
+   * no finalizer, so the addon's block is freed once, by the addon. */
+  ScrDyn *external_cb = scr_dyn_option_read(exports, "externalBuffer", 14);
+  ScrDyn *frees_get = scr_dyn_option_read(exports, "externalFrees", 13);
+  if (external_cb == NULL || external_cb->kind != SCR_DYN_FUNC || frees_get == NULL) {
+    fprintf(stderr, "missing exports.externalBuffer/externalFrees\n");
+    scr_dyn_release(frees_get);
+    scr_dyn_release(external_cb);
+    scr_dyn_release(pad_cb);
+    scr_dyn_release(cb);
+    scr_dyn_release(exports);
+    scr_dyn_release(module);
+    return 10;
+  }
+  ScrDyn *external_res = scr_dyn_call(external_cb, NULL, 0, "externalBuffer");
+  scr_dyn_release(external_res);
+  if (scr_exc_pending()) scr_exc_clear();
+  ScrDyn *frees = scr_dyn_call(frees_get, NULL, 0, "externalFrees");
+  double frees_value = frees != NULL && frees->kind == SCR_DYN_NUM ? frees->v.num : -1;
+  scr_dyn_release(frees);
+  if (frees_value != 0) {
+    fprintf(stderr, "a failed external-buffer creation ran its finalizer (%g)\n", frees_value);
+    scr_dyn_release(frees_get);
+    scr_dyn_release(external_cb);
+    scr_dyn_release(pad_cb);
+    scr_dyn_release(cb);
+    scr_dyn_release(exports);
+    scr_dyn_release(module);
+    return 11;
+  }
+  scr_dyn_release(frees_get);
+  scr_dyn_release(external_cb);
+
   scr_dyn_release(pad_cb);
   scr_dyn_release(cb);
   scr_dyn_release(exports);

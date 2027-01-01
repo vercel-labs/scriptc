@@ -257,6 +257,12 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2c utf8[3] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[4] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[5] units=3 fffd fffd 0041");
+      // PR 6: ArrayBuffer, SharedArrayBuffer, TypedArray, DataView, and Buffer.
+      expect(text).toContain("p6 ab is=1 sab=0 len=16 same=1 det0=0");
+      expect(text).toContain("p6 ta is=1 dv=0 buf=1 type=5 len=3 off=4 b0=5");
+      expect(text).toContain("p6 dv is=1 ta=0 len=6 off=2 b0=3");
+      expect(text).toContain("p6 bufview is=1 ta=1 len=5 b0=4");
+      expect(text).toContain("p6 buf_sab copy=10,40 sab=1,1 ab_sab=0 det=0/1 len=0");
       // PR 8: async contexts, callback scopes, async work, and threadsafe functions.
       expect(text).toContain("p8 make_cb val=11");
       expect(text).toContain("p8 tsfn_ctx match=1");
@@ -272,6 +278,22 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p7 rejected a");
     }
   });
+
+  test("an addon's length-and-index loop over a compiled array stays linear", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const started = performance.now();
+    const compiled = run(binary, [], { NAPI_MODE: "elements", NAPI_ADDON: addon });
+    const elapsed = performance.now() - started;
+    const oracle = nodeRun("elements", addon);
+    expect(compiled.stderr).toBe("");
+    expect(compiled.stdout).toContain("p10 sum=119995 read=40000 of 40000");
+    expect(oracle.stdout).toContain("p10 sum=119995 read=40000 of 40000");
+    // One read per element: 8000 reads of an 8000-element array is a few
+    // milliseconds of work. A read that rebuilds the array per element makes
+    // it 64 million element conversions, which cannot finish in this budget.
+    expect(elapsed).toBeLessThan(20_000);
+  }, 120_000);
 
   test("a constructor-registered addon loads", async () => {
     const addon = buildShared("legacy.c", "legacy");

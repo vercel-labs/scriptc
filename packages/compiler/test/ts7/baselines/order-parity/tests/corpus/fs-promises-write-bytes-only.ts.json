@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fs-promises-write-bytes-only.ts"
+ ],
+ "diags": []
+}

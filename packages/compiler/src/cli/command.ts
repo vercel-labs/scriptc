@@ -26,7 +26,7 @@ import { buildEnvelope } from "../diagnostics/envelope.js";
 import { buildWarnings, renderBuildWarnings } from "../diagnostics/build-warnings.js";
 import { strictErrors, strictIslandError } from "../diagnostics/strict.js";
 import { readProjectConfig } from "../project-config.js";
-import { isNativeOptimization } from "../backend/optimization.js";
+import { isNativeOptimization, NATIVE_OPTIMIZATIONS } from "../backend/optimization.js";
 import { renderNativeProfileMatch } from "../backend/native-profile.js";
 import {
   hostTargetCpu,
@@ -173,7 +173,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
     }
     const optimization = values.optimization;
     if (optimization !== undefined && !isNativeOptimization(optimization)) {
-      fail(`unknown optimization "${optimization}" (supported: release, dev, speed)\n\n${USAGE}`);
+      fail(
+        `unknown optimization "${optimization}" (supported: ${NATIVE_OPTIMIZATIONS.join(", ")})\n\n${USAGE}`,
+      );
     }
     const profileArgs = positionals.slice(2);
     const knownProfiles = new Set<NativeCacheWarmProfile>(["runtime", "tls"]);
@@ -262,7 +264,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
       fail(`scriptc build-ir --emit takes exe or obj, not ${JSON.stringify(emit)}\n\n${USAGE}`);
     const optimization = values.optimization;
     if (optimization !== undefined && !isNativeOptimization(optimization))
-      fail(`unknown optimization "${optimization}" (supported: release, dev, speed)\n\n${USAGE}`);
+      fail(
+        `unknown optimization "${optimization}" (supported: ${NATIVE_OPTIMIZATIONS.join(", ")})\n\n${USAGE}`,
+      );
     const envelopePath = resolve(inputArg);
     let input: Buffer;
     try {
@@ -648,7 +652,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
   const optimization = values.optimization;
   if (optimization !== undefined && !isNativeOptimization(optimization)) {
-    fail(`unknown optimization "${optimization}" (supported: release, dev, speed)\n\n${USAGE}`);
+    fail(
+      `unknown optimization "${optimization}" (supported: ${NATIVE_OPTIMIZATIONS.join(", ")})\n\n${USAGE}`,
+    );
   }
   const windowsSubsystem = values["windows-subsystem"];
   if (

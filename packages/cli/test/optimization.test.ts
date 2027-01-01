@@ -9,14 +9,14 @@ const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../../..");
 const bootstrap = join(repoRoot, "packages/cli/dist/bootstrap.js");
 
-test("--optimization accepts release, dev, and speed and names them when rejecting", async () => {
+test("--optimization accepts release, dev, speed, and size and names them when rejecting", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-cli-optimization-"));
   try {
     const entry = join(dir, "main.ts");
     await writeFile(entry, 'console.log("posture");\n');
     const env = { ...process.env, SCRIPTC_CACHE_DIR: join(dir, "cache") };
     const help = await execFileAsync(process.execPath, [bootstrap, "--help"], { env });
-    expect(help.stdout).toContain("--optimization <release|dev|speed>");
+    expect(help.stdout).toContain("--optimization <release|dev|speed|size>");
     for (const args of [
       ["build", entry, "--optimization=fast"],
       ["run", entry, "--optimization", "O3"],
@@ -25,19 +25,20 @@ test("--optimization accepts release, dev, and speed and names them when rejecti
       await expect(
         execFileAsync(process.execPath, [bootstrap, ...args], { env }),
       ).rejects.toMatchObject({
-        stderr: expect.stringContaining("(supported: release, dev, speed)"),
+        stderr: expect.stringContaining("(supported: release, dev, speed, size)"),
       });
     }
-    // Speed is an executable posture like release and dev.
-    await expect(
-      execFileAsync(
-        process.execPath,
-        [bootstrap, "build", entry, "--emit=llvm", "--optimization=speed"],
-        { env },
-      ),
-    ).rejects.toMatchObject({
-      stderr: expect.stringContaining("--optimization is only meaningful with --emit=exe"),
-    });
+    for (const optimization of ["speed", "size"]) {
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [bootstrap, "build", entry, "--emit=llvm", `--optimization=${optimization}`],
+          { env },
+        ),
+      ).rejects.toMatchObject({
+        stderr: expect.stringContaining("--optimization is only meaningful with --emit=exe"),
+      });
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

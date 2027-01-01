@@ -23,7 +23,7 @@ import {
   type NativeSymbolOrderState,
 } from "../backend/native/contracts.js";
 import { runtimeSymbolOrderRequired } from "../backend/linker.js";
-import { optimizationKeyParts } from "../backend/optimization.js";
+import { type NativeOptimization, optimizationKeyParts } from "../backend/optimization.js";
 import {
   type TargetCpu,
   cpuDispatchKeyParts,
@@ -63,7 +63,7 @@ interface CachedExecutableFile {
 export interface EarlyExecutableNativeFeatures {
   backend: "llvm";
   /** Omitted is the historical release posture. */
-  optimization?: "dev" | "speed";
+  optimization?: Exclude<NativeOptimization, "release">;
   workers?: boolean;
   youngNursery?: boolean;
   /** `--large-pages` links scr_text_pages.c. */
@@ -317,7 +317,7 @@ export interface EarlyExecutableCacheOptions {
   verifyCheckedFacts?: true;
   backend: "llvm";
   /** Omitted is the historical release posture and preserves v1 keys. */
-  optimization?: "dev" | "speed";
+  optimization?: Exclude<NativeOptimization, "release">;
   /** Omitted retains the unstripped executable's historical cache key. */
   strip?: true;
   /** The dev build's debug info: line tables or locals too. Omitted is the
@@ -531,7 +531,8 @@ function validNativeFeatures(value: unknown): value is EarlyExecutableNativeFeat
     (native) =>
       (native.optimization === undefined ||
         native.optimization === "dev" ||
-        native.optimization === "speed") &&
+        native.optimization === "speed" ||
+        native.optimization === "size") &&
       (native.workers === undefined || typeof native.workers === "boolean") &&
       (native.youngNursery === undefined || typeof native.youngNursery === "boolean"),
   );
@@ -929,7 +930,7 @@ async function readExecutableCache(
       stamp.partitions !==
         nativeBuildPartitions(translationUnit.length, {
           cpuDispatch: options.cpuDispatch === true,
-          unoptimized: options.optimization === "dev",
+          optimization: options.optimization,
         })
     )
       return null;

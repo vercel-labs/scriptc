@@ -124,7 +124,8 @@ async function tryFastPath(): Promise<number | null> {
     optimization !== undefined &&
     optimization !== "release" &&
     optimization !== "dev" &&
-    optimization !== "speed"
+    optimization !== "speed" &&
+    optimization !== "size"
   )
     return null;
   const npmRaw = (values["npm-static"] ?? [])
@@ -178,7 +179,7 @@ async function tryFastPath(): Promise<number | null> {
     emitIr: false,
     sanitize: values.sanitize,
     backend: "llvm",
-    ...(optimization === "dev" || optimization === "speed" ? { optimization } : {}),
+    ...(optimization !== undefined && optimization !== "release" ? { optimization } : {}),
     ...(values.strip ? { strip: true as const } : {}),
     // Strict mode's diagnostics (SC6107) are part of the build: the route is
     // the same key the full compiler computes, so it carries strict too.

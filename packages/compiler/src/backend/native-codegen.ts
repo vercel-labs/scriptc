@@ -153,11 +153,12 @@ export interface NativeCodegenOptions {
 }
 
 /** The LLVM optimization level a program object compiles at: development
- * builds are unoptimized, release is -O2, and speed is -O3. */
+ * builds are unoptimized, release is -O2, speed is -O3, and size is -Oz. */
 export function nativeProgramOptimizationLevel(
   optimization: NativeOptimization | undefined,
-): "0" | "2" | "3" {
+): "0" | "2" | "3" | "z" {
   if (optimization === "dev") return "0";
+  if (optimization === "size") return "z";
   return optimization === "speed" ? "3" : "2";
 }
 
@@ -532,6 +533,8 @@ export async function emitNativeArtifact(
         ? buildCacheRoot()
         : options.cacheRoot,
   );
+  if (options.optimization === "z" && (options.partitions ?? 1) > 1)
+    options = { ...options, partitions: 1 };
   const key = cacheKey(options, target, helper.identity);
   const outputs = nativePartitionPaths(options.outputPath, options.partitions ?? 1);
   const suffix = options.outputKind === "obj" ? "o" : "s";

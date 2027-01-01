@@ -137,6 +137,7 @@ test("the release posture asks for the light dispatch level", () => {
   expect(generatedDispatchOptFor("release")).toBe("light");
   expect(generatedDispatchOptFor("dev")).toBeUndefined();
   expect(generatedDispatchOptFor("speed")).toBeUndefined();
+  expect(generatedDispatchOptFor("size")).toBeUndefined();
 });
 
 test("a dispatch level reaches a helper that advertises it and keys the cache", async () => {
@@ -156,6 +157,20 @@ test("a dispatch level reaches a helper that advertises it and keys the cache", 
   const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
   expect(calls).toHaveLength(2);
   expect(calls[1]).not.toContain("--dispatch-opt");
+});
+
+test("size compiles one object at -Oz even when multiple outputs were requested", async () => {
+  const pkg = await fakePackage();
+  const options = request(pkg.root, pkg.packageJson);
+  const optimization = nativeProgramOptimizationLevel("size");
+  expect(optimization).toBe("z");
+  const artifact = await emitNativeArtifact({ ...options, optimization, partitions: 8 });
+  expect(artifact.outputPaths).toEqual([options.outputPath]);
+  await emitNativeArtifact({ ...options, optimization });
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain("--opt-level z");
+  expect(calls[0]).not.toContain("--jobs");
 });
 
 test("a speed build compiles program objects at -O3 and release keeps -O2", async () => {
@@ -720,17 +735,17 @@ test("program partitions follow module size and the host's threads", () => {
   ]);
 });
 
-test("a dispatching build compiles the module whole", () => {
+test("size and dispatching builds compile the module whole", () => {
   const kilobyte = 1024;
   const megabyte = 1024 * kilobyte;
   // A module's own text would divide, and the copies only add to it, but the
   // copies and the functions they call stay one object so LLVM can inline
   // between them.
   expect(nativeBuildPartitions(4 * megabyte, { cpuDispatch: true })).toBe(1);
-  expect(nativeBuildPartitions(4 * megabyte, { cpuDispatch: true, unoptimized: true })).toBe(1);
-  // Every other build keeps the partitions of its size.
+  expect(nativeBuildPartitions(4 * megabyte, { cpuDispatch: true, optimization: "dev" })).toBe(1);
+  expect(nativeBuildPartitions(4 * megabyte, { optimization: "size" })).toBe(1);
   expect(nativeBuildPartitions(4 * megabyte, {})).toBe(nativeProgramPartitions(4 * megabyte));
-  expect(nativeBuildPartitions(4 * megabyte, { unoptimized: true })).toBe(
+  expect(nativeBuildPartitions(4 * megabyte, { optimization: "dev" })).toBe(
     nativeProgramPartitions(4 * megabyte, true),
   );
   expect(nativeBuildPartitions(4 * megabyte, { singleObject: true })).toBe(1);

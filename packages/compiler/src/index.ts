@@ -1172,7 +1172,7 @@ async function emitNativeProgramObject(
   const partitions = nativeBuildPartitions(llvmInputBytes(llvm), {
     singleObject: single,
     cpuDispatch: opts.cpuDispatch === true,
-    unoptimized: opts.optimization === "dev",
+    optimization: opts.optimization,
   });
   try {
     const artifact = await emitNativeArtifact({

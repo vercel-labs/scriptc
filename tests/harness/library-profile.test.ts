@@ -221,10 +221,13 @@ describe("library profile validation", () => {
     expectSc4001(rest, "'name'");
   });
   test("bad emission", () => expectSc4001({ ...good, emission: "wasm" }, "emission"));
-  test("optimization defaults to release and admits dev explicitly", () => {
+  test("optimization accepts dev and size and rejects unknown values", () => {
     const dev = loadLibraryProfile(writeProfile({ ...good, optimization: "dev" }));
     expect(dev.ok).toBe(true);
     if (dev.ok) expect(dev.profile.optimization).toBe("dev");
+    const size = loadLibraryProfile(writeProfile({ ...good, optimization: "size" }));
+    expect(size.ok).toBe(true);
+    if (size.ok) expect(size.profile.optimization).toBe("size");
     expectSc4001({ ...good, optimization: "fast" }, "optimization");
   });
   test("bad prefix identifier", () =>

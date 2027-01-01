@@ -59,7 +59,7 @@ import {
   failureText,
   NativeCodegenError,
   nativePartitionPaths,
-  nativeProgramPartitions,
+  nativeBuildPartitions,
   GENERATED_DISPATCH_OPT,
 } from "../backend/native-codegen-core.js";
 import { llvmRefusalDiags } from "../backend/target-diagnostics.js";
@@ -440,7 +440,7 @@ export class NativeCompiler {
             llvm: llvmDigest(),
             outputKind,
             optimization,
-            ...(optimization === "speed"
+            ...(optimization === "speed" || optimization === "size"
               ? { optimizationLevel: nativeProgramOptimizationLevel(optimization) }
               : {}),
             source,
@@ -546,7 +546,7 @@ export class NativeCompiler {
     if (split === null) {
       const partitions = library
         ? 1
-        : nativeProgramPartitions(statSync(input).size, optimization === "dev");
+        : nativeBuildPartitions(statSync(input).size, { optimization });
       return this.emitObject(
         input,
         output,
@@ -591,7 +591,7 @@ export class NativeCompiler {
       requireNativeArtifact(single);
       return [single];
     };
-    const partitions = nativeProgramPartitions(statSync(input).size, optimization === "dev");
+    const partitions = nativeBuildPartitions(statSync(input).size, { optimization });
     if (partitions < 2) return compileSingle();
     const directory = join(stage, "sanitize-partitions");
     mkdirSync(directory, { recursive: true });
@@ -930,7 +930,7 @@ export class NativeCompiler {
               this.cache,
               toolchain,
               // The same count emitProgramObject derives from the staged LLVM.
-              nativeProgramPartitions(statSync(llvmInput).size, optimization === "dev"),
+              nativeBuildPartitions(statSync(llvmInput).size, { optimization }),
               digestLlvm,
               options,
               ffi,

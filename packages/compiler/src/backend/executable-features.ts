@@ -8,6 +8,7 @@ import {
 import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
+import type { NativeOptimization } from "./optimization.js";
 import { youngNurseryRequested } from "./young-nursery.js";
 import { observesStacks, uncaughtValuesAreNative } from "./stack-observations.js";
 
@@ -16,7 +17,7 @@ import { observesStacks, uncaughtValuesAreNative } from "./stack-observations.js
  * `--strip`. Such a build keeps positions in its stack frames and passes
  * each checked conversion's position to its failure path. */
 export function carriesDebugSources(
-  optimization: "release" | "dev" | "speed" | undefined,
+  optimization: NativeOptimization | undefined,
   strip: boolean | undefined,
 ): boolean {
   return optimization === "dev" && strip !== true;

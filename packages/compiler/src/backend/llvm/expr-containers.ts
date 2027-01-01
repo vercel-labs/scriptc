@@ -51,6 +51,7 @@ import {
 import { emitBorrowedInput } from "./borrowed-inputs.js";
 import { emitFusedMapSet, rememberMapEntry } from "./map-entry-fusion.js";
 import { emitScratchStringSlice, emitStringSliceRead } from "./string-slices.js";
+import { emitStringConcatRead } from "./string-concats.js";
 import {
   STRING_CHAR_AT_DECL,
   STRING_CP_AT_BYTE_DECL,
@@ -543,6 +544,8 @@ export function emitStrIntrinsic(
   const B = host.B;
   const slice = emitStringSliceRead(host, e);
   if (slice) return slice;
+  const concat = emitStringConcatRead(host, e);
+  if (concat) return concat;
   const inputs = [e.receiver, ...e.args];
   const values = borrowsStringInputs(e.method)
     ? emitStringInputs(host, inputs)

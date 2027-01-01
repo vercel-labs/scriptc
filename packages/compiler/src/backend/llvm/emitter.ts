@@ -284,6 +284,7 @@ import {
   type LendingFacts,
   type StringSliceSnapshot,
 } from "./string-slices.js";
+import type { ScalarConcat, StringConcatSnapshot } from "./string-concats.js";
 import type { StringCursor, StringCursorLoop } from "./string-cursor-loops.js";
 import { LazyCaptures } from "./lazy-captures.js";
 import { type EnvironmentLayout, ValueCaptures } from "./value-captures.js";
@@ -1448,6 +1449,7 @@ export class LlEmitter {
   localArrayReads = new Map<string, LocalArrayRead>();
   loopArrayBorrows: ReadonlySet<IrStmt> = new Set();
   scalarStringSlices = new Map<string, IrExpr & { kind: "strIntrinsic" }>();
+  scalarStringConcats = new Map<string, ScalarConcat>();
   /** The loops whose string local is read and stepped at an offset
    * (string-cursor-loops.ts), keyed by loop statement. */
   stringCursorLoops = new Map<IrStmt, StringCursorLoop>();
@@ -1457,6 +1459,7 @@ export class LlEmitter {
    * one, so it must not version them a second time. */
   readonly stringCursorEmitting = new Set<IrStmt>();
   readonly stringSlices = new Map<string, StringSliceSnapshot>();
+  readonly stringConcats = new Map<string, StringConcatSnapshot>();
   /** Slices written into stack buffers (findScratchStringSlices). */
   scratchStringSlices: ReadonlySet<IrExpr> = new Set();
   /** String parameters, record fields and record producers a caller may
@@ -7340,7 +7343,7 @@ export class LlEmitter {
         proven: this.bytesBounds,
         workers: this.mod.workers === true,
         owned: this.bytesOwned,
-        scalarStrings: new Set(this.stringSlices.keys()),
+        scalarStrings: new Set([...this.stringSlices.keys(), ...this.stringConcats.keys()]),
         unitSafeFunctions: this.unitSafeFunctions(),
       },
       paired,
@@ -8826,6 +8829,7 @@ export class LlEmitter {
           !binding.local.tdz &&
           this.plainReference(binding.local.type) &&
           !this.stringSlices.has(e.localId) &&
+          !this.stringConcats.has(e.localId) &&
           !this.storedSplits.has(e.localId) &&
           !this.localUnionStorage.has(e.localId)
         );

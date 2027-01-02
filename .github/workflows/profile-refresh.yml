@@ -199,7 +199,16 @@ jobs:
           fi
           PR=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
           if [ -n "$PR" ]; then
-            echo "updated the open pull request"
+            # Deliver the refreshed profile to main. A refresh pull request opened
+            # before the canary->main move (or one on another base) targets canary;
+            # updating its branch alone would keep the profile there and never land
+            # it on main, so retarget the open pull request to main too.
+            if [ "$(gh pr view "$PR" --json baseRefName --jq .baseRefName)" != "main" ]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -f base=main > /dev/null
+              echo "retargeted the open pull request to main"
+            else
+              echo "updated the open pull request"
+            fi
           else
             {
               echo "Refreshes \`packages/compiler/native/cli.layout.gz\` and"

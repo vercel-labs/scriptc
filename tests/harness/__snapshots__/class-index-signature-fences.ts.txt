@@ -134,9 +134,9 @@ class-index-signature-fences.ts:86:13 - error SC1090: method calls like 'open.ru
      |             ^~~~~~~~~~
   87 | console.log({ ...open });
 
-class-index-signature-fences.ts:87:15 - error SC1090: object spread of 'Open' sources (only known record shapes spread — narrow first: check a discriminant field, or compare with '!== undefined'/'!== null' for unit arms) are not supported yet
+class-index-signature-fences.ts:87:13 - error SC1090: console.log of '{ id: number; [key: string]: unknown }' values (index-signature records with declared fields have no inspect lowering yet (JS interleaves integer keys across the declared and dynamic key sets)) are not supported yet
 
   86 | console.log(open.run());
   87 | console.log({ ...open });
-     |               ^~~~~~~
+     |             ^~~~~~~~~~~
   88 | 

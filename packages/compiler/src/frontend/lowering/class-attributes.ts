@@ -528,3 +528,24 @@ export function guardClassAttributeWrites(
   }
   for (const helper of helpers.values()) functions.push(helper);
 }
+
+/** A required field an object spread counts on class instances to copy. */
+export type SpreadFieldGuarantee = { classNames: string[]; field: string; loc: SrcLoc };
+
+/** Refuses a class spread whose required-field guarantee counted on a field
+ * that Object.defineProperty can make non-enumerable: the copy would drop the
+ * key, and the checked conversion would throw where Node's spread leaves the
+ * property absent. A class spread of the same literal that still copies the
+ * field keeps it present. Runs after lowering, when every attribute slot is
+ * known. */
+export function checkSpreadFieldGuarantees(lowerer: Lowerer): void {
+  for (const { classNames, field, loc } of lowerer.spreadFieldGuarantees.values()) {
+    const attributes = classFieldAttributesName(field);
+    if (classNames.some((name) => !lowerer.classes.get(name)?.fields.has(attributes))) continue;
+    lowerer.pushDiag({
+      code: "SC1090",
+      message: `object spread of '${lowerer.fmt({ kind: "object", className: classNames[0]! })}' sources where '${field}' may not stay enumerable (Object.defineProperty changes the field's attributes, so the copy can lack a field the target requires)`,
+      loc,
+    });
+  }
+}

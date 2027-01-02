@@ -29,7 +29,6 @@ function ancestors(name: string, seen = new Set<string>()): Set<string> {
 const ungated = [
   "validation_scope",
   "lanes",
-  "queue_plan",
   "code_quality",
   "registry_claims",
   "test",
@@ -46,9 +45,7 @@ test("every expensive CI job waits on code_quality", () => {
   expect(jobs.code_quality!.needs).toBeUndefined();
   expect(jobs.code_quality!.if).toBeUndefined();
   expect(jobs.registry_claims!.needs).toBeUndefined();
-  expect(jobs.registry_claims!.if).toBe(
-    "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}",
-  );
+  expect(jobs.registry_claims!.if).toBe("${{ github.event_name == 'pull_request' }}");
 });
 
 test("a failing code_quality starts no lane job", () => {
@@ -90,7 +87,7 @@ test("pnpm preflight runs the code_quality and registry_claims jobs' checks", ()
 test("the coverage report runs once per run, its corpus sweep across the plain shards", () => {
   const job = jobs.coverage!;
   expect(job.if).toBe(
-    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}",
+    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' }}",
   );
   expect(needsOf("coverage")).toEqual(
     expect.arrayContaining(["validation_scope", "lanes", "code_quality"]),

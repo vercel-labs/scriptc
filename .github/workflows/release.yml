@@ -49,7 +49,7 @@ jobs:
 
   check-release:
     name: Check for new version
-    # Releases publish from main or a release/* branch only: canary and feature branches must not publish. Every
+    # Releases publish from main or a release/* branch only: feature branches must not publish. Every
     # later job needs this job's outputs, so a run on another ref builds and publishes nothing.
     # The private mirror carries this file too; only the public repo
     # publishes (the trusted publisher is pinned to it).

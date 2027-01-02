@@ -5,8 +5,8 @@
 // (scripts/native-cli-assets.mts), and the sanitizer, executable and
 // runtime-pack builds each compile those sources with their own include list.
 // A source that includes a header one of those lists does not carry compiles
-// nowhere: a missing `ssl_misc.h` failed the merge queue only 80 minutes into
-// a relocated rebuild-emit run, while the same mistake is a syntax-only parse
+// nowhere: a missing `ssl_misc.h` once surfaced only 80 minutes into a
+// relocated rebuild-emit run, while the same mistake is a syntax-only parse
 // away in seconds.
 //
 // This script rebuilds the relocated layout in a temporary directory and runs

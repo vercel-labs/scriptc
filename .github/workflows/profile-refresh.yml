@@ -5,16 +5,16 @@ name: Profile refresh
 # functions the profile describes every day, and a stale profile leaves the
 # compiler's cold code inline (11 MB more text at 85.4% than with a fresh one).
 # The release workflow collects a fresh layout and then a profile with it on
-# the release commit; this job does the same on canary every night, builds the
+# the release commit; this job does the same on main every night, builds the
 # native compiler with them to report the match, and opens a pull request into
-# canary that replaces packages/compiler/native/cli.layout.gz and
+# main that replaces packages/compiler/native/cli.layout.gz and
 # packages/compiler/native/cli.profdata.gz.
 #
 # The layout is collected first (scripts/refresh-cli-layout.mjs), and the
 # profile is collected with it (scripts/refresh-cli-profile.mjs): a profile
 # describes functions partitioned as the layout in its own build puts them, so
 # a profile collected with a different layout matches fewer of the functions
-# builds on canary compile.
+# builds on main compile.
 #
 # The repository accepts only signed commits on every branch, and a commit
 # made with git on the runner has no signature: the push was refused (GH013)
@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: canary
+          ref: main
           persist-credentials: false
           # Full history: the profile collection checks that the LLVM helper
           # restored from cache is newer than the last commit that touched
@@ -97,7 +97,7 @@ jobs:
           node scripts/refresh-cli-layout.mjs --jobs 4
           --output "$RUNNER_TEMP/cli-profile/cli.layout.gz" --work "$RUNNER_TEMP/cli-layout-work"
       # The instrumented compiler the profile is collected with uses the layout
-      # collected above, so the profile describes the functions as canary's
+      # collected above, so the profile describes the functions as main's
       # builds lay them out.
       - name: Collect the profile
         env:
@@ -110,7 +110,7 @@ jobs:
           cp "$RUNNER_TEMP/cli-profile/cli.layout.gz" packages/compiler/native/cli.layout.gz
           cp "$RUNNER_TEMP/cli-profile/cli.profdata.gz" packages/compiler/native/cli.profdata.gz
       # A profile that does not build or does not read fails here, on the
-      # refresh that produced it, rather than in the pull request or in canary's
+      # refresh that produced it, rather than in the pull request or in main's
       # CI. The build also prints the match the pull request describes. `tee`
       # reports its own status, so the step sets pipefail to keep the build's:
       # a build that fails after printing its summary has to fail the refresh.
@@ -150,7 +150,7 @@ jobs:
           # has it, and the scratch branch starts with the branch's name.
           ref="repos/$GITHUB_REPOSITORY/git/ref"
           head=$(git rev-parse HEAD)
-          # The commit: the checked-out commit of canary plus the layout, the
+          # The commit: the checked-out commit of main plus the layout, the
           # profile and the record, made by GitHub on a scratch branch that this
           # step removes again.
           scratch="$branch-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -191,7 +191,7 @@ jobs:
           verified=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit" --jq .commit.verification.verified)
           test "$verified" = true || { echo "commit $commit is not signed"; exit 1; }
           # Point the pull request's branch at it. An open pull request keeps
-          # its number and shows the new profile on the new commit of canary.
+          # its number and shows the new profile on the new commit of main.
           if gh api "$ref/heads/$branch" > /dev/null 2>&1; then
             gh api --method PATCH "$refs/heads/$branch" -f sha="$commit" -F force=true > /dev/null
           else
@@ -199,11 +199,20 @@ jobs:
           fi
           PR=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
           if [ -n "$PR" ]; then
-            echo "updated the open pull request"
+            # Deliver the refreshed profile to main. A refresh pull request opened
+            # before the canary->main move (or one on another base) targets canary;
+            # updating its branch alone would keep the profile there and never land
+            # it on main, so retarget the open pull request to main too.
+            if [ "$(gh pr view "$PR" --json baseRefName --jq .baseRefName)" != "main" ]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -f base=main > /dev/null
+              echo "retargeted the open pull request to main"
+            else
+              echo "updated the open pull request"
+            fi
           else
             {
               echo "Refreshes \`packages/compiler/native/cli.layout.gz\` and"
-              echo "\`packages/compiler/native/cli.profdata.gz\` on canary with"
+              echo "\`packages/compiler/native/cli.profdata.gz\` on main with"
               echo '`node scripts/refresh-cli-layout.mjs` followed by'
               echo '`node scripts/refresh-cli-profile.mjs --tsc-ts <tsc-ts checkout> --context-sensitive`,'
               echo "collecting the profile with the layout collected in the same run."
@@ -217,7 +226,7 @@ jobs:
               echo "Collected by the nightly profile refresh:"
               echo "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             } > "$RUNNER_TEMP/pr-body.md"
-            gh pr create --base canary --head "$branch" \
+            gh pr create --base main --head "$branch" \
               --title "Refresh the native compiler layout and profile" \
               --body-file "$RUNNER_TEMP/pr-body.md"
             PR=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')

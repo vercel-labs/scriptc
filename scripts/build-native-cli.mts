@@ -60,7 +60,7 @@ const profileGenerate = process.env["SCRIPTC_NATIVE_PROFILE_GENERATE"] || undefi
 // from the instrumented build that collected it.
 const profileCheck = process.env["SCRIPTC_NATIVE_PROFILE_CHECK"] === "1";
 // A pull request reports a profile that moved past its record instead of
-// failing the lane; canary, main and the release build keep the strict check.
+// failing the lane; main and the release build keep the strict check.
 const profileStrict = process.env["SCRIPTC_NATIVE_PROFILE_STRICT"] !== "0";
 const committedProfile = join(root, "packages/compiler/native/cli.profdata.gz");
 const requestedProfile = process.env["SCRIPTC_NATIVE_PROFILE_USE"];

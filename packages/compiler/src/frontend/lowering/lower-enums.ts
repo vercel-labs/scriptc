@@ -136,12 +136,26 @@ export function lowerEnumAccess(
     ts.isEnumDeclaration(d),
   );
   if (decls.length === 0) return null;
-  // A twin-declared enum's object is the runtime module's value: the
-  // ordinary element read evaluates it (the member/reverse stories below
-  // answer a declaration-only enum).
-  if (twinDeclaredEnum(lowerer, decls)) return null;
   let key = expr.argumentExpression;
   while (ts.isParenthesizedExpression(key)) key = key.expression;
+  // A twin-declared enum's object is the runtime module's value. When that
+  // object exists at run time the keyed read is the object's own entry —
+  // Node's answer, a member's value for a member name and the reverse entry
+  // for a number — so the read stays dynamic instead of routing through the
+  // declared shape, whose enum object type carries a numeric index signature
+  // answering the member NAME, which no runtime entry does. Without a
+  // run-time root the ordinary element read evaluates it (the member and
+  // reverse stories below answer a declaration-only enum).
+  if (twinDeclaredEnum(lowerer, decls)) {
+    if (!enumReceiverRootHasValue(lowerer, expr.expression)) return null;
+    return {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(lowerer.lowerExpr(expr.expression), DYN),
+      key: lowerer.coerceToExpected(lowerer.lowerExpr(key), DYN),
+      type: DYN,
+      loc: locOf(expr),
+    };
+  }
   // `E["A"]` — the FORWARD member read in element clothing: find the named
   // member (merged declarations scan in declaration order).
   if (ts.isStringLiteralLike(key)) {

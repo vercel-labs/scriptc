@@ -17,8 +17,8 @@
 // A bisection probes one commit by checking it out, building it, and running the red job's own commands from that
 // commit's workflow file (the recipes below name the steps), with the job's matrix values. It first probes the red
 // commit itself: a job that passes there is reported as not reproduced, and nothing is bisected. It then searches
-// the batches (each push to main: one merge queue merge, or one direct push) for the first bad batch, and inside a
-// batch of several commits, the first bad commit. It stops after maxProbes probes or when its time runs out, and
+// the commits (each push to main) for the first bad commit. It stops after maxProbes probes or when its time runs
+// out, and
 // then reports the range it narrowed the change to.
 import { execFileSync, spawnSync } from "node:child_process";
 import {

@@ -142,13 +142,31 @@ function lookupArms(lowerer: Lowerer, type: IrType): IrType[] {
  * a `void`-typed call's undefined — or null for an arm the key type can
  * match. */
 function unheldUnit(lowerer: Lowerer, keyType: IrType, arm: IrType): IrType | null {
-  if (!isUnitType(arm) && arm.kind !== "void") return null;
+  if (!isUnitType(arm) && arm.kind !== "void") {
+    // A collection compares a lookup argument with its stored keys and never
+    // converts it, so an arm of another primitive kind cannot equal a key of
+    // this one: `Map<string, V>.get(count)` with `count: number | undefined`
+    // answers undefined for both arms of the argument, and `Set<number>` the
+    // same for a string. Only primitives are judged here; a reference arm
+    // keeps the ordinary lowering, where identity decides.
+    const primitive = arm.kind === "f64" || arm.kind === "string" || arm.kind === "bool";
+    return primitive && !holdsKind(lowerer, keyType, arm.kind) ? arm : null;
+  }
   const unit = arm.kind === "nullT" ? NULL_T : UNDEFINED_T;
   const holds =
     keyType.kind === "union"
       ? lowerer.armTag(keyType.unionId, unit) >= 0
       : typeEquals(keyType, unit);
   return holds ? null : unit;
+}
+
+/** Whether `keyType` has an arm of `kind`, through its union arms; a checked
+ * dynamic key holds every kind. */
+function holdsKind(lowerer: Lowerer, keyType: IrType, kind: IrType["kind"]): boolean {
+  if (keyType.kind === "dyn") return true;
+  if (keyType.kind !== "union") return keyType.kind === kind;
+  const arms = lowerer.unions.get(keyType.unionId)?.arms ?? [];
+  return arms.some((arm) => holdsKind(lowerer, arm, kind));
 }
 
 /** The checker's type for a lookup argument, mapped as the lowering maps it,

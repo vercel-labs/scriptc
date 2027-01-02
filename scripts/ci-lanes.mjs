@@ -28,7 +28,7 @@
 // - self_build: the compiler compiles itself (pnpm build:native-compiler). On when the change touches
 //   packages/compiler/src: a source shape scriptc refuses only shows up when the compiler's own source goes through
 //   its own lowering, and no test compiles that program. The seed and bootstrap lanes run it on full runs; this lane
-//   runs it on a pull request's fast tier too, so the break cannot reach canary unbuilt.
+//   runs it on a pull request's fast tier too, so the break cannot reach main unbuilt.
 // - islands: the Node island conformance lane (tests/harness/island-conformance.test.ts), which builds every package
 //   program again with each package forced into a Node island. On when the change touches the island decision
 //   (packages/compiler/src/node-islands), the boundary lowering, the island runtime units and their host scripts, the
@@ -42,8 +42,8 @@
 //   own lane, so a TypeScript-only change starts neither and a frontend-only change runs no TypeScript lane.
 // Every lane is on when the change touches CI configuration, the workspace manifests or lockfile, vitest
 // configuration, the shared test harness modules or this script, or when the diff cannot be computed. Pushes to main,
-// merge queue groups, the nightly sweep and manual runs do not use this script: pushes to main and merge queue groups
-// run every lane except macos, and the others run every lane.
+// the nightly sweep and manual runs do not use this script: pushes to main run every lane except macos, and the
+// others run every lane.
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 

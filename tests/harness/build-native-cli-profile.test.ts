@@ -99,11 +99,11 @@ test("a pull request warns instead of failing when the profile moved past its re
   expect(verdict.failure).toBeUndefined();
   expect(verdict.warning).toContain("describes 16 of the compiler's functions as changed");
   expect(verdict.warning).toContain("a pull request warns here instead of failing");
-  // The same build on canary or main still fails.
+  // The same build on main still fails.
   expect(judgeProfileMatch(match(984, 16), { recorded }).failure).toBeDefined();
 });
 
-test("a ~1% compiler change warns on a pull request and fails on canary", () => {
+test("a ~1% compiler change warns on a pull request and fails on main", () => {
   // The record describes 1000 functions and mismatched 10. Ten functions
   // (1%) moved, so the build mismatches 20 against 5 allowed by the 0.5%
   // growth share. Both postures report 98% of functions still matching, so
@@ -113,8 +113,8 @@ test("a ~1% compiler change warns on a pull request and fails on canary", () => 
   const pullRequest = judgeProfileMatch(moved, { recorded, strict: false });
   expect(pullRequest.failure).toBeUndefined();
   expect(pullRequest.warning).toContain("pull request");
-  const canary = judgeProfileMatch(moved, { recorded });
-  expect(canary.failure).toContain("more than 0.5% of what it describes has moved");
+  const main = judgeProfileMatch(moved, { recorded });
+  expect(main.failure).toContain("more than 0.5% of what it describes has moved");
 });
 
 test("CI checks the committed profile in a build that keeps the committed layout", () => {
@@ -157,64 +157,11 @@ test("CI checks the committed profile in a build that keeps the committed layout
   // The build step is unchanged otherwise: one build, no extra log copy.
   expect(build.run).toBe("node scripts/self-compile-budget.mjs --native-build");
   // CI is called by postmerge.yml with an actions: read ceiling; a job asking
-  // for more would make every such call invalid, so the dispatch lives in
-  // profile-refresh-dispatch.yml, outside the called graph.
+  // for more would make every such call invalid.
   expect(job.permissions).toBeUndefined();
 });
 
-test("the canary dispatch workflow asks for actions: write outside the called CI graph", () => {
-  const workflow = load(
-    readFileSync(
-      new URL("../../.github/workflows/profile-refresh-dispatch.yml", import.meta.url),
-      "utf8",
-    ),
-  ) as {
-    on: { push?: { branches?: string[] }; workflow_dispatch?: unknown };
-    permissions?: Record<string, string>;
-    concurrency?: { group: string; "cancel-in-progress": unknown };
-    jobs: Record<
-      string,
-      {
-        permissions?: Record<string, string>;
-        "timeout-minutes"?: number;
-        steps: {
-          uses?: string;
-          with?: Record<string, unknown>;
-          run?: string;
-          env?: Record<string, string>;
-        }[];
-      }
-    >;
-  };
-  // A push to canary, never a called workflow: postmerge and the other callers
-  // keep their read ceilings.
-  expect(workflow.on.push?.branches).toEqual(["canary"]);
-  expect("workflow_dispatch" in workflow.on).toBe(true);
-  expect(workflow.permissions).toEqual({ contents: "read", actions: "write" });
-  expect(workflow.concurrency).toEqual({
-    group: "profile-refresh-dispatch",
-    "cancel-in-progress": true,
-  });
-  const job = workflow.jobs.dispatch!;
-  expect(job["timeout-minutes"]).toBe(5);
-  const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"))!;
-  expect(checkout.with?.fetchdepth ?? checkout.with?.["fetch-depth"]).toBe(0);
-  const dispatch = job.steps.find((step) =>
-    step.run?.includes("gh workflow run profile-refresh.yml"),
-  )!;
-  expect(dispatch).toBeDefined();
-  expect(dispatch.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
-  // Only a push whose compiler sources moved past the profile's commit
-  // queues a refresh, and an unfinished collection is not restarted.
-  expect(dispatch.run).toContain(
-    "git log -1 --format=%H -- packages/compiler/native/cli.profdata.gz",
-  );
-  expect(dispatch.run).toContain("git diff --quiet");
-  expect(dispatch.run).toContain("--json status");
-  expect(dispatch.run).toContain("gh workflow run profile-refresh.yml --ref canary");
-});
-
-test("the nightly profile refresh collects a layout and a profile on canary and opens a pull request", () => {
+test("the nightly profile refresh collects a layout and a profile on main and opens a pull request", () => {
   const workflow = load(
     readFileSync(new URL("../../.github/workflows/profile-refresh.yml", import.meta.url), "utf8"),
   ) as {
@@ -248,7 +195,7 @@ test("the nightly profile refresh collects a layout and a profile on canary and 
   // The layout is collected first, and the profile is collected with it: a
   // profile describes functions partitioned as its own build's layout puts
   // them, so a profile collected with a different layout matches fewer of the
-  // functions builds on canary compile.
+  // functions builds on main compile.
   expect(steps.indexOf(layout)).toBeLessThan(steps.indexOf(collect));
   expect(collect.env).toEqual({
     SCRIPTC_NATIVE_LAYOUT: "${{ runner.temp }}/cli-profile/cli.layout.gz",

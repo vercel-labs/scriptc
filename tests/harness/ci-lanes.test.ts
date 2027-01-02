@@ -437,8 +437,8 @@ test.each([
     },
   ],
   [
-    "a script the queue's plan runs",
-    ["scripts/ci/queue-tests.mjs"],
+    "a script under scripts/ci",
+    ["scripts/ci/gate-tests.mjs"],
     {
       linux: true,
       macos: true,
@@ -675,8 +675,9 @@ test("CI runs the base commit's lane selection against the pull request's diff",
   expect(lanesScript).toContain(
     'node "$RUNNER_TEMP/ci-lanes.mjs" --base "$BASE" --head "$HEAD" --pr "$PR" --github-output',
   );
-  // The nightly sweep and manual runs, and a base without the script, run every lane.
-  expect(lanesScript.match(/every$/gm)).toHaveLength(2);
+  // The nightly sweep, manual runs and a base without the script run every lane except macos_smoke: two fallback
+  // printf blocks select every lane, against the pull request's base.
+  expect(lanesScript.match(/linux=true\\nmacos=true\\neffects=true/g)).toHaveLength(2);
 });
 
 function runLanes(event: string, tier = "full", onlyLane = "") {
@@ -695,22 +696,17 @@ function runLanes(event: string, tier = "full", onlyLane = "") {
   }
 }
 
-test("pushes to main and merge queue groups run every lane except macos, and the macOS smoke job, and say which tier they run; the nightly sweep runs every lane but macos, and manual runs every lane", () => {
-  // A push to main runs the global lanes the merge queue leaves out; a merge queue group runs the fast gate.
+test("pushes to main run every global lane and the macOS smoke job; the nightly sweep and manual runs run their own sets, all without a queue output", () => {
+  // A push to main runs the global lanes (except macos) and the macOS smoke job, and marks the run post-merge.
   expect(runLanes("push")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\ngate_build=false\nqueue=false\npost=true\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\ngate_build=false\npost=true\n",
   );
-  expect(runLanes("merge_group")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\ngate_build=false\nqueue=true\npost=false\n",
-  );
-  // The workflow starts on a merge queue group, which is what would become main.
-  expect("merge_group" in workflow.on).toBe(true);
   // The complete macOS suite runs in the post-merge lanes (postmerge.yml), not in the nightly sweep.
   expect(runLanes("schedule")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\npost=false\n",
   );
   expect(runLanes("workflow_dispatch")).toBe(
-    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\ngate_build=false\npost=false\n",
   );
   expect(workflow.on.workflow_dispatch.inputs["macos_suite"]).toEqual({
     description: "The test suite to run on macOS",
@@ -742,7 +738,6 @@ test("a pull request's fast tier turns every heavy lane off and keeps only path-
     macos_smoke: "false",
     fast: "false",
     gate_build: "false",
-    queue: "false",
     post: "false",
   });
   for (const lane of ["ir_contract", "frontend_go"])
@@ -806,13 +801,6 @@ test("a pull request's fast tier turns every heavy lane off and keeps only path-
   expect(step.env!["TIER"]).toBe("${{ needs.validation_scope.outputs.tier }}");
 });
 
-test("a canary merge queue or post-merge run takes the light gate, not the full lanes", () => {
-  for (const event of ["push", "merge_group"])
-    expect(runLanes(event, "canary"), event).toBe(
-      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nir_contract=false\nfrontend_python=false\nfrontend_go=false\nmacos_smoke=false\nfast=false\ngate_build=false\nqueue=false\npost=false\n",
-    );
-});
-
 test("every job on a macOS runner is in the macos lane, but the main push smoke job", () => {
   const macosJobs = Object.entries(workflow.jobs).filter(([, job]) =>
     [job["runs-on"], ...(job.strategy?.matrix?.include ?? []).map((entry) => entry.runner)].some(
@@ -846,7 +834,7 @@ test("every job on a macOS runner is in the macos lane, but the main push smoke 
 test("a post-merge call runs only the lane it names, whatever event started its caller", () => {
   for (const event of ["workflow_run", "schedule", "workflow_dispatch", "push"])
     expect(runLanes(event, "full", "macos"), event).toBe(
-      "linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\n",
+      "linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\npost=false\n",
     );
   const directory = mkdtempSync(join(tmpdir(), "ci-lanes-"));
   try {

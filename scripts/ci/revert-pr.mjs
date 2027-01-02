@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Opens a revert pull request for a confirmed culprit (.github/workflows/bisect-main.yml). It pushes a new branch
-// and opens a pull request into the branch whose post-merge run failed (main or canary); it never pushes an
+// and opens a pull request into the branch whose post-merge run failed (main); it never pushes an
 // integration branch and never force-pushes anything.
 //
 // usage: node scripts/ci/revert-pr.mjs --culprit <sha> --subject <text> --green <sha> --red <sha> --base <branch>

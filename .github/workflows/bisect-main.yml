@@ -1,10 +1,10 @@
 name: Bisect post-merge
 
-# A failed post-merge CI run on main or canary starts this. It re-runs the tests that failed, twice, to screen out
+# A failed post-merge CI run on main starts this. It re-runs the tests that failed, twice, to screen out
 # a flake; if they still fail it searches green-<branch>..<branch> in parallel for the first commit that fails
 # them, confirms the boundary with three failures on the culprit and three passes on the commit before it, and
 # opens a revert pull request into that branch. When it cannot confirm a culprit it adds a line to a single open
-# tracking issue instead of opening a new issue for every run. It never pushes main or canary and never
+# tracking issue instead of opening a new issue for every run. It never pushes main and never
 # force-pushes.
 on:
   workflow_run:
@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 # One search at a time per integration branch: a burst of failing runs narrows to the newest one, and the older
-# range stays in it. Main's and canary's searches are separate.
+# range stays in it. Main's search is its own.
 concurrency:
   group: bisect-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
@@ -62,7 +62,7 @@ jobs:
           HEAD: ${{ github.event.workflow_run.head_sha }}
         run: |
           EMPTY=$(jq -c --argjson width "$WIDTH" '[range(0; $width) | { index: -1, sha: "" }]')
-          if [ "$EVENT" = push ] && { [ "$BRANCH" = main ] || [ "$BRANCH" = canary ]; } &&
+          if [ "$EVENT" = push ] && [ "$BRANCH" = main ] &&
              [ "$CONCLUSION" = failure ] && [ "$RUN_PATH" = .github/workflows/ci.yml ]; then
             echo "applicable=true" >> "$GITHUB_OUTPUT"
           else

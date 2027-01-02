@@ -298,7 +298,7 @@ test("the workflow's plan and narrow commands speak JSON", () => {
   }
 });
 
-test("the culprit search starts on a failed post-merge CI run on main or canary and never writes either", () => {
+test("the culprit search starts on a failed post-merge CI run on main and never writes it", () => {
   const source = readFileSync(
     new URL("../../.github/workflows/bisect-main.yml", import.meta.url),
     "utf8",
@@ -326,7 +326,7 @@ test("the culprit search starts on a failed post-merge CI run on main or canary 
   expect(trigger.env!.EVENT).toBe("${{ github.event.workflow_run.event }}");
   expect(trigger.run).toContain('"$CONCLUSION" = failure');
   expect(trigger.run).toContain('"$BRANCH" = main');
-  expect(trigger.run).toContain('"$BRANCH" = canary');
+  expect(trigger.run).not.toMatch(/canary/);
   // The search's checkout is the failed branch, not main.
   const checkout = workflow.jobs.plan!.steps!.find((step) =>
     step.uses?.startsWith("actions/checkout@"),

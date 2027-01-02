@@ -764,6 +764,6 @@ export const sys = {
   getCurrentDirectory(): string {
     return process.cwd();
   },
-  useCaseSensitiveFileNames: true,
+  useCaseSensitiveFileNames: false,
   newLine: "\n",
 };
